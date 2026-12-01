@@ -146,6 +146,12 @@ pub fn object_info(app: &App) -> String {
                 ),
                 k => kind_name(k),
             };
+            // A bitmap says its resolution on the page too: the pixel
+            // size alone does not tell whether it prints sharp (#4639).
+            let dpi = crate::bitmap_file::dpi(s);
+            if dpi > 0.0 {
+                kind = format!("{kind}, {} dpi", dpi.round());
+            }
             if app.is_effect_clone(s.id) {
                 kind = format!("{kind} ({})", tr("status.effect_clone"));
             }
@@ -536,7 +542,16 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     } else {
         let left = match app.settings.status_info {
             StatusInfo::ToolHints => {
-                let hint = tool_hint(app);
+                let mut hint = tool_hint(app);
+                // The property bar's hint, when its buttons show pictures
+                // only (#4567).
+                if let Some(bar) = crate::ui::propbar::status_bar_hint() {
+                    hint = if hint.is_empty() {
+                        bar
+                    } else {
+                        format!("{hint}    {bar}")
+                    };
+                }
                 if app.status.is_empty() {
                     hint
                 } else {
@@ -1196,13 +1211,17 @@ mod tests {
             })
             .expect("bitmap");
         app.select(vec![c]);
-        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (RGB) on Layer 1");
+        // And its resolution: 1 pixel over 10 mm (#4639).
+        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (RGB), 3 dpi on Layer 1");
         app.run(tracedraw_core::Command::ConvertColors {
             shapes: vec![c],
             to: tracedraw_core::color_convert::ColorTarget::Cmyk,
             spots: false,
         });
-        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (CMYK) on Layer 1");
+        assert_eq!(
+            object_info(&app),
+            "Bitmap 1 x 1 px (CMYK), 3 dpi on Layer 1"
+        );
         app.select(vec![a, b]);
         assert!(tool_hint(&app).contains("again"));
     }

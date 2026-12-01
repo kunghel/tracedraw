@@ -341,6 +341,91 @@ fn pdf_target(ext: &str, st: &ExportState) -> Option<usize> {
     b.target_bytes()
 }
 
+/// The page sizes the Export dialog's PDF compression can fit the pages
+/// to (#4617), in millimetres, portrait: the first keeps the document's
+/// own, the last is the custom size.
+pub const PDF_PAGE_SIZES: [(&str, f64, f64); 5] = [
+    ("", 0.0, 0.0),
+    ("A4", 210.0, 297.0),
+    ("A5", 148.0, 210.0),
+    ("A6", 105.0, 148.0),
+    ("", 0.0, 0.0),
+];
+
+/// The custom size in [`PDF_PAGE_SIZES`].
+pub const PDF_PAGE_CUSTOM: usize = PDF_PAGE_SIZES.len() - 1;
+
+/// The page size the PDF's pages are fitted to (#4617): only while
+/// Compress pictures or Target file size is on, and not for "Same as
+/// document".
+pub fn pdf_page_size(ext: &str, st: &ExportState) -> Option<Size> {
+    if ext != "pdf" || !(st.pdf_compress || st.pdf_target) {
+        return None;
+    }
+    let (w, h) = match st.pdf_page {
+        0 => return None,
+        PDF_PAGE_CUSTOM => st.pdf_page_mm,
+        i => {
+            let (_, w, h) = PDF_PAGE_SIZES.get(i)?;
+            (*w, *h)
+        }
+    };
+    (w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0).then(|| Size::new(w, h))
+}
+
+/// `doc` with every page set to `size`, turned to the page's own
+/// orientation (a landscape page gets the landscape size), and its
+/// objects scaled to fit and centred, never stretched (#4617). The master
+/// layers go with the pages when they all move alike; else each page gets
+/// its own copy of the master layers it shows.
+pub fn pages_resized(doc: &Document, size: Size) -> Document {
+    let mut out = doc.clone();
+    let turned = |p: Size| {
+        let landscape = p.width > p.height;
+        if landscape == (size.width > size.height) {
+            size
+        } else {
+            Size::new(size.height, size.width)
+        }
+    };
+    let moves: Vec<(Size, Affine)> = out
+        .pages
+        .iter()
+        .map(|p| {
+            let to = turned(p.size);
+            (to, crate::ui::pdf_import_dialog::fit_on_page(p.size, to))
+        })
+        .collect();
+    let alike = moves.windows(2).all(|w| w[0] == w[1]);
+    if !alike && !out.master.is_empty() {
+        let masters = std::mem::take(&mut out.master);
+        for (i, page) in out.pages.iter_mut().enumerate() {
+            let shown = |front: bool| {
+                masters
+                    .iter()
+                    .filter(move |l| l.applies_to(i) && l.in_front == front)
+                    .cloned()
+            };
+            let mut layers: Vec<_> = shown(false).collect();
+            layers.append(&mut page.layers);
+            layers.extend(shown(true));
+            page.layers = layers;
+        }
+    }
+    for (page, (to, t)) in out.pages.iter_mut().zip(&moves) {
+        page.size = *to;
+        for s in page.layers.iter_mut().flat_map(|l| l.shapes.iter_mut()) {
+            s.transform_by(*t);
+        }
+    }
+    if let Some((_, t)) = moves.first() {
+        for s in out.master.iter_mut().flat_map(|l| l.shapes.iter_mut()) {
+            s.transform_by(*t);
+        }
+    }
+    out
+}
+
 /// [`document_file`] with what it takes from the program given: the
 /// title, and the output profile and condition of a PDF/X file.
 fn document_file_with(
@@ -352,7 +437,8 @@ fn document_file_with(
     output_condition: String,
 ) -> Result<Vec<u8>, String> {
     let output = tracedraw_io::for_output(doc);
-    let doc = output.as_ref();
+    let resized = pdf_page_size(ext, st).map(|size| pages_resized(output.as_ref(), size));
+    let doc = resized.as_ref().unwrap_or(output.as_ref());
     Ok(match ext {
         "pdf" | "ai" => {
             use tracedraw_io::pdf::PdfOptions;
@@ -1010,6 +1096,15 @@ pub fn preview(app: &App, st: &ExportState, max_px: u32) -> Option<tiny_skia::Pi
     Some(pm)
 }
 
+/// The size of the PDF the Export dialog writes, made as it will be:
+/// with Compress pictures and the target file size as chosen (#4452).
+pub fn estimated_pdf_size(app: &App, st: &ExportState) -> Option<usize> {
+    let (doc, _) = export_document(app, st);
+    document_file_with(&doc, "pdf", st, "", None, String::new())
+        .ok()
+        .map(|b| b.len())
+}
+
 /// About how many bytes the export of `st` takes: a vector format is
 /// written in memory; a bitmap format is estimated from `preview` (the
 /// output of [`preview`]) encoded the same way and scaled to the export's
@@ -1024,7 +1119,8 @@ pub fn estimated_size(app: &App, st: &ExportState, preview: &tiny_skia::Pixmap) 
         "eps" => Some(tracedraw_io::eps::page_to_eps(&doc, 0).len() * pages),
         "ps" | "prn" => Some(tracedraw_io::eps::document_to_ps(&doc).len()),
         "ai" if st.classic_ai() => Some(tracedraw_io::ai::page_to_ai8(&doc, 0).len() * pages),
-        "pdf" | "ai" => Some(tracedraw_io::pdf::document_to_pdf(&doc).len()),
+        "pdf" => estimated_pdf_size(app, st),
+        "ai" => Some(tracedraw_io::pdf::document_to_pdf(&doc).len()),
         "png" | "jpg" | "bmp" | "tif" | "webp" | "gif" | "psd" | "jxl" => {
             let enc = if ext == "psd" { "tif" } else { ext };
             let (w, h) = (preview.width(), preview.height());
@@ -2890,12 +2986,15 @@ pub fn map_colors(
     // the rest) and of the drop shadow go too: they were left as they
     // were, so a contour or a shadow printed in colour on every plate of
     // the separations and kept its spot ink with Convert spot colours to
-    // CMYK.
+    // CMYK. A transparency's mask is not a colour but how opaque the
+    // object is, so it stays: mapped, its black end printed as no ink on
+    // the cyan, magenta and yellow plates and the faded picture lost its
+    // fade in a CMYK export (#4611).
     for e in s.effects.iter_mut() {
-        if let tracedraw_core::live::Effect::Blend { end, .. } = e {
-            map_colors(end, f);
-        } else {
-            map_colors_within(e, f);
+        match e {
+            tracedraw_core::live::Effect::Blend { end, .. } => map_colors(end, f),
+            tracedraw_core::live::Effect::Transparency { .. } => {}
+            _ => map_colors_within(e, f),
         }
     }
     if let Some(sh) = &mut s.shadow {
@@ -4039,6 +4138,51 @@ mod tests {
         let err = page_file(&doc, 0, "jpg", &st, None).expect_err("too wide for JPEG");
         assert!(err.contains("PNG or TIFF"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A transparency fading an object out keeps its fade in a CMYK
+    /// export: its mask is how opaque the object is, not a colour to
+    /// split into inks, so the background's inks show where it fades (#4611).
+    #[test]
+    fn a_faded_object_keeps_its_fade_in_a_cmyk_export() {
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeId, Size};
+        let mut doc = Document::new("t", Size::new(100.0, 20.0));
+        let mut bg = Shape::new(
+            ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        bg.stroke = None;
+        bg.fill = Fill::Solid(Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 });
+        let mut top = Shape::new(
+            ShapeId(2),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        top.stroke = None;
+        top.fill = Fill::Solid(Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 });
+        // Opaque on the left, gone on the right.
+        top.effects.push(tracedraw_core::live::Effect::Transparency {
+            mask: Fill::linear(Color::WHITE, Color::BLACK, 0.0),
+            merge: tracedraw_core::live::MergeMode::Normal,
+            target: 0,
+        });
+        doc.pages[0].layers[0].shapes = vec![bg, top];
+        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let at = |x: u32| {
+            let i = ((h / 2) * w + x) as usize * 4;
+            [ink[i], ink[i + 1]]
+        };
+        let [c, m] = at(w - 3);
+        assert!(c > 230 && m < 25, "faded end shows the background: {c} {m}");
+        let [c, m] = at(2);
+        assert!(m > 230 && c < 25, "opaque end shows the object: {c} {m}");
     }
 
     #[test]
@@ -6988,6 +7132,70 @@ mod tests {
         };
         assert!((width(&a6ish(true)) - 50.0).abs() < 1e-6);
         assert!(width(&a6ish(false)) < 30.0);
+    }
+
+    #[test]
+    fn a_compressed_pdf_takes_the_page_size_chosen() {
+        let mut app = App::headless();
+        let page = app.page_size();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, page.width, page.height),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        let mut st = ExportState::default();
+        // A6, only while compressing.
+        st.pdf_page = 3;
+        assert_eq!(pdf_page_size("pdf", &st), None);
+        st.pdf_compress = true;
+        let a6 = pdf_page_size("pdf", &st).expect("A6");
+        assert_eq!((a6.width, a6.height), (105.0, 148.0));
+        assert_eq!(pdf_page_size("png", &st), None);
+        st.pdf_page = 0;
+        assert_eq!(pdf_page_size("pdf", &st), None, "same as document");
+        st.pdf_page = PDF_PAGE_CUSTOM;
+        st.pdf_page_mm = (100.0, 50.0);
+        let custom = pdf_page_size("pdf", &st).expect("custom");
+        assert_eq!((custom.width, custom.height), (100.0, 50.0));
+
+        // A portrait page on A6: scaled to fit, centred, not stretched.
+        let doc = pages_resized(app.doc(), a6);
+        let p = &doc.pages[0];
+        let landscape = page.width > page.height;
+        let want = if landscape {
+            (148.0, 105.0)
+        } else {
+            (105.0, 148.0)
+        };
+        assert_eq!((p.size.width, p.size.height), want);
+        let b = p
+            .layers
+            .iter()
+            .flat_map(|l| &l.shapes)
+            .find(|s| s.id == id)
+            .map(|s| s.bounds())
+            .expect("rect");
+        let k = (want.0 / page.width).min(want.1 / page.height);
+        assert!((b.width() - page.width * k).abs() < 1e-6, "{b:?}");
+        assert!((b.height() - page.height * k).abs() < 1e-6, "{b:?}");
+        assert!((b.center().x - want.0 / 2.0).abs() < 1e-6, "centred {b:?}");
+        assert!((b.center().y - want.1 / 2.0).abs() < 1e-6, "centred {b:?}");
+        // The file itself has the A6 page (in points).
+        st.pdf_page = 3;
+        let pdf = document_file_with(app.doc(), "pdf", &st, "", None, String::new()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        let pts = |mm: f64| mm / 25.4 * 72.0;
+        let media = text.find("/MediaBox").map(|i| text[i..i + 60].to_string());
+        let media = media.expect("MediaBox");
+        let nums: Vec<f64> = media
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        assert!(nums.len() >= 4, "{media}");
+        assert!((nums[2] - pts(want.0)).abs() < 0.1, "{media}");
+        assert!((nums[3] - pts(want.1)).abs() < 0.1, "{media}");
     }
 
     #[test]

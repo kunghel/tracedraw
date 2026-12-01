@@ -167,6 +167,17 @@ pub fn source(key: &str) -> Option<Src> {
 fn exact(key: &str) -> Option<Src> {
     Some(match key {
         "guides.lock" => Src::Pic(Pic::Lock(true)),
+        "docker.mockup_use_selected" | "docker.mockup_area_from_selection" | "docker.mockup_src_object" => {
+            Src::Glyph(Glyph::SelectAll)
+        }
+        "docker.mockup_open_picture" | "docker.mockup_src_product" => Src::B(B::Picture),
+        "docker.mockup_src_file" => Src::B(B::Folder),
+        "docker.mockup_area_add" => Src::B(B::Plus),
+        "docker.mockup_area_remove" | "docker.mockup_template_delete" => Src::B(B::Minus),
+        "docker.mockup_area_reset" => Src::B(B::Reset),
+        "docker.mockup_template_save" => Src::Action(Action::Save),
+        "docker.mockup_template_import" => Src::Action(Action::Import),
+        "docker.mockup_template_export" => Src::Action(Action::Export),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.cancel" => Src::B(B::Cross),
         "harmony.analogous" => Src::B(B::Harmony(1)),
@@ -205,6 +216,8 @@ fn exact(key: &str) -> Option<Src> {
         "math.mode_figure" => Src::Tool(Tool::Polygon),
         "shapegen.wrap" => Src::Pic(Pic::Combine),
         "docker.apply" => Src::B(B::Check),
+        "docker.style_keep_for_all" => Src::B(B::Star),
+        "docker.style_add_all" | "docker.style_add_to_drawing" => Src::B(B::Plus),
         "hint.drop_ask_import" => Src::Action(Action::Import),
         "hint.drop_ask_open" => Src::Action(Action::Open),
         "dialog.table_shapes_file" => Src::B(B::Csv),
@@ -270,8 +283,8 @@ fn exact(key: &str) -> Option<Src> {
         "connector.rounded" => Src::Tool(Tool::RoundedConnector),
         // The fill kinds.
         "docker.fill_none" => Src::Fill(0),
-        "docker.fill_uniform" => Src::Fill(1),
-        "docker.fill_fountain" => Src::Fill(2),
+        "docker.fill_uniform" | "transparency.mode_uniform" => Src::Fill(1),
+        "docker.fill_fountain" | "transparency.mode_gradient" => Src::Fill(2),
         "docker.fill_pattern" => Src::Fill(3),
         "docker.fill_texture" => Src::Fill(4),
         "docker.fill_mesh" => Src::Fill(5),
@@ -380,7 +393,7 @@ fn exact(key: &str) -> Option<Src> {
         "docker.delete_layer" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
-        "docker.show_on" => Src::B(B::Eye),
+        "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
         "docker.add_field" | "merge.insert_field" | "merge.update_field"
         | "merge.configure" => Src::B(B::Field),
         "merge.add_column" => Src::B(B::ColumnAdd),
@@ -406,7 +419,12 @@ fn exact(key: &str) -> Option<Src> {
         "guides.move_to" => Src::B(B::MoveTo),
         "guides.modify" => Src::B(B::Pencil),
         "guides.duplicate" => Src::Glyph(Glyph::Duplicate),
-        "guides.clear" => Src::B(B::Clear),
+        "guides.clear" | "docker.data_clear_all" => Src::B(B::Clear),
+        "docker.data_format" => Src::B(B::Field),
+        "fill_gallery.add" => Src::B(B::Plus),
+        "qr.logo_pick" => Src::B(B::Picture),
+        "qr.logo_remove" => Src::B(B::Clear),
+        "fill_gallery.remove" => Src::B(B::Minus),
         "grid_cut.object_size" | "tracecut.tray_take_size" | "sizes.copy" => {
             Src::Pic(Pic::SizeBox)
         }
@@ -541,6 +559,9 @@ fn exact(key: &str) -> Option<Src> {
         "options.workspace_export" => Src::Action(Action::Export),
         "options.save_as_default" => Src::Glyph(Glyph::SaveDefaults),
         "color_mgmt.load_profiles" => Src::Glyph(Glyph::ColorManagement),
+        // The red property bar grip's note (#4657).
+        "bars.property_one_row" => Src::B(B::Minus),
+        "bars.property_keep_rows" => Src::B(B::List),
         "bars.customize_options" | "writing.options" | "table.options" => {
             Src::Action(Action::Options)
         }
@@ -779,8 +800,37 @@ impl Ib {
     }
 }
 
+thread_local! {
+    /// The property bar is being drawn with its buttons' pictures only
+    /// (#4567).
+    static ICONS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the buttons drawn now show their picture without their name.
+pub fn icons_only() -> bool {
+    ICONS_ONLY.with(|c| c.get())
+}
+
+/// Draw `add` with the buttons that have a picture showing it alone,
+/// their name in the tip, when `on` (Window > Toolbars > Property Bar
+/// Icons Only, #4567).
+pub fn with_icons_only<R>(on: bool, add: impl FnOnce() -> R) -> R {
+    let before = ICONS_ONLY.with(|c| c.replace(on));
+    let r = add();
+    ICONS_ONLY.with(|c| c.set(before));
+    r
+}
+
+/// Whether a button with `key` drops its name: in an icons-only bar, a
+/// button that has a picture to show instead.
+fn picture_alone(key: &str) -> bool {
+    icons_only() && has(key)
+}
+
 fn b_atoms(key: &str, side: f32, text: egui::WidgetText) -> egui::Atoms<'static> {
-    if has(key) {
+    if picture_alone(key) {
+        egui::Atoms::new(Atom::custom(icon_id(key), Vec2::splat(side)))
+    } else if has(key) {
         egui::Atoms::new((Atom::custom(icon_id(key), Vec2::splat(side)), text))
     } else {
         egui::Atoms::new(text)
@@ -790,6 +840,8 @@ fn b_atoms(key: &str, side: f32, text: egui::WidgetText) -> egui::Atoms<'static>
 impl Widget for Ib {
     fn ui(self, ui: &mut Ui) -> Response {
         let side = icon_side(ui) - if self.small { 2.0 } else { 0.0 };
+        let alone = picture_alone(&self.key);
+        let name = alone.then(|| self.text.text().to_string());
         let atoms = b_atoms(&self.key, side, self.text);
         let mut b = if self.selectable {
             egui::Button::selectable(self.selected, atoms)
@@ -809,7 +861,11 @@ impl Widget for Ib {
         if let Some(r) = out.rect(icon_id(&self.key)) {
             paint(ui, r, &self.key, out.response.enabled());
         }
-        out.response
+        match name {
+            // The name the button no longer shows, under the pointer.
+            Some(name) if !name.is_empty() => out.response.on_hover_text(name),
+            _ => out.response,
+        }
     }
 }
 
@@ -861,11 +917,15 @@ impl IconUi for Ui {
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
         let side = icon_side(self);
+        let alone = picture_alone(key);
         let atoms = b_atoms(key, side, tr(key).into());
         let (response, inner) = if egui::containers::menu::is_in_menu(self) {
             egui::containers::menu::SubMenuButton::new(atoms).ui(self, add)
         } else {
-            egui::containers::menu::MenuButton::new(atoms).ui(self, add)
+            let (response, inner) = egui::containers::menu::MenuButton::new(atoms).ui(self, add);
+            // Options > Display > Open lists on hover.
+            crate::ui::hover_open::button_list(&response);
+            (response, inner)
         };
         if has(key) {
             // The picture sits first, after the button's padding.
@@ -879,6 +939,11 @@ impl IconUi for Ui {
             );
             paint(self, r, key, response.enabled());
         }
+        let response = if alone {
+            response.on_hover_text(tr(key))
+        } else {
+            response
+        };
         egui::InnerResponse::new(inner.map(|i| i.inner), response)
     }
 }

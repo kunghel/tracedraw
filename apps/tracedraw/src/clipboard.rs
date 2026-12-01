@@ -62,8 +62,9 @@ fn read_windows_picture() -> Result<Option<image::RgbaImage>, String> {
         match crate::win_clipboard::read_picture_result() {
             Ok(Some(bytes)) => {
                 return crate::files::decode_picture(&bytes)
-                    .map(|image| Some(image.into_rgba8()))
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| error.to_string())
+                    .and_then(crate::files::rgba8_of)
+                    .map(Some);
             }
             Ok(None) => return Ok(None),
             Err(_) if attempt < 7 => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -438,8 +439,11 @@ fn read_system_image() -> Option<image::RgbaImage> {
 fn read_system_image() -> Option<image::RgbaImage> {
     let (_, uri) = split_documents(crate::android::clipboard::documents());
     let bytes = crate::android::documents::read(&uri?).ok()?;
-    match crate::files::decode_picture(&bytes) {
-        Ok(img) => Some(img.into_rgba8()),
+    match crate::files::decode_picture(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(crate::files::rgba8_of)
+    {
+        Ok(img) => Some(img),
         Err(e) => {
             log::warn!("the copied picture cannot be read: {e}");
             None
@@ -522,8 +526,19 @@ fn x11_offers_text_and_files() -> Option<(bool, bool)> {
 /// parts, which the text read stops after the first part, and then wait
 /// for the rest and answer nobody, so the picture never pasted and the
 /// window froze for the reads that waited (#1488).
+///
+/// On Linux the windowing layer reads the text only for a field that
+/// has the keyboard or an active table cell (see
+/// [`note_paste_reads_text_now`]): elsewhere the paste reads the
+/// clipboard off the window's thread, so a program that is slow to hand
+/// over its text (a chat message copied in a browser, #4636) no longer
+/// holds the window until the desktop calls it not responding.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn paste_may_read_text() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !PASTE_READS_TEXT_NOW.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(windows)]
     {
         #[cfg_attr(
@@ -540,6 +555,25 @@ pub fn paste_may_read_text() -> bool {
     }
     #[cfg(not(windows))]
     x11_offers_text_and_files().is_none_or(|(text, _)| text)
+}
+
+/// Whether a paste shortcut now goes to a field or a table cell, which
+/// take the text the windowing layer reads with the key; set each frame.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+static PASTE_READS_TEXT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set each frame: whether a field or an active table cell has the
+/// keyboard (see [`paste_may_read_text`], #4636).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn note_paste_reads_text_now(now: bool) {
+    PASTE_READS_TEXT_NOW.store(now, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a paste into the text being edited reads the clipboard on a
+/// thread of its own (Linux, where the windowing layer no longer reads
+/// it with the key, #4636).
+fn text_read_off_thread() -> bool {
+    cfg!(all(unix, not(target_os = "macos"), not(target_os = "android"), not(test)))
 }
 
 /// The clipboard's text and files, not its picture (decoding one costs
@@ -700,8 +734,9 @@ fn read_image() -> Option<image::RgbaImage> {
     #[cfg(windows)]
     if let Some(img) = crate::win_clipboard::read_picture()
         .and_then(|bytes| crate::files::decode_picture(&bytes).ok())
+        .and_then(|img| crate::files::rgba8_of(img).ok())
     {
-        return Some(img.into_rgba8());
+        return Some(img);
     }
     let from_library = with_clipboard(|cb| cb.get_image().ok())
         .flatten()
@@ -856,8 +891,11 @@ fn lone_picture(files: &[PastedFile]) -> Option<image::RgbaImage> {
     if !file.mime.starts_with("image/") {
         return None;
     }
-    match crate::files::decode_picture(&file.bytes) {
-        Ok(img) => Some(img.into_rgba8()),
+    match crate::files::decode_picture(&file.bytes)
+        .map_err(|e| e.to_string())
+        .and_then(crate::files::rgba8_of)
+    {
+        Ok(img) => Some(img),
         Err(e) => {
             log::warn!("the pasted picture cannot be read: {e}");
             None
@@ -1379,6 +1417,10 @@ impl App {
         // While a text is being edited: into the text at the caret
         // (#1377).
         if self.editing_text() {
+            if text.as_deref().is_none_or(str::is_empty) && text_read_off_thread() {
+                self.start_text_paste_read(system_text);
+                return;
+            }
             self.text_paste(text);
             return;
         }
@@ -1466,7 +1508,56 @@ impl App {
     }
 
     pub fn clipboard_paste_busy(&self) -> bool {
-        self.clipboard_paste.is_some() || handed_awaited()
+        self.clipboard_paste.is_some() || self.text_paste_read.is_some() || handed_awaited()
+    }
+
+    /// Read the clipboard's text with `read` on a thread of its own for
+    /// the text being edited; [`App::poll_text_paste_read`] puts it in at
+    /// the caret when it comes (#4636).
+    pub(crate) fn start_text_paste_read(
+        &mut self,
+        read: impl FnOnce() -> Option<String> + Send + 'static,
+    ) {
+        if self.text_paste_read.is_some() {
+            return;
+        }
+        let Some(shape) = self.text_edit.as_ref().map(|te| te.shape) else {
+            return;
+        };
+        let (send, ready) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("clipboard-text".into())
+            .spawn(move || {
+                let _ = send.send(read());
+            }) {
+            Ok(_) => {
+                self.text_paste_read = Some((ready, shape));
+                self.status = tr("status.pasting");
+            }
+            Err(_) => self.text_paste(None),
+        }
+    }
+
+    /// The text read for the text being edited, put in at the caret if
+    /// that text is still being edited. Whether the read still runs.
+    pub fn poll_text_paste_read(&mut self) -> bool {
+        let Some((ready, shape)) = self.text_paste_read.as_ref() else {
+            return false;
+        };
+        let shape = *shape;
+        let text = match ready.try_recv() {
+            Ok(text) => text,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.text_paste_read = None;
+        if self.status == tr("status.pasting") {
+            self.status.clear();
+        }
+        if self.text_edit.as_ref().is_some_and(|te| te.shape == shape) && self.editing_text() {
+            self.text_paste_text(text.filter(|t| !t.is_empty()));
+        }
+        false
     }
 
     #[cfg(test)]
@@ -1675,16 +1766,21 @@ impl App {
         // Cells copied in a spreadsheet come with a picture of them too:
         // the cells make a table, which the picture had always won over
         // (#4336).
-        let cells = content
-            .text
-            .as_deref()
-            .is_some_and(crate::table_clipboard::looks_tabular);
+        // With the picture, one row or one column of cells counts too
+        // (cells, each line ended): a spreadsheet offers both, a picture
+        // copied with a caption does not end its lines so (#4422).
+        let with_picture = content.image.is_some();
+        let cells = content.text.as_deref().is_some_and(|t| {
+            crate::table_clipboard::looks_tabular(t)
+                || (with_picture && crate::table_clipboard::spreadsheet_cells(t))
+        });
         if content.is_svg() {
             if let Some(t) = content.text {
                 self.paste_as_svg(&t);
             }
         } else if let (true, Some(t)) = (cells, content.text.as_deref()) {
-            self.paste_as_text_or_table(t);
+            let rows = crate::table_clipboard::parse_tsv(t);
+            self.paste_rows_as_table(&rows);
         } else if let Some(img) = content.image {
             self.paste_as_bitmap(img);
         } else if let Some(t) = content.text {
@@ -2013,10 +2109,27 @@ impl App {
         let Some(s) = self.doc().find_shape(id).cloned() else {
             return false;
         };
-        let ShapeKind::Bitmap { rect, .. } = s.kind else {
+        let ShapeKind::Bitmap {
+            rect,
+            width_px: old_w,
+            height_px: old_h,
+            ..
+        } = s.kind
+        else {
             return false;
         };
         let (w, h) = picture.rgba.dimensions();
+        // A picture cropped or resized in the other program keeps the size
+        // of its pixels about the same centre, instead of being stretched
+        // over the old frame (#4552).
+        let rect = if (w, h) != (old_w, old_h) && old_w > 0 && old_h > 0 {
+            let c = rect.center();
+            let nw = rect.width() * f64::from(w) / f64::from(old_w);
+            let nh = rect.height() * f64::from(h) / f64::from(old_h);
+            tracedraw_core::geometry::Rect::new(c.x - nw / 2.0, c.y - nh / 2.0, c.x + nw / 2.0, c.y + nh / 2.0)
+        } else {
+            rect
+        };
         let Some((png, inks)) = picture.into_png() else {
             return false;
         };
@@ -2070,6 +2183,7 @@ impl App {
                     if !self.linked_mtimes.is_empty()
                         || !self.object_files.is_empty()
                         || !self.table_files.is_empty()
+                        || !self.embedded_out.is_empty()
                     {
                         ctx.request_repaint_after(gap - since);
                     }
@@ -2083,6 +2197,8 @@ impl App {
         self.watch_object_files();
         // A table's workbook saved in the spreadsheet program (#4145).
         self.watch_table_files();
+        // An embedded file saved in its program (#4491).
+        self.watch_embedded_files();
         let linked: Vec<(ShapeId, String)> = self
             .doc()
             .all_layers()
@@ -2110,7 +2226,10 @@ impl App {
             }
         }
         if let Some(ctx) = ctx {
-            if !self.linked_mtimes.is_empty() || !self.object_files.is_empty() {
+            if !self.linked_mtimes.is_empty()
+                || !self.object_files.is_empty()
+                || !self.embedded_out.is_empty()
+            {
                 ctx.request_repaint_after(gap);
             }
         }

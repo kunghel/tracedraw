@@ -416,8 +416,43 @@ impl App {
         self.fit_pending = true;
     }
 
+    /// The page at `index` made current: the layer picked in the Objects
+    /// panel stays picked when it is a master or range layer showing on
+    /// that page too, so what is drawn there still goes into it; a page's
+    /// own layer is let go (#4450: a click on another page of a range
+    /// layer's range sent new objects to that page's top layer).
+    fn keep_picked_master_layer(&mut self, index: usize) {
+        let keep = self.picked_layer.filter(|id| {
+            self.doc()
+                .master
+                .iter()
+                .any(|l| l.id == *id && l.applies_to(index))
+        });
+        self.picked_layer = keep;
+        self.selected_layers = keep.into_iter().collect();
+    }
+
     /// Make `page` the current page and keep every page where it is on
     /// screen: the view moves by the page's place in the grid.
+    /// The pictures already drawn change places when another shown page
+    /// becomes current: the current page's goes to it as a page beside,
+    /// and the new current page's own picture becomes the canvas's, each
+    /// shown where it was until its next render. Before, the canvas
+    /// showed the old page's picture over the new page for a moment and
+    /// the old page stayed blank until drawn, so a click on the facing
+    /// page made both flicker (#4527).
+    fn swap_page_pictures(&mut self, old: PageId, new: PageId) {
+        if old == new {
+            return;
+        }
+        let mut rasters = self.page_rasters.borrow_mut();
+        let mut main = self.raster.borrow_mut();
+        let mut incoming = rasters.remove(&new).unwrap_or_default();
+        incoming.follows_zoom = false;
+        let outgoing = std::mem::replace(&mut *main, incoming);
+        rasters.insert(old, outgoing);
+    }
+
     pub fn multipage_activate(&mut self, page: PageId) {
         if page == self.page {
             return;
@@ -438,6 +473,7 @@ impl App {
             if self.multipage && self.doc().pages.iter().any(|p| p.id == page) {
                 let before = self.page;
                 self.page = page;
+                self.swap_page_pictures(before, page);
                 match self.shown_pages().into_iter().find(|(id, _)| *id == before) {
                     Some((_, old)) => {
                         let z = self.view.zoom;
@@ -447,8 +483,7 @@ impl App {
                 }
                 self.selection.clear();
                 self.focus.clear();
-                self.picked_layer = None;
-                self.selected_layers.clear();
+                self.keep_picked_master_layer(index);
             }
             if restricted {
                 self.sync_layer_ranges(None);
@@ -458,14 +493,26 @@ impl App {
         self.view.origin = self
             .view
             .to_screen(tracedraw_core::geometry::Point::new(r.x0, r.y0));
+        let before = self.page;
         self.page = page;
+        self.swap_page_pictures(before, page);
         self.selection.clear();
         self.focus.clear();
-        self.picked_layer = None;
-        self.selected_layers.clear();
+        self.keep_picked_master_layer(index);
         if restricted {
             self.sync_layer_ranges(None);
         }
+    }
+
+    /// A line, curve or measure being drawn click by click (or a drag
+    /// under way): a press goes on with it on the current page, also over
+    /// the facing page, and never makes another page current, which
+    /// dropped the line and started again where the click was (#4527).
+    pub fn drawing_under_way(&self) -> bool {
+        self.curve.as_ref().is_some_and(|c| !c.nodes.is_empty())
+            || self.three_point_base.is_some()
+            || !self.dimension_points.is_empty()
+            || !matches!(self.drag, crate::app::Drag::None)
     }
 
     /// In the Multipage View and a spread of facing pages, a press on
@@ -476,7 +523,7 @@ impl App {
     /// current page where only an object of another page of the spread
     /// lies makes that page current.
     pub fn multipage_press(&mut self, s: Pos2) -> bool {
-        if !self.shows_other_pages() {
+        if !self.shows_other_pages() || self.drawing_under_way() {
             return false;
         }
         let p = self.view.to_page(s);
@@ -1114,13 +1161,19 @@ pub fn draw_other_pages(
                 );
             }
         }
-        let name = doc
-            .pages
-            .get(index)
-            .map(|p| p.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| crate::i18n::trf("doc.page_n", &[("n", &(index + 1).to_string())]));
-        let color = if id == app.page {
+        // With facing pages one name under each spread, not one a page
+        // (#4527).
+        let Some(label) = page_label(doc, index) else {
+            continue;
+        };
+        let current = if facing {
+            doc.spread_at(index)
+                .pages()
+                .any(|i| doc.pages.get(i).is_some_and(|p| p.id == app.page))
+        } else {
+            id == app.page
+        };
+        let color = if current {
             crate::theme::Tokens::text()
         } else {
             crate::theme::Tokens::text_dim()
@@ -1128,16 +1181,58 @@ pub fn draw_other_pages(
         painter.text(
             paper.left_bottom() + egui::vec2(0.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("{}: {name}", index + 1),
+            label,
             egui::FontId::proportional(12.0),
             color,
         );
     }
 }
 
+/// The name shown under page `index`: its number and name; with facing
+/// pages, under the first page of a spread, the numbers and names of
+/// both its pages ("2-3: Page 2 / Page 3"), and none under the second
+/// (#4527).
+pub fn page_label(doc: &tracedraw_core::Document, index: usize) -> Option<String> {
+    let name = |i: usize| {
+        doc.pages
+            .get(i)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| crate::i18n::trf("doc.page_n", &[("n", &(i + 1).to_string())]))
+    };
+    let pages: Vec<usize> = if doc.facing().is_some() {
+        doc.spread_at(index).pages().filter(|i| *i < doc.pages.len()).collect()
+    } else {
+        vec![index]
+    };
+    match pages.as_slice() {
+        [a, b] if *a == index => Some(format!("{}-{}: {} / {}", a + 1, b + 1, name(*a), name(*b))),
+        [_, _] => None,
+        _ => Some(format!("{}: {}", index + 1, name(index))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4527: with facing pages a spread shows one name, both pages'
+    /// numbers and names, under its first page.
+    #[test]
+    fn a_spread_shows_one_page_name() {
+        let mut app = App::headless();
+        for _ in 0..3 {
+            app.add_page();
+        }
+        let doc = app.doc().clone();
+        assert_eq!(page_label(&doc, 1).as_deref(), Some("2: Page 2"));
+        app.set_facing_pages(true, tracedraw_core::spreads::PageSide::Right);
+        let doc = app.doc().clone();
+        assert_eq!(page_label(&doc, 0).as_deref(), Some("1: Page 1"));
+        assert_eq!(page_label(&doc, 1).as_deref(), Some("2-3: Page 2 / Page 3"));
+        assert_eq!(page_label(&doc, 2), None);
+        assert_eq!(page_label(&doc, 3).as_deref(), Some("4: Page 4"));
+    }
 
     /// #3434: going to another page keeps the zoom (the page centred at
     /// it the first time), going back shows a page as it was left, and
@@ -1737,6 +1832,32 @@ mod tests {
         assert_eq!(app.fit_rect(), app.page_rect());
     }
 
+    /// A click on the facing page swaps the pictures already drawn: the
+    /// page that was current keeps its picture as a page beside, and the
+    /// new current page shows its own until redrawn, so neither flickers
+    /// (#4527).
+    #[test]
+    fn the_facing_page_keeps_its_picture_when_it_becomes_current() {
+        let mut app = facing_app();
+        app.set_facing_pages(true, PageSide::Right);
+        app.fit_pending = false;
+        let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
+        // Marks telling the two pictures apart.
+        app.raster.borrow_mut().light_zoom = true;
+        let mut beside = crate::raster::Raster::default();
+        beside.defer = true;
+        beside.follows_zoom = true;
+        app.page_rasters.borrow_mut().insert(p3, beside);
+        app.multipage_activate(p3);
+        assert_eq!(app.page, p3);
+        let main = app.raster.borrow();
+        assert!(main.defer, "page 3's own picture on the canvas");
+        assert!(!main.follows_zoom);
+        let rasters = app.page_rasters.borrow();
+        assert!(rasters.get(&p2).is_some_and(|r| r.light_zoom), "page 2's beside it");
+        assert!(!rasters.contains_key(&p3));
+    }
+
     /// Objects of both pages of a spread selected together (#3488): a
     /// Shift+click on the facing page's object, with something selected,
     /// and a marquee over both pages bring the facing page's objects onto
@@ -2009,6 +2130,29 @@ mod tests {
         assert!(app.set_page_spacing(-3.0));
         assert_eq!(app.page_spacing(), 0.0);
         assert!(!app.set_page_spacing(f64::INFINITY));
+    }
+
+    /// #4527: a line drawn click by click goes on over another page; the
+    /// press does not make that page current.
+    #[test]
+    fn a_line_being_drawn_goes_on_over_another_page() {
+        let mut app = App::headless();
+        app.add_page();
+        let first = app.doc().pages[0].id;
+        app.page = first;
+        app.set_multipage(true);
+        app.fit_pending = false;
+        let r = app.multipage_layout()[1].1;
+        let on_second = app.view.to_screen(Point::new(r.x0 + 5.0, r.y0 + 5.0));
+        app.curve = Some(crate::app::CurveInProgress {
+            nodes: vec![(Point::new(5.0, 5.0), None)],
+            ..Default::default()
+        });
+        assert!(!app.multipage_press(on_second));
+        assert_eq!(app.page, first);
+        assert_eq!(app.curve.as_ref().map(|c| c.nodes.len()), Some(1));
+        app.curve = None;
+        assert!(app.multipage_press(on_second));
     }
 
     #[test]

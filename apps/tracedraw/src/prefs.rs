@@ -250,6 +250,11 @@ pub struct FormatPrefs {
     pub pdf_quality: u8,
     pub pdf_target: bool,
     pub pdf_target_mb: f64,
+    /// The target size in kilobytes (#4452).
+    pub pdf_target_kb: bool,
+    /// The PDF page size while compressing, and the custom one (#4617).
+    pub pdf_page: usize,
+    pub pdf_page_mm: (f64, f64),
     /// The unit of the bitmap size fields (#617).
     pub export_size_unit: usize,
     /// Bitmaps: the scale of the artwork (1 = as drawn, #617).
@@ -317,6 +322,9 @@ impl Default for FormatPrefs {
             pdf_quality: st.pdf_quality,
             pdf_target: st.pdf_target,
             pdf_target_mb: st.pdf_target_mb,
+            pdf_target_kb: st.pdf_target_kb,
+            pdf_page: st.pdf_page,
+            pdf_page_mm: st.pdf_page_mm,
             export_size_unit: st.size_unit,
             export_scale: st.scale,
             export_color_mode: st.color_mode,
@@ -386,6 +394,9 @@ pub struct LayoutPreset {
     pub booklet_up: usize,
     pub creep: f64,
     pub booklet_gap: f64,
+    /// The booklet bound at the top (#4515).
+    #[serde(default)]
+    pub booklet_top: bool,
     pub bleed: bool,
     pub bleed_limit: f64,
     pub crop_marks: bool,
@@ -620,6 +631,7 @@ impl LayoutPreset {
             booklet_up: st.booklet_up,
             creep: st.creep,
             booklet_gap: st.booklet_gap,
+            booklet_top: st.booklet_top,
             bleed: st.bleed,
             bleed_limit: st.bleed_limit,
             crop_marks: st.crop_marks,
@@ -684,6 +696,7 @@ impl LayoutPreset {
         st.booklet_up = self.booklet_up.min(3);
         st.creep = num(self.creep, 0.0, 20.0, 0.0);
         st.booklet_gap = num(self.booklet_gap, 0.0, 100.0, 0.0);
+        st.booklet_top = self.booklet_top;
         st.bleed = self.bleed;
         st.bleed_limit = num(self.bleed_limit, 0.0, 50.0, d.bleed_limit);
         st.crop_marks = self.crop_marks;
@@ -1050,6 +1063,20 @@ impl FormatPrefs {
             } else {
                 d.pdf_target_mb
             },
+            pdf_target_kb: self.pdf_target_kb,
+            pdf_page: if self.pdf_page < crate::export::PDF_PAGE_SIZES.len() {
+                self.pdf_page
+            } else {
+                0
+            },
+            pdf_page_mm: {
+                let ok = |v: f64| v.is_finite() && (10.0..=5000.0).contains(&v);
+                if ok(self.pdf_page_mm.0) && ok(self.pdf_page_mm.1) {
+                    self.pdf_page_mm
+                } else {
+                    d.pdf_page_mm
+                }
+            },
             remember: self.remember_last,
             size_unit: if self.export_size_unit < EXPORT_SIZE_UNITS.len() {
                 self.export_size_unit
@@ -1087,6 +1114,9 @@ impl FormatPrefs {
         self.pdf_quality = st.pdf_quality;
         self.pdf_target = st.pdf_target;
         self.pdf_target_mb = st.pdf_target_mb;
+        self.pdf_target_kb = st.pdf_target_kb;
+        self.pdf_page = st.pdf_page;
+        self.pdf_page_mm = st.pdf_page_mm;
         self.export_size_unit = st.size_unit;
         self.export_scale = st.scale;
         self.export_color_mode = st.color_mode;
@@ -1747,6 +1777,21 @@ mod tests {
         // Preferences from before have no size: as drawn, in pixels.
         let old: ExportPreset = serde_json::from_str(r#"{"name":"x","format":2}"#).expect("old");
         assert_eq!((old.size_unit, old.scale), (0, 1.0));
+    }
+
+    #[test]
+    fn the_print_range_applied_stays_for_the_session() {
+        // #4531: Apply keeps the print range; the next Print dialog starts
+        // with it.
+        use crate::ui::dialogs::Dialog;
+        let mut app = crate::app::App::headless();
+        app.print_range_applied = Some((2, "2-3".into(), 1, 4));
+        app.print();
+        let Dialog::Print(st) = &app.dialog else {
+            panic!("print dialog");
+        };
+        assert_eq!((st.range, st.pages.as_str(), st.parity, st.copies), (2, "2-3", 1, 4));
+        assert!(st.all_pages);
     }
 
     #[test]

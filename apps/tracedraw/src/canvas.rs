@@ -190,6 +190,7 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     // while transforming on (Options > Display, #3569), the objects
     // themselves are drawn there too.
     let live = preview.filter(|_| app.settings.live_transform_preview);
+    LIVE_PREVIEW_SHOWN.with(|c| c.set(false));
     draw_page(app, painter, rect, live);
     crate::pixel_edit_app::draw(app, painter);
     let doc: &Document = app.doc();
@@ -202,11 +203,12 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     }
     // Selection.
     match preview {
-        Some(_) if !shows_transform_outline(app, live.is_some()) => {}
+        Some(_) if !shows_transform_outline(app, LIVE_PREVIEW_SHOWN.with(|c| c.get())) => {}
         Some(t) => draw_transform_outline(app, painter, t),
         None => draw_selection(app, painter, None),
     }
     draw_table_cells(app, painter);
+    draw_chosen_live_fill(app, painter);
     crate::table_tool::draw_table_drag(app, painter);
     crate::variable_outline::draw_width_nodes(app, painter);
     crate::join_tool::draw_join_ends(app, painter);
@@ -745,6 +747,57 @@ fn draw_page_margins(app: &App, painter: &Painter) {
     }
 }
 
+/// The page border and the bleed line: those drawn under the drawing
+/// (`above` false), or those Options asks over it (`above` true, #4527).
+fn paint_border_and_bleed(app: &App, painter: &Painter, paper: ERect, shown: Rect, above: bool) {
+    if app.show_page_border && app.settings.page_border_above == above {
+        painter.rect_stroke(
+            paper,
+            0.0,
+            page_border_stroke(app),
+            epaint::StrokeKind::Outside,
+        );
+        // Over the drawing, the other pages shown (a spread, the
+        // Multipage View) get theirs again too: the drawing across the
+        // spine covered them.
+        if above && app.shows_other_pages() {
+            for (id, r) in app.shown_pages() {
+                if id == app.page {
+                    continue;
+                }
+                let r = app.view.rect_to_screen(r);
+                painter.rect_stroke(
+                    ERect::from_min_max(r.min.round(), r.max.round()),
+                    0.0,
+                    page_border_stroke(app),
+                    epaint::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+    if app.show_bleed && app.settings.bleed_above == above {
+        let b = app.doc().metadata.bleed.max(0.0);
+        if b > 0.0 {
+            // Around the whole spread with facing pages, not at the
+            // spine (#1660).
+            let around = if app.doc().facing().is_some() {
+                app.shown_spread_rect(app.page)
+                    .map(|r| r.union(shown))
+                    .unwrap_or(shown)
+            } else {
+                shown
+            };
+            let r = app.view.rect_to_screen(around.inflate(b, b));
+            painter.rect_stroke(
+                r,
+                0.0,
+                EStroke::new(1.0, Tokens::page_border()),
+                epaint::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
 /// The window's background, the page with its shadow and border, bleed
 /// and printable area, the grids, and the objects rendered (`preview`
 /// moves the selection while it is dragged).
@@ -878,6 +931,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         // at the same view the picture was drawn for.
         raster.zoom_target = app.zoom_glide.target_view();
     }
+    let asked = preview_ids.clone();
     let main = app.raster.borrow_mut().texture(
         painter.ctx(),
         doc,
@@ -894,6 +948,13 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         (app.view_mode == crate::app::ViewMode::Pixels).then(|| app.document_dpi()),
     );
     let main_rendered = app.raster.borrow().render_count() != renders_before;
+    LIVE_PREVIEW_SHOWN.with(|c| {
+        c.set(asked.is_some_and(|(ids, t)| {
+            app.raster
+                .borrow()
+                .shows_preview(app.page, revision, &ids, t)
+        }))
+    });
     // The whole page drawn small, with what is drawn beside it (#2354),
     // for where the picture does not reach while the view moves (#2048).
     // Not while something is previewed or only part of the drawing
@@ -959,35 +1020,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             crate::multipage::draw_other_papers(app, painter, rect);
         }
         painter.rect_filled(paper, 0.0, Tokens::PAGE);
-        if app.show_page_border {
-            painter.rect_stroke(
-                paper,
-                0.0,
-                page_border_stroke(app),
-                epaint::StrokeKind::Outside,
-            );
-        }
-        if app.show_bleed {
-            let b = app.doc().metadata.bleed.max(0.0);
-            if b > 0.0 {
-                // Around the whole spread with facing pages, not at the
-                // spine (#1660).
-                let around = if app.doc().facing().is_some() {
-                    app.shown_spread_rect(app.page)
-                        .map(|r| r.union(shown))
-                        .unwrap_or(shown)
-                } else {
-                    shown
-                };
-                let r = view.rect_to_screen(around.inflate(b, b));
-                painter.rect_stroke(
-                    r,
-                    0.0,
-                    EStroke::new(1.0, Tokens::page_border()),
-                    epaint::StrokeKind::Outside,
-                );
-            }
-        }
+        paint_border_and_bleed(app, painter, paper, shown, false);
         if app.show_printable_area {
             // Printable area: the page minus the printer's hard margins, as
             // the system reports them, else a typical 5 mm (#1924).
@@ -1018,7 +1051,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         // see-through object showed twice as dark there until the whole
         // picture came (#3639).
         #[cfg(not(target_arch = "wasm32"))]
-        let incoming = app.raster.borrow().incoming(view);
+        let incoming = app.raster.borrow().incoming(view, painter.ctx().pixels_per_point());
         #[cfg(not(target_arch = "wasm32"))]
         let covered: &[ERect] = incoming.as_ref().map_or(&[], |i| &i.2);
         #[cfg(target_arch = "wasm32")]
@@ -1058,6 +1091,9 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     crate::effect_drag_preview::paint(app, painter, revision, shown_rev);
 
     if !clean_sheet {
+        // The page border and the bleed over the drawing, when Options
+        // asks (#4527).
+        paint_border_and_bleed(app, painter, paper, shown, true);
         draw_page_margins(app, painter);
         if app.mask_outside_page {
             mask_outside_pages(app, painter, rect, paper);
@@ -2403,6 +2439,22 @@ fn draw_content_links(app: &App, painter: &Painter) {
     }
 }
 
+/// The live fill chosen with Ctrl+click (#4300): its area outlined.
+fn draw_chosen_live_fill(app: &App, painter: &Painter) {
+    let Some(path) = app.chosen_live_fill_path() else {
+        return;
+    };
+    let stroke = EStroke::new(1.5, Tokens::SELECTION);
+    for (mut pts, closed) in flatten(&path, &app.view) {
+        if closed {
+            if let Some(first) = pts.first().copied() {
+                pts.push(first);
+            }
+        }
+        painter.extend(egui::Shape::dashed_line(&pts, stroke, 5.0, 3.0));
+    }
+}
+
 /// Active table cells (Table tool): a filled highlight over each selected cell.
 fn draw_table_cells(app: &App, painter: &Painter) {
     let Some(e) = &app.table_edit else {
@@ -2498,9 +2550,17 @@ pub(crate) fn start_frame(app: &App) -> Option<Rect> {
         .filter(|r| r.width().is_finite() && r.height().is_finite())
 }
 
+thread_local! {
+    /// The page drawn this frame is a whole render of the live drag
+    /// preview as the drag stands now (#4475).
+    static LIVE_PREVIEW_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether the drag outline shows while the selection is transformed:
-/// always, unless the objects are drawn where they go (`live`) and
-/// Options > Display has the outline over them off (#3704).
+/// always, unless the objects are drawn where they go (`live`: the page
+/// shown is the render of the drag as it stands, not an earlier
+/// position, one on its way or one that failed, #4475) and Options >
+/// Display has the outline over them off (#3704).
 fn shows_transform_outline(app: &App, live: bool) -> bool {
     !live || app.settings.transform_outline_over_objects
 }
@@ -2534,6 +2594,14 @@ pub fn draw_transform_outline(app: &App, painter: &Painter, t: Affine) {
 /// not the one beneath it (#3569). A symmetry out of edit mode goes
 /// whole: its copies too, also those of one inside a group.
 pub fn transform_outline_paths(app: &App, s: &tracedraw_core::Shape, t: Affine) -> Vec<BezPath> {
+    // A symbol instance, alone or inside groups, shows its symbol's
+    // objects, not the stand-in square an instance has without its
+    // symbol table (#4474).
+    let drawn = s
+        .holds_symbol_instance()
+        .then(|| app.with_symbols_drawn(s))
+        .flatten();
+    let s = drawn.as_ref().unwrap_or(s);
     let mut moved = s.clone();
     moved.transform_by(t);
     let mut paths = Vec::new();
@@ -2683,6 +2751,10 @@ fn draw_text_path_preview(app: &App, painter: &Painter, p: Point) {
 /// line out past the frame too, so where the contents sit inside it can
 /// be seen while the frame is placed or its contents edited (#3804).
 fn draw_clip_contents_outline(app: &App, painter: &Painter, preview: Option<Affine>) {
+    // Options > Display > Dashed outline of clip frame contents.
+    if !app.settings.clip_contents_outline {
+        return;
+    }
     let shapes = app.selected_rc();
     let [s] = shapes.as_slice() else {
         return;
@@ -2907,6 +2979,9 @@ pub(crate) fn pick_node_marks_every(shapes: &[tracedraw_core::Shape]) -> Vec<Poi
         }
         let transform = parent * s.transform;
         match &s.kind {
+            // A formula is set like a text: no marks, the letters' nodes
+            // would cover it (#4453).
+            ShapeKind::Path { .. } if crate::formula::FormulaSpec::of_shape(s).is_some() => {}
             ShapeKind::Path { path, .. } if s.spline.is_none() => {
                 out.extend(
                     tracedraw_core::nodes::nodes(path)
@@ -3253,35 +3328,64 @@ fn draw_edited_clip_frame(app: &App, painter: &Painter) {
     }
 }
 
+/// Positions in an immutable document revision, not copies of the shapes.
+#[derive(Default)]
+pub(crate) struct CanvasMarkers {
+    key: Option<(u64, u64, tracedraw_core::PageId)>,
+    text: Vec<(usize, usize)>,
+    clips: Vec<(usize, usize)>,
+}
+
+impl App {
+    pub(crate) fn for_canvas_marker(&self, text: bool, mut visit: impl FnMut(&tracedraw_core::Shape)) {
+        let Ok(page) = self.doc().page(self.page) else {
+            return;
+        };
+        let key = (self.engine.instance(), self.engine.revision(), self.page);
+        let mut index = self.canvas_markers.borrow_mut();
+        if index.key != Some(key) {
+            index.key = Some(key);
+            index.text.clear();
+            index.clips.clear();
+            for (layer, l) in page.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+                for (i, s) in l.shapes.iter().enumerate().filter(|(_, s)| s.visible) {
+                    match &s.kind {
+                        ShapeKind::Text { frame: Some(_), on_path: None, .. } => {
+                            index.text.push((layer, i));
+                        }
+                        ShapeKind::ClipFrame { contents, .. } if contents.is_empty() => {
+                            index.clips.push((layer, i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let entries = if text { &index.text } else { &index.clips };
+        for &(layer, i) in entries {
+            if let Some(shape) = page.layers.get(layer).and_then(|l| l.shapes.get(i)) {
+                visit(shape);
+            }
+        }
+    }
+}
+
 /// Empty clip frames show two grey diagonals on screen (Options >
 /// Clip Frames > Show lines in empty clip frames).
 fn draw_empty_clip_frames(app: &App, painter: &Painter) {
     if !app.settings.clip_frame.empty_lines {
         return;
     }
-    let Ok(page) = app.doc().page(app.page) else {
-        return;
-    };
     let stroke = EStroke::new(1.0, Color32::from_gray(160));
-    for s in page
-        .layers
-        .iter()
-        .filter(|l| l.visible)
-        .flat_map(|l| &l.shapes)
-    {
-        if app.symbol_edit_index().is_some() && app.outside_clip_edit(s.id) {
-            continue;
+    let isolated = app.symbol_edit_index().is_some();
+    app.for_canvas_marker(false, |s| {
+        if isolated && app.outside_clip_edit(s.id) {
+            return;
         }
-        if let ShapeKind::ClipFrame { contents, .. } = &s.kind {
-            if contents.is_empty() && s.visible {
-                for (a, b) in
-                    empty_frame_marks(&s.page_path(), 0.25 / app.view.zoom.max(0.05) as f64)
-                {
-                    painter.line_segment([app.view.to_screen(a), app.view.to_screen(b)], stroke);
-                }
-            }
+        for (a, b) in empty_frame_marks(&s.page_path(), 0.25 / app.view.zoom.max(0.05) as f64) {
+            painter.line_segment([app.view.to_screen(a), app.view.to_screen(b)], stroke);
         }
-    }
+    });
 }
 
 /// The two diagonals of an empty clip frame's box, kept to the parts that
@@ -5487,6 +5591,53 @@ mod tests {
         assert!(!holds_a_symbol(&plain));
     }
 
+    /// #4474: the drag outline of a symbol instance, alone or nested two
+    /// groups deep with offsets, is the symbol's 50 x 30 rectangle where
+    /// it will drop, not a 10 x 10 stand-in.
+    #[test]
+    fn the_drag_outline_of_a_symbol_is_its_objects() {
+        use kurbo::Shape as _;
+        use tracedraw_core::document::Symbol;
+        use tracedraw_core::{Command, Rect, Shape, ShapeId};
+        let mut app = App::headless();
+        app.run(Command::AddSymbol {
+            symbol: Symbol {
+                name: "Box".into(),
+                shape: Shape::new(
+                    ShapeId(900),
+                    ShapeKind::Rect {
+                        rect: Rect::new(0.0, 0.0, 50.0, 30.0),
+                        radius: 0.0,
+                        corners: None,
+                    },
+                ),
+            },
+        });
+        let index = app.doc().symbols.len() - 1;
+        let mut inst = Shape::new(ShapeId(901), ShapeKind::SymbolInstance { index });
+        inst.transform = Affine::translate((5.0, 0.0));
+        let t = Affine::translate((100.0, 10.0));
+        let b = transform_outline_paths(&app, &inst, t)[0].bounding_box();
+        assert!(
+            (b.width() - 50.0).abs() < 1e-6 && (b.height() - 30.0).abs() < 1e-6,
+            "{b:?}"
+        );
+        assert!((b.x0 - 105.0).abs() < 1e-6 && (b.y0 - 10.0).abs() < 1e-6, "{b:?}");
+        let mut inner = Shape::new(ShapeId(902), ShapeKind::Group { children: vec![inst] });
+        inner.transform = Affine::translate((0.0, 20.0));
+        let mut outer = Shape::new(ShapeId(903), ShapeKind::Group { children: vec![inner] });
+        outer.transform = Affine::translate((7.0, 0.0));
+        let mut b = Rect::ZERO;
+        for (i, p) in transform_outline_paths(&app, &outer, t).iter().enumerate() {
+            b = if i == 0 { p.bounding_box() } else { b.union(p.bounding_box()) };
+        }
+        assert!(
+            (b.width() - 50.0).abs() < 1e-6 && (b.height() - 30.0).abs() < 1e-6,
+            "{b:?}"
+        );
+        assert!((b.x0 - 112.0).abs() < 1e-6 && (b.y0 - 30.0).abs() < 1e-6, "{b:?}");
+    }
+
     /// The drag outline of an object a perspective (or an envelope)
     /// reshapes shows the reshaped object, not the plain one beneath it
     /// (#3569); without the warp it is the plain outline as before.
@@ -5561,6 +5712,51 @@ mod tests {
         assert!(shows_transform_outline(&app, false));
         let old: crate::settings::Settings = serde_json::from_str("{}").expect("old settings");
         assert!(old.transform_outline_over_objects, "on for settings saved before");
+    }
+
+    /// Options > Display can hide the dashed outlines a selected clip
+    /// frame draws of what it holds; on by default and for settings saved
+    /// before the box existed.
+    #[test]
+    fn the_dashed_outline_of_clip_frame_contents_can_be_hidden() {
+        let ctx = egui::Context::default();
+        let mut app = App::headless();
+        let frame = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let content = tracedraw_core::Shape::new(
+            tracedraw_core::ShapeId(2),
+            ShapeKind::Rect {
+                rect: Rect::new(50.0, 50.0, 150.0, 150.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let id = app
+            .new_shape(ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![content],
+            })
+            .expect("clip frame");
+        app.select(vec![id]);
+        let mut drawn = |app: &App| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_clip_contents_outline(app, ui.painter(), None);
+            });
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+        assert!(app.settings.clip_contents_outline);
+        assert!(drawn(&app) > 0, "dashes drawn by default");
+        app.settings.clip_contents_outline = false;
+        assert_eq!(drawn(&app), 0, "nothing drawn when off");
+        let old: crate::settings::Settings = serde_json::from_str("{}").expect("old settings");
+        assert!(old.clip_contents_outline, "on for settings saved before");
     }
 
     /// With Show objects while transforming, a scale drag draws the

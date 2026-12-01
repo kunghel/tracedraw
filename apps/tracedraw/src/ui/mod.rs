@@ -4,6 +4,7 @@
 //! palette under the canvas, status bar at the bottom.
 
 pub mod about;
+pub mod hover_open;
 pub mod ai_bar;
 pub mod ai_docker;
 pub mod ai_generate_docker;
@@ -48,6 +49,7 @@ pub mod dimension_bar;
 pub mod distort_bar;
 pub mod doc_properties;
 pub mod docker_form;
+pub mod form_grid;
 pub mod dockers;
 pub mod dockers2;
 pub mod drawing_bars;
@@ -61,6 +63,7 @@ pub mod export_docker;
 pub mod extrude_bar;
 pub mod field;
 pub mod flare;
+pub mod serials;
 pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
@@ -120,6 +123,7 @@ pub mod screen_margins;
 pub mod select_same_docker;
 pub mod shaping_docker;
 pub mod shelf_docker;
+pub mod simple;
 pub mod sizes;
 pub mod slider;
 pub mod status;
@@ -164,6 +168,7 @@ pub mod transform_docker;
 pub mod transform_each;
 pub mod transparency_docker;
 pub mod shape_gen_docker;
+pub mod fill_gallery;
 pub mod grid_docker;
 pub mod math_shapes_docker;
 pub mod symbol_scatter_docker;
@@ -539,6 +544,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     if ctx.global_style().interaction.tooltip_delay != delay {
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = delay);
     }
+    // Options > Display > Open lists on hover.
+    crate::ui::hover_open::set_enabled(&ctx, app.settings.hover_opens_lists);
     // Combo box lists as tall as the window allows before they scroll
     // (#3492).
     let room = crate::ui::keynav::list_height(ctx.content_rect().height());

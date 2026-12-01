@@ -152,6 +152,7 @@ mod hunspell;
 mod i18n;
 mod image_dpi;
 mod insert_object;
+mod embed_file;
 mod import_place;
 mod imposition;
 #[cfg(test)]
@@ -166,6 +167,7 @@ mod join_tool;
 mod kind_nodes;
 mod knife;
 mod lens;
+mod live_fill_pick;
 mod live_guides;
 #[cfg(test)]
 mod macos_package;
@@ -461,6 +463,23 @@ fn roomy_thread_stacks() {
     }
 }
 
+/// Windows answers a look at an empty card reader or disc drive with a
+/// "no disk" box of its own that can sit behind the window and leave
+/// TraceDraw waiting on it (#4706); the look just fails instead.
+#[cfg(windows)]
+fn quiet_drive_errors() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
+    };
+    // SAFETY: SetErrorMode only sets this process's error mode flags.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    }
+}
+
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+fn quiet_drive_errors() {}
+
 /// The desktop program: the window, with the command line's files and
 /// options (see `docs/behavior/about-and-startup.md`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -483,6 +502,7 @@ pub fn run() -> eframe::Result<()> {
     // The log in a file too and panics reported: the Windows build has no
     // console to show them (#570).
     startup_log::init();
+    quiet_drive_errors();
     updates::clean_leftovers();
     tracedraw_text::install();
     tracedraw_io::emf::install();
@@ -599,6 +619,8 @@ pub fn run() -> eframe::Result<()> {
             .with_title("TraceDraw")
             .with_app_id(splash::APP_ID)
             .with_icon(splash::window_icon())
+            // In front of the windows already open (#4584).
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
     } else {
         splash::main_window_builder(&settings, plain)
     };
@@ -1240,6 +1262,16 @@ impl eframe::App for Shell {
         files::run_finished(app, ui.ctx());
         // Clipboard pictures are read and encoded away from the UI thread.
         app.poll_clipboard_paste();
+        app.poll_text_paste_read();
+        // A paste shortcut next frame goes to a field or a table cell,
+        // which take the text read with the key; else the paste reads the
+        // clipboard off this thread (#4636).
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        clipboard::note_paste_reads_text_now(
+            ui.ctx().egui_wants_keyboard_input()
+                || (app.table_edit.is_some()
+                    && matches!(app.tool, crate::tools::Tool::Table | crate::tools::Tool::Text)),
+        );
         // Files a later start handed over (one try_recv when none came).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(inbox) = &mut self.handed_over {

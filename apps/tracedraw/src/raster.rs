@@ -22,7 +22,7 @@ use tracedraw_core::{geometry::Affine, Document, PageId, ShapeId};
 use tracedraw_render::{render_page, Preview, RenderOptions, ViewTransform};
 #[cfg(not(target_arch = "wasm32"))]
 use tracedraw_render::{
-    render_page_cancellable, render_page_on_one_thread_cancellable, render_page_progressive,
+    render_page_cancellable, render_page_on_one_thread_cancellable, render_page_progressive_prepared,
 };
 
 /// How long the view must rest, seconds, before a moved view is
@@ -365,6 +365,10 @@ pub struct Raster {
     /// take instead of a copy of its own (no threads in the browser).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub snapshot: Option<std::sync::Arc<Document>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    progressive_page: Option<std::sync::Arc<tracedraw_render::ProgressivePage>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    requested_picture: Option<Key>,
     /// What the page's objects cover (page mm), with the revision it was
     /// measured at: a page beside the current one shows its objects off
     /// the page too, and measuring them every frame would cost time
@@ -658,6 +662,8 @@ impl Raster {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.job = None;
+            self.progressive_page = None;
+            self.requested_picture = None;
             self.rested = None;
             self.backdrop = None;
             self.backdrop_job = None;
@@ -772,6 +778,7 @@ impl Raster {
         pixel_dpi: Option<f64>,
     ) -> Option<(TextureId, Rect)> {
         let ppp = ctx.pixels_per_point();
+        let rect = whole_device_pixels(rect, ppp);
         // The picture is drawn for the view the wheel's glide lands at,
         // not for the view on its way to it: one render a turn, not one
         // for a zoom the glide has already passed. The Pixels view is
@@ -812,6 +819,8 @@ impl Raster {
                 .zip(pixel_dpi)
                 .map(|(win, dpi)| ((dpi * 1000.0).round() as u64, win.ix0, win.iy1)),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.requested_picture = Some(key.clone()); }
         let vt = match (window, pixel_dpi) {
             // One render pixel per document pixel, the window's top-left
             // one at the corner.
@@ -1122,6 +1131,16 @@ impl Raster {
                 let (t, r) = std::sync::mpsc::channel();
                 (Some(t), Some(r))
             };
+            if self.progressive_page.as_ref().is_some_and(|p| !p.matches(&doc, page)) {
+                self.progressive_page = None;
+            }
+            let prepared = (bands_tx.is_some() && opts.preview.is_none() && opts.focus.is_none())
+                .then(|| self.progressive_page.get_or_insert_with(|| {
+                    std::sync::Arc::new(tracedraw_render::ProgressivePage::new(doc.clone(), page))
+                }).clone());
+            let first = ctx.input(|i| i.pointer.hover_pos())
+                .filter(|p| !self.follows_zoom && rect.contains(*p))
+                .map_or(h / 2, |p| ((p.y - rect.top()) * ppp).clamp(0.0, h as f32) as u32);
             std::thread::spawn(move || {
                 #[cfg(test)]
                 let _held = hold.as_ref().map(|m| m.lock());
@@ -1135,7 +1154,7 @@ impl Raster {
                                 band_wake.request_repaint();
                             }
                         };
-                        render_page_progressive(&doc, page, &opts, &gives_up, h / 2, &band)
+                        render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref())
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up),
                 }
@@ -1422,13 +1441,25 @@ impl Raster {
     /// see-through object there is drawn twice, darker, until the whole
     /// picture comes (#3639).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn incoming(&self, view: &View) -> Option<(TextureId, Rect, Vec<Rect>)> {
+    pub fn incoming(&self, view: &View, ppp: f32) -> Option<(TextureId, Rect, Vec<Rect>)> {
         let job = self.job.as_ref()?;
-        if job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let requested = self.requested_picture.as_ref()?;
+        if job.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || job.key.zoom != view.zoom || !job.key.same_but_view(requested, true)
+        {
             return None;
         }
         let tex = job.incoming.as_ref()?.id();
-        let at = view.rect_to_screen(job.page_rect?);
+        let page = job.page_rect?;
+        let zoom = f64::from(view.zoom * ppp);
+        if (page.width() * zoom - f64::from(job.size.0)).abs() >= 0.01
+            || (page.height() * zoom - f64::from(job.size.1)).abs() >= 0.01
+        {
+            return None;
+        }
+        let at = view.rect_to_screen(page);
+        let min = (at.min.to_vec2() * ppp).round() / ppp;
+        let at = Rect::from_min_size(min.to_pos2(), egui::vec2(job.size.0 as f32 / ppp, job.size.1 as f32 / ppp));
         let covered = band_rects(at, job.size.1, &job.arrived);
         Some((tex, at, covered))
     }
@@ -1511,6 +1542,21 @@ impl Raster {
         }
         self.key = Some(key);
         self.page_rect = page_rect;
+    }
+
+    /// Whether the picture shown is a whole render of `page` at
+    /// `revision` with exactly `ids` moved by `t`: the live drag preview
+    /// has caught up with the drag (#4475). A render still on its way, a
+    /// picture of an earlier position or one that failed is not.
+    pub fn shows_preview(&self, page: PageId, revision: u64, ids: &[ShapeId], t: Affine) -> bool {
+        self.texture.is_some()
+            && self.key.as_ref().is_some_and(|k| {
+                k.page == page
+                    && k.revision == revision
+                    && k.preview.as_ref().is_some_and(|(set, c)| {
+                        *c == t.as_coeffs() && set.len() == ids.len() && ids.iter().all(|i| set.contains(i))
+                    })
+            })
     }
 
     /// Let go of the pictures kept of other zooms, as when the view has
@@ -1633,6 +1679,25 @@ fn band_rects(at: Rect, h: u32, rows: &[(u32, u32)]) -> Vec<Rect> {
         .into_iter()
         .map(|(a, b)| Rect::from_min_max(egui::pos2(at.left(), y(a)), egui::pos2(at.right(), y(b))))
         .collect()
+}
+
+/// `rect` grown outward to whole device pixels at `ppp` device pixels per
+/// point: the picture still covers the whole canvas, and its size and
+/// place stay on the pixel grid from one zoom step to the next.
+fn whole_device_pixels(rect: Rect, ppp: f32) -> Rect {
+    let ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    let snap = |v: f32, up: bool| {
+        let p = v * ppp;
+        (if up { p.ceil() } else { p.floor() }) / ppp
+    };
+    Rect::from_min_max(
+        egui::pos2(snap(rect.min.x, false), snap(rect.min.y, false)),
+        egui::pos2(snap(rect.max.x, true), snap(rect.max.y, true)),
+    )
 }
 
 /// The pixels of a `w` by `h` picture rendered with `vt` that the page
@@ -2170,6 +2235,25 @@ mod tests {
         });
         full.textures_delta.clear();
         out.expect("texture")
+    }
+
+    /// The picture's edges sit on whole device pixels, also when the canvas
+    /// does not: the page does not move by a pixel while zooming.
+    #[test]
+    fn the_picture_sits_on_whole_device_pixels() {
+        static TURNS: Turns = Turns::new();
+        let ctx = Context::default();
+        let doc = Document::new("t", Size::new(100.0, 50.0));
+        let rect = Rect::from_min_max(egui::pos2(10.4, 20.6), egui::pos2(330.3, 220.7));
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        let (_, screen) = pass(&ctx, &mut raster, &doc, &View::default(), rect, 0.0);
+        let ppp = ctx.pixels_per_point();
+        for v in [screen.min.x, screen.min.y, screen.max.x, screen.max.y] {
+            assert!((v * ppp - (v * ppp).round()).abs() < 1e-3, "{screen:?}");
+        }
     }
 
     /// A pan shows the last render moved into place at once, and renders
@@ -3263,6 +3347,52 @@ mod tests {
             .expect("texture");
         assert_eq!(at, rect);
         assert_eq!(raster.texture.as_ref().map(|t| t.size()), Some([400, 400]));
+    }
+
+    /// #4475: the picture counts as the live drag preview only when it
+    /// was drawn for the drag as it stands: same objects, same move,
+    /// same drawing state.
+    #[test]
+    fn a_picture_shows_the_preview_only_for_its_own_drag() {
+        let ctx = Context::default();
+        let doc = Document::new("t", Size::new(100.0, 50.0));
+        let page = doc.pages[0].id;
+        let view = View {
+            zoom: 4.0,
+            origin: egui::pos2(0.0, 300.0),
+        };
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let mut raster = Raster::default();
+        let ids = vec![ShapeId(7)];
+        let t = Affine::translate((5.0, 0.0));
+        assert!(!raster.shows_preview(page, 1, &ids, t), "nothing drawn yet");
+        let mut drawn = false;
+        for _ in 0..400 {
+            let _ = raster.texture(
+                &ctx,
+                &doc,
+                page,
+                &view,
+                rect,
+                Some((ids.clone(), t)),
+                1,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+            );
+            if raster.shows_preview(page, 1, &ids, t) {
+                drawn = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(drawn, "the render of this drag is shown");
+        assert!(!raster.shows_preview(page, 1, &ids, Affine::translate((6.0, 0.0))));
+        assert!(!raster.shows_preview(page, 2, &ids, t));
+        assert!(!raster.shows_preview(page, 1, &[ShapeId(8)], t));
     }
 
     /// The browser has no clock behind std::time: asking it the time

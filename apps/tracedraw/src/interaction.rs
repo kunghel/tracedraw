@@ -82,6 +82,10 @@ pub(crate) fn handle_point(b: Rect, h: Handle) -> Point {
 /// How near the centre of rotation the pointer grabs it, screen pixels.
 const PIVOT_PX: f32 = 8.0;
 
+/// How far past the pick distance, in screen pixels, a press beside the
+/// selection still moves it rather than the object behind (#4167).
+const SELECTION_EDGE_PX: f64 = 5.0;
+
 /// `p` turned about `from` onto the nearest multiple of `step_deg`,
 /// keeping how far it reaches along that direction (Ctrl while drawing
 /// lines and curves).
@@ -977,7 +981,7 @@ impl App {
     /// first, each in page space; a child group counts only where one of
     /// its own objects is. The children of a clip frame are its contents,
     /// and only where they show: inside the frame.
-    fn children_hit(
+    pub(crate) fn children_hit(
         &self,
         g: &tracedraw_core::Shape,
         p: Point,
@@ -1102,6 +1106,22 @@ impl App {
         true
     }
 
+    /// The object of a clip frame's contents under `p`, when the topmost
+    /// object there is a clip frame and none of what lies inside it there
+    /// is selected yet (#4470).
+    pub fn clip_content_at(&self, p: Point) -> Option<ShapeId> {
+        let chain = self.hit_chain(p);
+        let top = *chain.first()?;
+        let frame = self.doc().find_shape(top)?;
+        if !matches!(frame.kind, ShapeKind::ClipFrame { .. }) {
+            return None;
+        }
+        if chain[1..].iter().any(|id| self.selection.contains(id)) {
+            return None;
+        }
+        chain.get(1).copied()
+    }
+
     /// Ctrl+click: one group level further in at `p` than what is selected
     /// there (the first level inside the topmost group when nothing of it
     /// is), down to the innermost object.
@@ -1139,13 +1159,43 @@ impl App {
     /// one over an object that is not selected takes the press, as in
     /// CorelDRAW (#2640: over a picture first, then over any object, a
     /// shape or a group too); over what is selected the press still moves
-    /// the selection. The rotation handles of a guideline in rotate mode
-    /// win over everything.
+    /// the selection. A line or an object with no fill, hit on its
+    /// outline, takes the press too: it lies on the guideline, and the
+    /// guideline can still be taken anywhere else along it (#4651). The
+    /// rotation handles of a guideline in rotate mode win over everything.
     pub fn guide_wins_press(&self, p: Point) -> bool {
         if self.guide_rotate.is_some() {
             return true;
         }
-        self.over_selection(p) != Some(true)
+        if self.over_selection(p) == Some(true) {
+            return false;
+        }
+        let fill_open = self.doc().metadata.fill_open_curves;
+        let tol = self.object_pick_tol();
+        let on_outline = self
+            .hit_chain(p)
+            .last()
+            .and_then(|id| self.doc().find_shape(*id).map(|s| (*id, s)))
+            .is_some_and(|(id, s)| {
+                let unfilled = (s.kind.is_open_curve() && !fill_open)
+                    || (matches!(s.fill, Fill::None)
+                        && matches!(
+                            s.kind,
+                            ShapeKind::Path { .. }
+                                | ShapeKind::Rect { .. }
+                                | ShapeKind::Ellipse { .. }
+                                | ShapeKind::Polygon { .. }
+                        ));
+                if !unfilled {
+                    return false;
+                }
+                use tracedraw_core::geometry::ParamCurveNearest as _;
+                let to_page = self.doc().parent_transform(id).unwrap_or_default();
+                (to_page * s.page_path())
+                    .segments()
+                    .any(|seg| seg.nearest(p, 1e-6).distance_sq.sqrt() <= tol)
+            });
+        !on_outline
     }
 
     /// Whether a Pick press at `p` lands on what is selected: `None`
@@ -1239,10 +1289,36 @@ impl App {
     /// object chosen inside a group stays chosen, so a drag moves it alone,
     /// #849), else with `ctrl` the object one group level in, else the
     /// topmost object.
+    /// The selected object whose edge `p` lies on or just beside (within
+    /// [`SELECTION_EDGE_PX`] screen pixels past the pick distance), when
+    /// `top`, the object the press hits, is drawn behind it or there is
+    /// none (#4167).
+    fn selection_just_beside(&self, p: Point, top: Option<ShapeId>) -> Option<ShapeId> {
+        if self.selection.is_empty() {
+            return None;
+        }
+        let reach = self.object_pick_tol() + SELECTION_EDGE_PX / self.view.zoom.max(1e-6) as f64;
+        self.selection.iter().copied().find(|&id| {
+            top.is_none_or(|t| t != id && self.stacked_below(t, id))
+                && self
+                    .doc()
+                    .shape_on_page(id)
+                    .is_some_and(|s| !s.locked && self.shape_hit(&s, p, reach))
+        })
+    }
+
     pub fn press_target(&self, p: Point, ctrl: bool) -> Option<ShapeId> {
         let chain = self.hit_chain(p);
         if let Some(id) = chain.iter().rev().find(|id| self.selection.contains(id)) {
             return Some(*id);
+        }
+        // A press just beside the selection, on its edge or a few pixels
+        // off it, moves the selection and not the object behind it: the
+        // pointer that missed a picture's edge by a pixel dragged the
+        // background under it away (#4167). An object in front of the
+        // selection still takes the press.
+        if let Some(id) = self.selection_just_beside(p, chain.first().copied()) {
+            return Some(id);
         }
         if ctrl {
             self.hit_test_step(p)
@@ -1313,12 +1389,23 @@ impl App {
         // Editing a symmetry group: its members are taken, not the group.
         let members = self.symmetry_members_on_page();
         let mut candidates: Vec<tracedraw_core::Shape> = Vec::new();
+        // A group in focus (entered with a double click): the box takes
+        // the objects inside it, not the whole group (#4600).
+        let focused = if members.is_none() {
+            self.focus_group_members_on_page()
+        } else {
+            None
+        };
+        if let Some(inside) = &focused {
+            candidates.extend(inside.iter().cloned());
+        }
         for s in self
             .page_layers()
             .into_iter()
             .filter(|l| l.visible && !l.locked && self.layer_in_reach(l.id))
             .flat_map(|l| &l.shapes)
             .filter(|s| s.visible && !s.locked && !self.outside_clip_edit(s.id))
+            .filter(|_| focused.is_none())
         {
             match &members {
                 Some((g, inside)) if s.id == *g => candidates.extend(inside.iter().cloned()),
@@ -1688,12 +1775,33 @@ impl App {
     /// The end of a move, scale, rotation or skew: on the selection, or on
     /// copies of it (which become the selection) after a right click
     /// during the drag.
-    fn finish_transform(&mut self, t: Affine) {
+    pub(crate) fn finish_transform(&mut self, t: Affine) {
         if std::mem::take(&mut self.drag_copy) {
             self.copy_selection_by(t);
             return;
         }
+        // A handle dragged across mirrors (with Ctrl, Ctrl+Shift about the
+        // middle): texts fitted to a path mirror as with the Mirror
+        // buttons, staying on their path and readable (#4588).
+        let c = t.as_coeffs();
+        if t.determinant() < 0.0
+            && c[1].abs() < 1e-9
+            && c[2].abs() < 1e-9
+            && self.mirror_with_fitted_texts(t, c[0] < 0.0)
+        {
+            return;
+        }
         self.transform_selection(t);
+    }
+
+    /// The pointer moved in this frame (a move and a release can come in
+    /// one frame when the window is busy, #4462).
+    pub(crate) fn pointer_moved_this_frame(&self, response: &Response) -> bool {
+        response.ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerMoved(_)))
+        })
     }
 
     /// Space during a move leaves a copy where the selection is now.
@@ -1716,6 +1824,12 @@ impl App {
             })
         });
         if !pressed {
+            return;
+        }
+        // Guidelines being dragged leave copies where they are now, the
+        // drag going on with the originals (#4421).
+        if matches!(self.drag, Drag::MoveGuide { .. }) {
+            self.stamp_guide_copies();
             return;
         }
         let t = match &self.drag {
@@ -1823,6 +1937,57 @@ impl App {
             self.marquee_moved_from = None;
             self.end_drag();
         }
+    }
+
+    /// Whether a node, segment or handle is being dragged and the right
+    /// button went down during it (#4541). egui takes the right press for
+    /// the start of a new click or drag, so the drag never heard the left
+    /// release when the right button went up first: the node stayed on the
+    /// pointer and the window answered no click until it was closed.
+    fn node_drag_with_right(&mut self, response: &Response) -> bool {
+        let node_drag = matches!(
+            self.drag,
+            Drag::NodeMove { .. }
+                | Drag::KindNode { .. }
+                | Drag::SegmentBend { .. }
+                | Drag::PolygonEdge { .. }
+                | Drag::Handle { .. }
+        );
+        if !node_drag {
+            self.right_in_node_drag = false;
+            return false;
+        }
+        if response.ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary)) {
+            self.right_in_node_drag = true;
+        }
+        self.right_in_node_drag
+    }
+
+    /// The drag of [`App::node_drag_with_right`]: it follows the pointer
+    /// while the left button is held, whatever the right one does, and
+    /// ends when the left button goes up.
+    fn node_drag_held_input(
+        &mut self,
+        response: &Response,
+        hover: Option<egui::Pos2>,
+        mods: Modifiers,
+    ) {
+        let held = response.ctx.input(|i| i.pointer.primary_down());
+        let at = hover.or(if held { self.pointer_screen } else { None });
+        if held {
+            if let Some(s) = at {
+                let p = self.view.to_page(s);
+                self.pointer_page = Some(p);
+                if matches!(self.drag, Drag::NodeMove { .. }) {
+                    self.node_move_to(p, mods);
+                } else {
+                    self.pick_drag_to(p, mods);
+                }
+            }
+            return;
+        }
+        self.right_in_node_drag = false;
+        self.end_drag();
     }
 
     /// Whether the drag running scrolls the view when the pointer nears
@@ -2039,6 +2204,10 @@ impl App {
             self.pixel_edit_input(response, pointer, mods);
             return;
         }
+        if self.node_drag_with_right(response) {
+            self.node_drag_held_input(response, hover, mods);
+            return;
+        }
         if self.selecting() {
             self.selection_drag_input(response, hover, mods);
             return;
@@ -2131,6 +2300,12 @@ impl App {
                 self.pick_drag_to(p, mods);
                 self.stamp_on_space(response);
             } else {
+                // The last move can come in the frame of the release: it
+                // counts, or the change ended where the frame before had
+                // it (#4462).
+                if self.pointer_moved_this_frame(response) {
+                    self.pick_drag_to(p, mods);
+                }
                 self.end_drag();
             }
             return;
@@ -2525,6 +2700,10 @@ impl App {
                     }
                     // The selection takes the mask; an unselected object
                     // pressed outside it is picked and takes it (#1661).
+                    // In the Uniform way a drag lays no gradient.
+                    if self.transparency_uniform_mode {
+                        return;
+                    }
                     if let Some(shape) = self.transparency_drag_target(p) {
                         // The mask's start snaps (#2004).
                         let start = self.snap_point(p);
@@ -2555,6 +2734,12 @@ impl App {
                         Some(id) => {
                             if !self.selection.contains(&id) {
                                 self.select(vec![id]);
+                            }
+                            // The Uniform way: the click makes the whole
+                            // object (the selection it is in) evenly
+                            // transparent by the bar's amount.
+                            if self.transparency_uniform_mode {
+                                self.tool_uniform_transparency();
                             }
                         }
                         None => self.select(Vec::new()),
@@ -2622,6 +2807,16 @@ impl App {
                 return;
             }
             self.table_edit = None;
+            // Ctrl+click on a live fill chooses it on its own (#4300);
+            // any other click lets it go.
+            if (mods.command || mods.ctrl)
+                && !mods.shift
+                && self.handle_at(screen).is_none()
+                && self.pick_live_fill(p)
+            {
+                return;
+            }
+            self.live_fill_pick = None;
         }
         // A press on a frame's flow tab: where its text flows on is the
         // next click (#371).
@@ -2794,13 +2989,19 @@ impl App {
                 }
             }
         }
-        if response.dragged_by(PointerButton::Primary) {
+        // The frame of the release counts its move too (#4462).
+        let last_move = response.drag_stopped_by(PointerButton::Primary)
+            && self.pointer_moved_this_frame(response);
+        if response.dragged_by(PointerButton::Primary) || last_move {
             if matches!(self.drag, Drag::NodeMove { .. }) {
                 self.node_move_to(p, mods);
-                return;
+                if !last_move {
+                    return;
+                }
+            } else {
+                self.note_drop_keys(&response.ctx);
+                self.pick_drag_to(p, mods);
             }
-            self.note_drop_keys(&response.ctx);
-            self.pick_drag_to(p, mods);
         }
         self.stamp_on_space(response);
         if response.clicked_by(PointerButton::Primary) {
@@ -2838,6 +3039,15 @@ impl App {
             // topmost one (the hidden object behind the one clicked,
             // #1350); after the bottom one, the top again (with Ctrl
             // among the objects inside groups).
+            // Alt+click on a clip frame: the object of its contents under
+            // the pointer, without editing the frame (#4470); Alt+click
+            // again digs on as below.
+            if mods.alt && !mods.ctrl && !mods.shift {
+                if let Some(id) = self.clip_content_at(p) {
+                    self.select(vec![id]);
+                    return;
+                }
+            }
             if mods.alt {
                 let hits = self.hits_at(p, mods.ctrl);
                 if !hits.is_empty() {
@@ -2949,6 +3159,12 @@ impl App {
                 }
             }
             if let Some(id) = self.hit_test(p) {
+                // An embedded file's object: the file opens in its
+                // program (#4491).
+                let top = self.doc().top_level_of(id).unwrap_or(id);
+                if self.clip_frame_edit.is_none() && self.open_embedded(top) {
+                    return;
+                }
                 // An object with a symmetry (or inside one): editing the
                 // symmetry, as in the reference program.
                 if self.symmetry_edit.is_none() {
@@ -3221,7 +3437,7 @@ impl App {
                     q = *start + Vec2::new(side * d.x.signum(), side * d.y.signum());
                 }
                 *current = q;
-                *touching = mods.alt != self.settings.marquee_touching;
+                *touching = mods.alt != marquee_touches(&self.settings, *start, q);
             }
             Drag::Lasso {
                 points, touching, ..
@@ -3554,6 +3770,10 @@ impl App {
         } else if !response.drag_stopped_by(PointerButton::Primary) {
             // (A drag egui still counts ends below, as every tool's does.)
             self.end_drag();
+        } else if self.pointer_moved_this_frame(response) {
+            // The last move came with the release: the shape takes it
+            // before it is made (#4462).
+            self.box_follow(p, mods);
         }
         // A page frame comes from double-clicking the tool's toolbox
         // button, not from a double click on the drawing.
@@ -3632,7 +3852,10 @@ impl App {
                     } else {
                         p
                     }
-                } else if constrain {
+                } else if constrain || (mods.shift && self.tool != Tool::ThreePointCurve) {
+                    // Shift keeps the base line of the 3-Point Ellipse and
+                    // Rectangle to steps of the constrain angle, leaving
+                    // Ctrl for the circle at the third point (#4467).
                     constrain_from(*start, p, step)
                 } else {
                     p
@@ -5286,22 +5509,24 @@ impl App {
         // text being typed, no dialog): snapping is off until it is let
         // go, for one move or node drag placed freely without turning
         // Alt+Q on and off (#3072).
+        // Only a Q pressed here and still repeating counts: a release
+        // that went to another window, or was lost when the window lost
+        // the focus, left Q down for good and every snap off until the
+        // program was restarted (#4466).
+        self.snap_hold_seen = ctx.input(|i| snap_hold_update(self.snap_hold_seen, i));
         self.snap_held_off = self.text_edit.is_none()
             && !dialog_open
+            && self.snap_hold_seen.is_some()
             && ctx.input(|i| i.key_down(Key::Q) && i.modifiers.is_none());
         // Text typing has priority; the zoom keys, which type nothing,
         // still zoom (#1699).
         if self.text_edit.is_some() && !dialog_open {
             // Shift+F3 while typing: Text > Change Case for the text being
-            // edited, which the editing ends and selects first (#2059).
+            // edited, which the editing ends and selects first (#2059);
+            // characters selected in it stay selected and only they change,
+            // as from the Text menu (#4705).
             if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
-                let shape = self.text_edit.as_ref().map(|t| t.shape);
-                self.finish_text();
-                if let Some(shape) = shape {
-                    self.select(vec![shape]);
-                }
-                self.dialog =
-                    crate::ui::dialogs::Dialog::ChangeCase(crate::ops2::CaseMode::Sentence);
+                crate::ui::context::open_change_case(self);
                 return;
             }
             self.text_view_keys(ctx);
@@ -6003,7 +6228,14 @@ impl App {
         if pressed(Key::F2, Modifiers::SHIFT) {
             self.zoom_to_selection();
         }
-        if pressed(Key::F2, Modifiers::NONE) && self.tool != Tool::Zoom {
+        // Over the Objects panel's list, F2 renames the selected layer or
+        // object there, in place (#4472).
+        let over_objects = self
+            .objects_hover_frame
+            .is_some_and(|f| f + 1 >= ctx.cumulative_frame_nr());
+        if over_objects && pressed(Key::F2, Modifiers::NONE) {
+            crate::ui::objects_docker::rename_selected_in_place(self, ctx);
+        } else if pressed(Key::F2, Modifiers::NONE) && self.tool != Tool::Zoom {
             // One zoom, then back to the tool before (#1039); Z keeps
             // the Zoom tool.
             self.set_tool(Tool::Zoom);
@@ -6311,6 +6543,8 @@ impl App {
             let shape = self.tool == Tool::Shape;
             if shape && self.nudge_chosen_handle(d) {
                 // The handle moved.
+            } else if shape && self.nudge_text_chars(d) {
+                // Chosen characters of a text moved (#4542).
             } else if shape && !self.node_selection.is_empty() {
                 self.nudge_nodes(d);
             } else {
@@ -6825,5 +7059,44 @@ mod paste_shortcut_tests {
             paste_without_text(&[key_event(Key::V, false, Modifiers::COMMAND)], &mut seen),
             Some(false)
         );
+    }
+}
+
+/// How long Q may go without a press or a key repeat and still count as
+/// held (the first repeat can take up to a second on Windows).
+pub(crate) const SNAP_HOLD_SILENCE: f64 = 1.5;
+
+/// The time of the latest press or repeat of Q on its own, given the one
+/// before and this frame's input; `None` once Q is let go, another key is
+/// pressed, the window gains or loses the focus, or no repeat came for
+/// [`SNAP_HOLD_SILENCE`] (#4466).
+pub(crate) fn snap_hold_update(seen: Option<f64>, i: &egui::InputState) -> Option<f64> {
+    let mut seen = seen;
+    for e in &i.events {
+        match e {
+            egui::Event::WindowFocused(_) => seen = None,
+            egui::Event::Key {
+                key: Key::Q,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none() => seen = Some(i.time),
+            egui::Event::Key { key: Key::Q, pressed: false, .. } => seen = None,
+            egui::Event::Key { pressed: true, .. } => seen = None,
+            _ => {}
+        }
+    }
+    seen.filter(|t| i.time - t <= SNAP_HOLD_SILENCE && i.key_down(Key::Q))
+}
+
+/// Does a marquee from `start` to `current` take the objects it only
+/// touches (before Alt turns it round)? Options' Marquee selects touched
+/// objects, or with the direction option (#4505) dragged leftwards yes,
+/// rightwards no.
+pub fn marquee_touches(settings: &crate::settings::Settings, start: Point, current: Point) -> bool {
+    if settings.marquee_by_direction {
+        current.x < start.x
+    } else {
+        settings.marquee_touching
     }
 }

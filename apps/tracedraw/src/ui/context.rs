@@ -134,7 +134,15 @@ pub(crate) fn menu_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
 /// Opens Text > Change Case for the text under the right click: a text
 /// being typed ends its editing and is selected first (#3826, #2059).
 pub(crate) fn open_change_case(app: &mut App) {
-    if let Some(shape) = app.text_edit.as_ref().map(|t| t.shape) {
+    // Characters selected in the text being typed stay selected and the
+    // editing goes on, so only they change, as from the Text menu (#4705).
+    let typed_selection = app.text_edit.as_ref().is_some_and(|t| t.has_selection());
+    if let Some(shape) = app
+        .text_edit
+        .as_ref()
+        .filter(|_| !typed_selection)
+        .map(|t| t.shape)
+    {
         app.finish_text();
         app.select(vec![shape]);
     }
@@ -479,7 +487,16 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
             }
         }
         "menu.text.convert" => {
-            if is_text && ci(ui, close, "menu.text.convert", "", true) {
+            // Says what the text turns into (#4570).
+            let is_para = app
+                .selected_shapes()
+                .iter()
+                .any(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }));
+            let label = tr(crate::ui::menus::convert_text_label(is_para));
+            if is_text
+                && crate::ui::menus::item_label_keyed(ui, "menu.text.convert", &label, "", true)
+            {
+                *close = true;
                 app.toggle_text_kind();
             }
         }
@@ -810,6 +827,18 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 app.can_convert_to_guides(),
             ) {
                 app.convert_to_guides();
+            }
+        }
+        "menu.object.add_guidelines" => {
+            // The same guidelines, the objects kept (#4459).
+            if ci(
+                ui,
+                close,
+                "menu.object.add_guidelines",
+                "",
+                app.can_convert_to_guides(),
+            ) {
+                app.add_guides_from_selection();
             }
         }
         label => {

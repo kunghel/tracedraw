@@ -969,6 +969,14 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
         if let Some(spec) = crate::fx::spec(&adj.id) {
             let mut params = adj.params.clone();
             let mut changed = false;
+            if adj.id == "tone_curve" {
+                changed |= crate::ui::effect_dialog::tone_curve_compact(
+                    ui,
+                    "pixel_adjust_layer",
+                    &mut params,
+                    None,
+                );
+            }
             for p in spec.params {
                 changed |=
                     crate::ui::effect_dialog::param_stacked(ui, p, &mut params, None);
@@ -1036,11 +1044,23 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
         pe.effect_applied = false;
         pe.refresh_preview();
     }
+    pe.flush_preview(ui.ctx());
     let Some(spec) = pe.effect.as_ref().and_then(|e| crate::fx::spec(&e.id)) else {
         return;
     };
     let mut changed = false;
+    let hist = (spec.id == "tone_curve").then(|| pe.seen_luma_histogram());
     if let Some(e) = pe.effect.as_mut() {
+        // The Tone Curve has no number settings: its curve is drawn and
+        // edited here, as in its dialog (#4451: only Preview and Apply).
+        if spec.id == "tone_curve" {
+            changed |= crate::ui::effect_dialog::tone_curve_compact(
+                ui,
+                "pixel_fx",
+                &mut e.params,
+                hist.as_ref(),
+            );
+        }
         for p in spec.params {
             changed |= crate::ui::effect_dialog::param_stacked(ui, p, &mut e.params, None);
         }
@@ -1061,7 +1081,7 @@ pub(crate) fn effects_section(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app:
     });
     if changed {
         pe.effect_applied = false;
-        pe.refresh_preview();
+        pe.refresh_preview_soon(ui.ctx());
     }
 }
 

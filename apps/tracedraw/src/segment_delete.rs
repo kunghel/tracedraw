@@ -624,11 +624,6 @@ fn outlines_of(all: &[Shape]) -> Vec<Outline> {
 }
 
 impl App {
-    /// The visible objects of the page's unlocked layers.
-    fn segment_targets(&self) -> Vec<Shape> {
-        self.segment_targets_in(self.builder.segment_scope.as_ref())
-    }
-
     /// The visible objects of the page's unlocked layers, only those of
     /// `scope` when given (the Shape Builder's Alt: the selected objects
     /// alone, #4079).
@@ -659,22 +654,67 @@ impl App {
         self.segment_leaves_in(self.builder.segment_scope.as_ref())
     }
 
+    /// With a `scope`, membership is worked out while the groups are
+    /// opened: a selected group brings everything inside it, and a
+    /// selected object inside a group comes alone, without its siblings
+    /// (#4412).
     fn segment_leaves_in(&self, scope: Option<&Vec<ShapeId>>) -> Vec<Shape> {
-        fn open(s: Shape, out: &mut Vec<Shape>) {
+        fn open(s: Shape, scope: Option<&Vec<ShapeId>>, inside: bool, out: &mut Vec<Shape>) {
+            let inside = inside || scope.is_none_or(|ids| ids.contains(&s.id));
             match &s.kind {
                 ShapeKind::Group { children } => {
                     for c in children.iter().filter(|c| c.visible && !c.locked) {
                         let mut c = c.clone();
                         c.transform = s.transform * c.transform;
-                        open(c, out);
+                        open(c, scope, inside, out);
                     }
                 }
-                _ => out.push(s),
+                _ if inside => out.push(s),
+                _ => {}
             }
         }
         let mut out = Vec::new();
-        for s in self.segment_targets_in(scope) {
-            open(s, &mut out);
+        for s in self.segment_targets_in(None) {
+            open(s, scope, false, &mut out);
+        }
+        out
+    }
+
+    /// With the Shape Builder's Alt (a `scope`), the lines that cut its
+    /// parts (guidelines with Use Guidelines on, the grid, the page edge)
+    /// end segments too, as far as `reach` (page space) (#4677).
+    fn guide_cutters(&self, scope: Option<&Vec<ShapeId>>, reach: Rect) -> Vec<Cutter> {
+        use tracedraw_core::document::GuideLine;
+        if scope.is_none() {
+            return Vec::new();
+        }
+        let r = reach.inflate(1.0, 1.0);
+        let mut out = Vec::new();
+        for line in self.builder_lines() {
+            let (a, b) = match line {
+                GuideLine::Horizontal { y } if y >= r.y0 && y <= r.y1 => {
+                    (Point::new(r.x0, y), Point::new(r.x1, y))
+                }
+                GuideLine::Vertical { x } if x >= r.x0 && x <= r.x1 => {
+                    (Point::new(x, r.y0), Point::new(x, r.y1))
+                }
+                GuideLine::Angled { .. } => {
+                    let a = match line {
+                        GuideLine::Angled { angle, .. } => angle.to_radians(),
+                        _ => 0.0,
+                    };
+                    let d = tracedraw_core::geometry::Vec2::new(a.cos(), a.sin());
+                    let c = r.center();
+                    let foot = c - line.distance(c) * tracedraw_core::geometry::Vec2::new(-d.y, d.x);
+                    let len = r.width().hypot(r.height());
+                    (foot - d * len, foot + d * len)
+                }
+                _ => continue,
+            };
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.line_to(b);
+            out.extend(cutters_of(&path));
         }
         out
     }
@@ -822,7 +862,8 @@ impl App {
         }
         let (s, subs, k, u, _) = found?;
         let reach = s.page_path().bounding_box();
-        let cutters = Self::cutters_near(&outlines_of(&all), s.id, reach);
+        let mut cutters = Self::cutters_near(&outlines_of(&all), s.id, reach);
+        cutters.extend(self.guide_cutters(scope, reach));
         let bounds = crossings(&subs, k, &cutters);
         let st = around(&subs[k], &bounds, u);
         Some((s, subs, k, st))
@@ -917,7 +958,8 @@ impl App {
             if !reached.contains(&true) {
                 continue;
             }
-            let cutters = Self::cutters_near(&outlines, s.id, b);
+            let mut cutters = Self::cutters_near(&outlines, s.id, b);
+            cutters.extend(self.guide_cutters(scope, b));
             let mut cut = vec![Vec::new(); subs.len()];
             for (k, sub) in subs.iter().enumerate() {
                 if !reached[k] {
@@ -964,7 +1006,8 @@ impl App {
             if !reached.contains(&true) {
                 continue;
             }
-            let cutters = Self::cutters_near(&outlines, s.id, b);
+            let mut cutters = Self::cutters_near(&outlines, s.id, b);
+            cutters.extend(self.guide_cutters(self.builder.segment_scope.as_ref(), b));
             let mut cut = vec![Vec::new(); subs.len()];
             for (k, sub) in subs.iter().enumerate() {
                 if !reached[k] {
@@ -1207,6 +1250,38 @@ mod tests {
         let ends: Vec<Point> = left.segments().map(|s| s.end()).collect();
         let last = *ends.last().expect("segments");
         assert!((last - x).hypot() < 1e-6, "{last:?} {x:?}");
+    }
+
+    /// The selection scope (Alt) reaches an object picked inside a moved
+    /// group, without its siblings (#4412: only a selected group counted).
+    #[test]
+    fn the_selection_scope_reaches_a_child_of_a_group() {
+        let mut app = App::headless();
+        let h = line(&mut app, (0.0, 0.0), (30.0, 0.0));
+        let v1 = line(&mut app, (10.0, -5.0), (10.0, 5.0));
+        let v2 = line(&mut app, (20.0, -5.0), (20.0, 5.0));
+        app.select(vec![h, v1, v2]);
+        app.group_selection();
+        let g = app.selection[0];
+        app.run(Command::TransformShapes {
+            shapes: vec![g],
+            transform: tracedraw_core::geometry::Affine::translate((100.0, 50.0)),
+        });
+        let scope = vec![h, v1, v2];
+        assert!(app.virtual_segment_at(Point::new(115.0, 50.0), Some(&scope)).is_some());
+        // Only the horizontal picked: nothing crosses it inside the scope,
+        // so its whole length is the stretch.
+        let only_h = vec![h];
+        let seg = app
+            .virtual_segment_at(Point::new(115.0, 50.0), Some(&only_h))
+            .expect("the picked child is in scope");
+        let b = seg.bounding_box();
+        assert!((b.x0 - 100.0).abs() < 1e-6 && (b.x1 - 130.0).abs() < 1e-6, "{b:?}");
+        // A sibling that was not picked stays out.
+        assert!(app.virtual_segment_at(Point::new(110.0, 53.0), Some(&only_h)).is_none());
+        // The whole group picked brings every child.
+        let whole = vec![g];
+        assert!(app.virtual_segment_at(Point::new(110.0, 53.0), Some(&whole)).is_some());
     }
 
     /// Curves inside a group (an imported ornament is one) are cut as

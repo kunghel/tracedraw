@@ -39,6 +39,7 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::SelectSame => crate::ui::select_same_docker::select_same(app, ui),
         DockerTab::Scripts => scripts(app, ui),
         DockerTab::Palettes => palettes(app, ui),
+        DockerTab::FillGallery => crate::ui::fill_gallery::fill_gallery(app, ui),
         DockerTab::Lens => lens(app, ui),
         DockerTab::Blend => blend(app, ui),
         DockerTab::Contour => contour(app, ui),
@@ -614,6 +615,9 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     let mut remove = None;
     let mut apply = None;
+    let mut keep = None;
+    let mut add_lib: Vec<usize> = Vec::new();
+    let mut drop_lib = None;
     for (i, os) in st.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             style_swatches(ui, &os.fill, &os.stroke);
@@ -696,8 +700,64 @@ fn styles_list(app: &mut App, ui: &mut Ui) {
             {
                 remove = Some(i);
             }
+            // Kept for every drawing, new ones starting with it (#4416).
+            if ui
+                .add(crate::ui::btn_icons::Ib::new("docker.style_keep_for_all").small())
+                .rich_tip(crate::ui::tips::keyed("docker.style_keep_for_all"))
+                .clicked()
+            {
+                keep = Some(i);
+            }
         });
         ui.add_space(2.0);
+    }
+    if let Some(i) = keep {
+        app.keep_style_for_all(i);
+    }
+    // The styles kept for every drawing that this one lacks (#4416).
+    let missing = app.library_styles_missing();
+    if !missing.is_empty() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(tr("docker.style_library"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(crate::ui::btn_icons::Ib::new("docker.style_add_all").small())
+                    .rich_tip(crate::ui::tips::keyed("docker.style_add_all"))
+                    .clicked()
+                {
+                    add_lib = missing.clone();
+                }
+            });
+        });
+        for &k in &missing {
+            let st = app.settings.object_style_library[k].clone();
+            ui.horizontal(|ui| {
+                style_swatches(ui, &st.fill, &st.stroke);
+                ui.label(&st.name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("\u{00D7}")
+                        .rich_tip(tr("docker.style_library_remove"))
+                        .clicked()
+                    {
+                        drop_lib = Some(k);
+                    }
+                    if ui
+                        .add(crate::ui::btn_icons::Ib::new("docker.style_add_to_drawing").small())
+                        .rich_tip(crate::ui::tips::keyed("docker.style_add_to_drawing"))
+                        .clicked()
+                    {
+                        add_lib = vec![k];
+                    }
+                });
+            });
+        }
+    }
+    if let Some(k) = drop_lib {
+        app.settings.object_style_library.remove(k);
+    } else if !add_lib.is_empty() {
+        app.add_library_styles(&add_lib);
     }
     if let Some(i) = remove {
         st.remove(i);
@@ -2800,7 +2860,10 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     let mut data = s.data.clone();
     let mut changed = false;
     let mut remove = None;
-    egui::Grid::new("objdata").num_columns(3).show(ui, |ui| {
+    // The fields' formats (#4506): a value shows by its field's format.
+    let formats = app.doc().metadata.data_formats.clone();
+    let mut new_format: Option<tracedraw_core::data_format::DataFieldFormat> = None;
+    egui::Grid::new("objdata").num_columns(4).show(ui, |ui| {
         ui.strong(tr("docker.field"));
         ui.strong(tr("docker.value"));
         ui.label("");
@@ -2819,17 +2882,32 @@ fn object_data(app: &mut App, ui: &mut Ui) {
                 changed = true;
             }
             let field = egui::Id::new(("object_data_value", i));
-            let (_, typed) = kept_text(ui, field, s.id, &v.clone(), |ui, text| {
-                ui.add(egui::TextEdit::singleline(text).desired_width(120.0))
-                    .rich_tip(crate::ui::tips::pair(
-                        "docker.value",
-                        "docker.data_value_desc",
-                    ))
-            });
+            let format = formats
+                .iter()
+                .find(|f| f.field == *k && f.kind != tracedraw_core::data_format::DataKind::Text);
+            let (resp, typed) = data_value_field(ui, field, s.id, &v.clone(), format, 120.0);
+            resp.rich_tip(crate::ui::tips::pair(
+                "docker.value",
+                "docker.data_value_desc",
+            ));
             if let Some(value) = typed {
                 *v = value;
                 changed = true;
             }
+            // The field's format: as typed, number, money, percentage or
+            // date (#4506).
+            let mut f = formats
+                .iter()
+                .find(|f| f.field == *k)
+                .cloned()
+                .unwrap_or_else(|| tracedraw_core::data_format::DataFieldFormat::new(k));
+            ui.imenu_button("docker.data_format", |ui| {
+                if data_format_menu(ui, &mut f, v) {
+                    new_format = Some(f.clone());
+                }
+            })
+            .response
+            .rich_tip(crate::ui::tips::keyed("docker.data_format"));
             if ui
                 .small_button("x")
                 .rich_tip(crate::ui::tips::keyed("docker.data_remove"))
@@ -2865,8 +2943,25 @@ fn object_data(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+    // Empty every value of the selected objects in one step (#4497).
+    let any_value = app
+        .selected_shapes()
+        .iter()
+        .any(|s| s.data.iter().any(|(_, v)| !v.is_empty()));
+    if any_value
+        && ui
+            .ibutton("docker.data_clear_all")
+            .rich_tip(crate::ui::tips::keyed("docker.data_clear_all"))
+            .clicked()
+    {
+        clear_object_data(app);
+        return;
+    }
+    if let Some(f) = new_format {
+        set_data_format(app, f);
+    }
     if changed {
-        app.run(Command::SetObjectData { shape: s.id, data });
+        set_object_data(app, s.id, data);
     }
     // Copy the fields to the other selected objects (#3262).
     if app.selected_shapes().len() > 1
@@ -3007,6 +3102,12 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
     };
     let rows = sheet_rows(&roots, levels);
     let cols = sheet_columns(&rows);
+    // The columns' widths (#4495): each as wide as its longest value or
+    // its name, unless dragged wider or narrower by its heading (a
+    // double-click on the heading fits it again).
+    let widths_id = egui::Id::new("object_data_sheet_widths");
+    let mut set_widths: std::collections::HashMap<String, f32> =
+        ctx.data(|d| d.get_temp(widths_id)).unwrap_or_default();
     let mut edit: Option<(ShapeId, String, String)> = None;
     egui::Window::new(tr("docker.data_sheet"))
         .id(egui::Id::new("object_data_sheet"))
@@ -3024,9 +3125,47 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                     .striped(true)
                     .num_columns(cols.len() + 1)
                     .show(ui, |ui| {
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let text_w = |ui: &Ui, t: &str| {
+                            ui.painter()
+                                .layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE)
+                                .size()
+                                .x
+                        };
+                        let widths: Vec<f32> = cols
+                            .iter()
+                            .map(|c| {
+                                set_widths.get(c).copied().unwrap_or_else(|| {
+                                    sheet_fit_width(
+                                        std::iter::once(text_w(ui, c)).chain(rows.iter().map(|r| {
+                                            r.data
+                                                .iter()
+                                                .find(|(k, _)| k == c)
+                                                .map_or(0.0, |(_, v)| text_w(ui, v))
+                                        })),
+                                    )
+                                })
+                            })
+                            .collect();
                         ui.label("");
-                        for c in &cols {
-                            ui.strong(c);
+                        for (c, w) in cols.iter().zip(&widths) {
+                            let head = ui.add_sized(
+                                [*w, ui.spacing().interact_size.y],
+                                egui::Label::new(egui::RichText::new(c).strong())
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
+                            if head.hovered() || head.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                            }
+                            if head.dragged() {
+                                set_widths.insert(
+                                    c.clone(),
+                                    (w + head.drag_delta().x).clamp(SHEET_MIN_W, SHEET_MAX_W * 2.0),
+                                );
+                            }
+                            if head.double_clicked() {
+                                set_widths.remove(c);
+                            }
                         }
                         ui.end_row();
                         let mut n = 0;
@@ -3048,10 +3187,16 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                                     .map(|(_, v)| v.clone())
                                     .unwrap_or_default();
                                 let field = egui::Id::new(("object_data_sheet_cell", ci));
-                                let (_, typed) =
-                                    kept_text(ui, field, (r.id, ci), &stored, |ui, text| {
-                                        ui.add(egui::TextEdit::singleline(text).desired_width(80.0))
-                                    });
+                                let w = widths.get(ci).copied().unwrap_or(SHEET_MIN_W);
+                                let format = app.doc().metadata.data_format(c).cloned();
+                                let (_, typed) = data_value_field(
+                                    ui,
+                                    field,
+                                    (r.id, ci),
+                                    &stored,
+                                    format.as_ref(),
+                                    w,
+                                );
                                 if let Some(v) = typed {
                                     edit = Some((r.id, c.clone(), v));
                                 }
@@ -3061,7 +3206,16 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                         ui.strong(tr("docker.data_sheet_total"));
                         for c in &cols {
                             match sheet_total(&rows, c) {
-                                Some(t) => ui.strong(format!("{t:.2}")),
+                                Some(t) => {
+                                    // In the column's format when it is a
+                                    // number's (#4506).
+                                    use tracedraw_core::data_format::DataKind;
+                                    let text = match app.doc().metadata.data_format(c) {
+                                        Some(f) if f.kind != DataKind::Date => f.show(&t.to_string()),
+                                        _ => format!("{t:.2}"),
+                                    };
+                                    ui.strong(text)
+                                }
                                 None => ui.label(""),
                             };
                         }
@@ -3069,7 +3223,10 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                     });
             });
         });
-    ctx.data_mut(|d| d.insert_temp(levels_id, levels));
+    ctx.data_mut(|d| {
+        d.insert_temp(levels_id, levels);
+        d.insert_temp(widths_id, set_widths);
+    });
     if let Some((id, field, value)) = edit {
         if let Some(s) = app.doc().find_shape(id) {
             let mut data = s.data.clone();
@@ -3077,9 +3234,70 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                 Some((_, v)) => *v = value,
                 None => data.push((field, value)),
             }
-            app.run(Command::SetObjectData { shape: id, data });
+            set_object_data(app, id, data);
         }
     }
+}
+
+/// Give object `id` the fields `data`, in one undo step. A Name field
+/// typed or changed names the object too, as the Objects docker shows it
+/// (#4504).
+pub(crate) fn set_object_data(app: &mut App, id: ShapeId, data: Vec<(String, String)>) {
+    let field = |d: &[(String, String)]| {
+        d.iter()
+            .find(|(k, _)| k == "Name")
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let before = app.doc().find_shape(id).and_then(|s| field(&s.data));
+    let name = field(&data).filter(|n| Some(n) != before.as_ref());
+    let mut cmds = vec![Command::SetObjectData { shape: id, data }];
+    if let Some(n) = name {
+        cmds.push(Command::SetShapeName {
+            shape: id,
+            name: (!n.is_empty()).then_some(n),
+        });
+    }
+    if let Err(e) = app.engine.run_batch("Object Data", &cmds) {
+        app.status = e.to_string();
+    }
+}
+
+/// Empty every field value of the selected objects, keeping the field
+/// names, as one undo step (#4497). An emptied Name field clears the
+/// object's name too.
+pub(crate) fn clear_object_data(app: &mut App) {
+    let mut cmds = Vec::new();
+    for s in app.selected_shapes() {
+        if s.data.iter().all(|(_, v)| v.is_empty()) {
+            continue;
+        }
+        let named = s.data.iter().any(|(k, v)| k == "Name" && !v.trim().is_empty());
+        let data = s.data.iter().map(|(k, _)| (k.clone(), String::new())).collect();
+        cmds.push(Command::SetObjectData { shape: s.id, data });
+        if named {
+            cmds.push(Command::SetShapeName {
+                shape: s.id,
+                name: None,
+            });
+        }
+    }
+    if cmds.is_empty() {
+        return;
+    }
+    if let Err(e) = app.engine.run_batch("Clear Object Data", &cmds) {
+        app.status = e.to_string();
+    }
+}
+
+/// The narrowest and the widest a data sheet column fits itself to.
+const SHEET_MIN_W: f32 = 60.0;
+const SHEET_MAX_W: f32 = 360.0;
+
+/// The width of a data sheet column whose texts (its name and values)
+/// are `texts` wide: the widest with the field's margins, kept between
+/// [`SHEET_MIN_W`] and [`SHEET_MAX_W`] (#4495).
+fn sheet_fit_width(texts: impl Iterator<Item = f32>) -> f32 {
+    (texts.fold(0.0f32, f32::max) + 12.0).clamp(SHEET_MIN_W, SHEET_MAX_W)
 }
 
 /// The Hyperlink field of the Links and Bookmarks docker.
@@ -3093,6 +3311,113 @@ pub fn hyperlink_field_id() -> egui::Id {
 /// elsewhere), the text typed when it differs from `stored`. `of` names
 /// what the field shows the text of (the object selected), so text typed
 /// for one object is never shown or stored for another.
+/// A value field of Object Data: shown in its field's format while it
+/// is not being typed in, as typed while it is (#4506). What was typed,
+/// once the field is left, comes back as with [`kept_text`].
+fn data_value_field(
+    ui: &mut Ui,
+    field: egui::Id,
+    of: impl std::hash::Hash + std::fmt::Debug + Clone,
+    stored: &str,
+    format: Option<&tracedraw_core::data_format::DataFieldFormat>,
+    width: f32,
+) -> (egui::Response, Option<String>) {
+    let of_id = egui::Id::new(of.clone());
+    let edit_id = field.with(of_id);
+    let key = field.with("typed");
+    let typing = ui.memory(|m| m.has_focus(edit_id))
+        || ui
+            .data(|d| d.get_temp::<(egui::Id, String)>(key))
+            .is_some_and(|(o, _)| o == of_id);
+    if let Some(f) = format.filter(|_| !typing) {
+        let mut shown = f.show(stored);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut shown)
+                .id(edit_id)
+                .desired_width(width),
+        );
+        // Clicked into: the value as typed from the next frame on.
+        if resp.has_focus() {
+            ui.data_mut(|d| d.insert_temp(key, (of_id, stored.to_string())));
+        }
+        return (resp, None);
+    }
+    let mut out = None;
+    let (_, typed) = kept_text(ui, field, of, stored, |ui, text| {
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .id(edit_id)
+                .desired_width(width),
+        );
+        out = Some(r.clone());
+        r
+    });
+    let resp = out.unwrap_or_else(|| ui.label(""));
+    (resp, typed)
+}
+
+/// The format menu of an Object Data field (#4506): its kind and the
+/// kind's choices, with `sample` shown as it would be. True when
+/// something changed.
+fn data_format_menu(
+    ui: &mut Ui,
+    f: &mut tracedraw_core::data_format::DataFieldFormat,
+    sample: &str,
+) -> bool {
+    use tracedraw_core::data_format::{DataKind, DATE_LAYOUTS};
+    let before = f.clone();
+    ui.set_min_width(200.0);
+    for k in DataKind::ALL {
+        ui.radio_value(&mut f.kind, k, tr(k.key()));
+    }
+    match f.kind {
+        DataKind::Number | DataKind::Currency | DataKind::Percent => {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(tr("data_format.decimals"));
+                ui.add(egui::DragValue::new(&mut f.decimals).range(0..=6));
+            });
+            ui.checkbox(&mut f.thousands, tr("data_format.thousands"));
+            ui.checkbox(&mut f.decimal_comma, tr("data_format.decimal_comma"));
+            if f.kind == DataKind::Currency {
+                ui.horizontal(|ui| {
+                    ui.label(tr("data_format.symbol"));
+                    ui.add(egui::TextEdit::singleline(&mut f.symbol).desired_width(48.0));
+                });
+                ui.checkbox(&mut f.symbol_after, tr("data_format.symbol_after"));
+            }
+        }
+        DataKind::Date => {
+            ui.separator();
+            for l in DATE_LAYOUTS {
+                ui.radio_value(&mut f.date, l.to_string(), l);
+            }
+        }
+        DataKind::Text => {}
+    }
+    if !sample.trim().is_empty() {
+        ui.separator();
+        ui.label(
+            egui::RichText::new(f.show(sample))
+                .color(crate::theme::Tokens::text_dim()),
+        );
+    }
+    *f != before
+}
+
+/// Keep `f` as the format of its field, in the drawing, as one undo
+/// step (#4506); a field shown as typed keeps no format.
+pub(crate) fn set_data_format(app: &mut App, f: tracedraw_core::data_format::DataFieldFormat) {
+    let mut metadata = app.doc().metadata.clone();
+    metadata.data_formats.retain(|o| o.field != f.field);
+    if f.kind != tracedraw_core::data_format::DataKind::Text {
+        metadata.data_formats.push(f);
+    }
+    if metadata != app.doc().metadata {
+        app.run(Command::SetMetadata { metadata });
+    }
+}
+
 pub(crate) fn kept_text(
     ui: &mut Ui,
     field: egui::Id,
@@ -4404,6 +4729,113 @@ mod data_sheet_tests {
         assert_eq!(sheet_total(&rows, "Name"), None);
         assert_eq!(sheet_total(&rows, "Size"), None);
         assert_eq!(sheet_number("$1,250.50"), Some(1250.5));
+    }
+
+    /// #4504: a Name field typed in Object Data names the object, as the
+    /// Objects docker shows it; one undo step takes both back.
+    #[test]
+    fn the_name_field_names_the_object() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        set_object_data(&mut app, id, vec![("Name".into(), "Sign A".into())]);
+        let s = app.doc().find_shape(id).cloned().unwrap();
+        assert_eq!(s.name.as_deref(), Some("Sign A"));
+        assert_eq!(s.data, vec![("Name".to_string(), "Sign A".to_string())]);
+        // Another field changed leaves a name given since alone.
+        app.run(Command::SetShapeName {
+            shape: id,
+            name: Some("Renamed".into()),
+        });
+        set_object_data(
+            &mut app,
+            id,
+            vec![("Name".into(), "Sign A".into()), ("Cost".into(), "5".into())],
+        );
+        assert_eq!(app.doc().find_shape(id).and_then(|s| s.name.clone()).as_deref(), Some("Renamed"));
+        app.undo();
+        app.undo();
+        app.undo();
+        assert_eq!(app.doc().find_shape(id).and_then(|s| s.name.clone()), None);
+    }
+
+    /// #4497: Clear all fields empties every value of the selected
+    /// objects, keeps the field names, and one undo brings them back.
+    #[test]
+    fn clear_all_fields_empties_the_selection() {
+        let mut app = App::headless();
+        let rect = || ShapeKind::Rect {
+            rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let a = app.new_shape(rect()).expect("a layer");
+        let b = app.new_shape(rect()).expect("a layer");
+        set_object_data(&mut app, a, vec![("Name".into(), "A".into()), ("Cost".into(), "5".into())]);
+        set_object_data(&mut app, b, vec![("Cost".into(), "7".into())]);
+        app.select(vec![a, b]);
+        clear_object_data(&mut app);
+        let sa = app.doc().find_shape(a).cloned().unwrap();
+        let sb = app.doc().find_shape(b).cloned().unwrap();
+        assert_eq!(sa.data, vec![("Name".to_string(), String::new()), ("Cost".to_string(), String::new())]);
+        assert_eq!(sa.name, None);
+        assert_eq!(sb.data, vec![("Cost".to_string(), String::new())]);
+        app.undo();
+        let sa = app.doc().find_shape(a).cloned().unwrap();
+        assert_eq!(sa.data[1].1, "5");
+        assert_eq!(sa.name.as_deref(), Some("A"));
+    }
+
+    /// #4506: a field's format is kept with the drawing as one undo
+    /// step, and a field set back to "as typed" keeps none.
+    #[test]
+    fn a_field_format_is_kept_with_the_drawing() {
+        use tracedraw_core::data_format::{DataFieldFormat, DataKind};
+        let mut app = App::headless();
+        let money = DataFieldFormat {
+            kind: DataKind::Currency,
+            ..DataFieldFormat::new("Cost")
+        };
+        set_data_format(&mut app, money.clone());
+        let f = app.doc().metadata.data_format("Cost").cloned().expect("kept");
+        assert_eq!(f.show("1250.5"), "$1,250.50");
+        assert!(app.doc().metadata.data_format("Name").is_none());
+        set_data_format(&mut app, DataFieldFormat::new("Cost"));
+        assert!(app.doc().metadata.data_formats.is_empty());
+        app.undo();
+        assert_eq!(app.doc().metadata.data_format("Cost"), Some(&money));
+        // The panel and its format menu draw.
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        set_object_data(&mut app, id, vec![("Cost".into(), "1250.5".into())]);
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                object_data(&mut app, ui);
+                let mut f = money.clone();
+                data_format_menu(ui, &mut f, "1250.5");
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// #4495: a data sheet column fits its widest text, within bounds.
+    #[test]
+    fn data_sheet_columns_fit_their_text() {
+        assert_eq!(sheet_fit_width([10.0, 20.0].into_iter()), SHEET_MIN_W);
+        assert_eq!(sheet_fit_width([10.0, 150.0, 40.0].into_iter()), 162.0);
+        assert_eq!(sheet_fit_width([900.0].into_iter()), SHEET_MAX_W);
     }
 }
 

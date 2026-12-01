@@ -82,6 +82,13 @@ pub struct ExportState {
     /// until the file fits in `pdf_target_mb` megabytes (#4265).
     pub pdf_target: bool,
     pub pdf_target_mb: f64,
+    /// The target size shown in kilobytes (#4452).
+    pub pdf_target_kb: bool,
+    /// PDF: the page size the pages are fitted to while compressing
+    /// (#4617), an index in [`crate::export::PDF_PAGE_SIZES`] (0 keeps
+    /// the document's), with `pdf_page_mm` for a custom size.
+    pub pdf_page: usize,
+    pub pdf_page_mm: (f64, f64),
     pub output_condition: String,
     /// An installed script filter chosen instead of `format`, by name.
     pub script: Option<String>,
@@ -165,6 +172,9 @@ impl Default for ExportState {
             pdf_quality: 75,
             pdf_target: false,
             pdf_target_mb: 5.0,
+            pdf_target_kb: false,
+            pdf_page: 0,
+            pdf_page_mm: (210.0, 297.0),
             // Empty: the drawing's CMYK profile (#3829).
             output_condition: String::new(),
             script: None,
@@ -684,6 +694,9 @@ pub struct PrintState {
     pub creep: f64,
     /// Space between the two pages of a booklet spread, mm (#947).
     pub booklet_gap: f64,
+    /// The booklet bound at the top, a spread's pages one above the
+    /// other (#4515).
+    pub booklet_top: bool,
     /// What the preflight found when the dialog opened.
     pub preflight: Option<Vec<crate::preflight::Issue>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
@@ -885,6 +898,7 @@ impl PrintState {
                 3 => 16,
                 _ => 2,
             },
+            top_bound: self.booklet_top,
         }
     }
 
@@ -1062,6 +1076,7 @@ impl Default for PrintState {
             booklet_up: 0,
             creep: 0.0,
             booklet_gap: 0.0,
+            booklet_top: false,
             preflight: None,
             tab: 0,
             destination: 0,
@@ -1647,6 +1662,8 @@ pub enum Dialog {
     TransformEach(crate::ui::transform_each::TransformEach),
     /// Object > Insert > Light Flare.
     Flare(crate::ui::flare::Flare),
+    /// Object > Insert > Serial Numbers.
+    Serials(Box<crate::ui::serials::Serials>),
     /// Object > Insert > Chart from Data.
     Chart(crate::ui::chart_dialog::ChartState),
     /// Effects > Bend with Pins.
@@ -3004,7 +3021,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             window(ctx, tr("dialog.rename_layer")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("dialog.layer_name"));
-                    ui.text_edit_singleline(name)
+                    selected_name_field(ui, name)
                         .rich_tip(crate::ui::tips::keyed("dialog.layer_name"));
                 });
                 if ok_cancel(ui, &mut close) {
@@ -3058,7 +3075,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             window(ctx, tr("dialog.rename_object")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("dialog.object_name"));
-                    ui.text_edit_singleline(name);
+                    selected_name_field(ui, name);
                 });
                 if ok_cancel(ui, &mut close) {
                     let trimmed = name.trim();
@@ -3209,7 +3226,11 @@ pub fn show(app: &mut App, ctx: &Context) {
                     app.dialog = Dialog::None;
                     app.open_damaged_anyway = true;
                     app.open_path(path);
-                    app.open_damaged_anyway = false;
+                    // A large file is read a frame later, after its
+                    // notice shows: the answer waits for it (#4525).
+                    if app.open_notice.is_none() {
+                        app.open_damaged_anyway = false;
+                    }
                     return;
                 }
                 Some(_) => close = true,
@@ -3872,6 +3893,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::Formula(st) => crate::ui::formula_dialog::dialog(app, ctx, st, &mut close),
         Dialog::TransformEach(st) => crate::ui::transform_each::dialog(app, ctx, st, &mut close),
         Dialog::Flare(st) => crate::ui::flare::dialog(app, ctx, st, &mut close),
+        Dialog::Serials(st) => crate::ui::serials::dialog(app, ctx, st, &mut close),
         Dialog::Chart(st) => crate::ui::chart_dialog::dialog(app, ctx, st, &mut close),
         Dialog::Pins(st) => crate::ui::pins_dialog::dialog(app, ctx, st, &mut close),
         Dialog::CopyProperties(c) => {
@@ -3883,6 +3905,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                 // The size of the object clicked (#3825).
                 ui.checkbox(&mut c.width, tr("dialog.copy_width"));
                 ui.checkbox(&mut c.height, tr("dialog.copy_height"));
+                // The drop shadow and the effects (#4492).
+                ui.checkbox(&mut c.effects, tr("dialog.copy_effects"))
+                    .rich_tip(tr("dialog.copy_effects_tip"));
                 ui.add_space(6.0);
                 if ok_cancel(ui, &mut close) {
                     app.start_copy_properties(*c);
@@ -4740,10 +4765,27 @@ pub fn paper_preset_menu(
 
 /// A QR code as one path: the outlines of its dark modules.
 pub(crate) fn qr_path(text: &str, size_mm: f64) -> Result<tracedraw_core::BezPath, String> {
+    qr_path_at(text, size_mm, 0)
+}
+
+/// [`qr_path`] at least at QR code version `min_version` (0 for the
+/// smallest that holds the text), as a merge makes every record's code
+/// (#4585).
+pub(crate) fn qr_path_at(
+    text: &str,
+    size_mm: f64,
+    min_version: u8,
+) -> Result<tracedraw_core::BezPath, String> {
     if text.trim().is_empty() {
         return Err(tr("dialog.qr_empty"));
     }
-    let g = crate::qr::modules(text, tracedraw_core::QrSymbol::Qr)?;
+    let g = crate::qr::code_modules(&tracedraw_core::QrCode {
+        symbol: tracedraw_core::QrSymbol::Qr,
+        kind: tracedraw_core::QrKind::Text,
+        fields: vec![text.to_string()],
+        min_version,
+        ..Default::default()
+    })?;
     let module = size_mm / g.cols.max(1) as f64;
     // The dark pixels as outlines with a node only where they turn, not
     // a square of four nodes for each pixel (#4398).
@@ -5251,10 +5293,6 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.pages.hash(&mut h);
     st.spreads.hash(&mut h);
     st.text_as_curves.hash(&mut h);
-    st.pdf_compress.hash(&mut h);
-    st.pdf_quality.hash(&mut h);
-    st.pdf_target.hash(&mut h);
-    st.pdf_target_mb.to_bits().hash(&mut h);
     st.svg_text.hash(&mut h);
     st.ai_version.hash(&mut h);
     st.quality.hash(&mut h);
@@ -5271,10 +5309,46 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     h.finish()
 }
 
+/// What a PDF's estimated size depends on besides the preview: the
+/// picture compression and the target size (#4452).
+fn pdf_estimate_key(preview_key: u64, st: &ExportState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    preview_key.hash(&mut h);
+    st.pdf_compress.hash(&mut h);
+    st.pdf_quality.hash(&mut h);
+    st.pdf_target.hash(&mut h);
+    st.pdf_target_mb.to_bits().hash(&mut h);
+    crate::export::pdf_page_size("pdf", st)
+        .map(|s| (s.width.to_bits(), s.height.to_bits()))
+        .hash(&mut h);
+    st.bleed_mm.to_bits().hash(&mut h);
+    st.pdf_standard.hash(&mut h);
+    h.finish()
+}
+
+/// The estimated size of the PDF export, made again when its settings
+/// change but not while a slider or field is being dragged, so the
+/// Compress pictures slider moves smoothly (#4452).
+fn pdf_estimate(app: &App, ui: &Ui, st: &ExportState, preview_key: u64) -> Option<usize> {
+    let id = egui::Id::new("export_pdf_estimate");
+    let key = pdf_estimate_key(preview_key, st);
+    let cached = ui.ctx().data(|d| d.get_temp::<(u64, Option<usize>)>(id));
+    if let Some((k, bytes)) = cached {
+        if k == key || ui.input(|i| i.pointer.any_down()) {
+            return bytes;
+        }
+    }
+    let bytes = crate::export::estimated_pdf_size(app, st);
+    ui.ctx().data_mut(|d| d.insert_temp(id, (key, bytes)));
+    bytes
+}
+
 /// Draw the preview box (`size` points) and return the estimated size.
 fn export_preview_box(app: &App, ui: &mut Ui, st: &ExportState, size: egui::Vec2) -> Option<usize> {
     let id = egui::Id::new("export_preview");
     let key = export_preview_key(app, st);
+    let pdf = EXPORT_FORMATS[st.format.min(EXPORT_FORMATS.len() - 1)].1 == "pdf";
     let cached = ui
         .ctx()
         .data(|d| d.get_temp::<ExportPreview>(id))
@@ -5284,8 +5358,10 @@ fn export_preview_box(app: &App, ui: &mut Ui, st: &ExportState, size: egui::Vec2
         None => {
             let px = (size.x.max(size.y) * ui.ctx().pixels_per_point()).round() as u32;
             let pm = crate::export::preview(app, st, px);
+            // A PDF's size is estimated apart, below.
             let bytes = pm
                 .as_ref()
+                .filter(|_| !pdf)
                 .and_then(|pm| crate::export::estimated_size(app, st, pm));
             let texture = pm.as_ref().map(|pm| {
                 let pixels: Vec<egui::Color32> = pm
@@ -5369,7 +5445,11 @@ fn export_preview_box(app: &App, ui: &mut Ui, st: &ExportState, size: egui::Vec2
         egui::Stroke::new(1.0, egui::Color32::from_gray(0xC8)),
         egui::StrokeKind::Inside,
     );
-    preview.bytes
+    if pdf {
+        pdf_estimate(app, ui, st, key)
+    } else {
+        preview.bytes
+    }
 }
 
 /// File > Export asks for the file before the options (the folder, the
@@ -6322,14 +6402,45 @@ fn pdf_compression_rows(ui: &mut Ui, st: &mut ExportState) {
         ui.checkbox(&mut st.pdf_target, tr("publish.target_size"))
             .rich_tip(crate::ui::tips::keyed("publish.target_size"));
         ui.add_enabled_ui(st.pdf_target, |ui| {
-            ui.add(
-                crate::ui::field::NumField::new(&mut st.pdf_target_mb)
-                    .range(0.01..=10_000.0)
-                    .speed(0.1)
-                    .max_decimals(2)
-                    .suffix(" MB"),
-            )
-            .rich_tip(crate::ui::tips::keyed("publish.target_size"));
+            crate::ui::publish_pdf::target_size_field(
+                ui,
+                "export_target_unit",
+                &mut st.pdf_target_mb,
+                &mut st.pdf_target_kb,
+            );
+        });
+    });
+    // The page size the pages are fitted to (#4617): with Compress
+    // pictures or Target file size only.
+    let tip = crate::ui::tips::keyed("dialog.pdf_page");
+    ui.add_enabled_ui(st.pdf_compress || st.pdf_target, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(tr("dialog.pdf_page")).rich_tip(tip.clone());
+            let name = |i: usize| match i {
+                0 => tr("dialog.pdf_page_same"),
+                i if i == crate::export::PDF_PAGE_CUSTOM => tr("dialog.pdf_page_custom"),
+                i => crate::export::PDF_PAGE_SIZES[i].0.to_string(),
+            };
+            egui::ComboBox::from_id_salt("export_pdf_page")
+                .selected_text(name(st.pdf_page))
+                .show_ui(ui, |ui| {
+                    for i in 0..crate::export::PDF_PAGE_SIZES.len() {
+                        ui.selectable_value(&mut st.pdf_page, i, name(i));
+                    }
+                })
+                .response
+                .rich_tip(tip.clone());
+            if st.pdf_page == crate::export::PDF_PAGE_CUSTOM {
+                for v in [&mut st.pdf_page_mm.0, &mut st.pdf_page_mm.1] {
+                    ui.add(
+                        crate::ui::field::NumField::new(v)
+                            .range(10.0..=5000.0)
+                            .speed(1.0)
+                            .suffix(" mm"),
+                    )
+                    .rich_tip(tip.clone());
+                }
+            }
         });
     });
 }
@@ -6351,6 +6462,7 @@ pub fn open_pdf_settings(app: &mut App, st: &ExportState) {
         }
         p.prefs.bitmaps.target_size = st.pdf_target;
         p.prefs.bitmaps.target_mb = st.pdf_target_mb;
+        p.prefs.bitmaps.target_kb = st.pdf_target_kb;
         if st.pdf_standard < PDF_STANDARDS.len() {
             p.prefs.standard = st.pdf_standard;
         }
@@ -7179,6 +7291,17 @@ fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
         .response
         .rich_tip(crate::ui::tips::keyed("print.booklet_up"));
     ui.end_row();
+    // Where the booklet is bound: at the side, or at the top for a
+    // landscape booklet (#4515).
+    ui.label(tr("print.booklet_bound"))
+        .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.booklet_top, false, tr("print.booklet_bound_side"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+        ui.radio_value(&mut st.booklet_top, true, tr("print.booklet_bound_top"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    });
+    ui.end_row();
     if st.booklet_binding == 1 && st.booklet_up == 0 {
         ui.label(tr("print.signature_sheets"))
             .rich_tip(crate::ui::tips::keyed("print.signature_sheets"));
@@ -7396,6 +7519,10 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
                 {
                     app.settings.printing.remember(st);
                     app.settings.save();
+                    // The range is the session's: the next Print dialog
+                    // starts with it (#4531).
+                    app.print_range_applied =
+                        Some((st.range, st.pages.clone(), st.parity, st.copies));
                 }
                 if ui
                     .button(tr("dialog.cancel"))
@@ -9851,6 +9978,28 @@ pub(crate) fn palette_entry_color(name: &str, c: Color, spot: bool) -> Color {
     }
 }
 
+/// A name box that opens with the focus and its text selected, so a
+/// new name is typed straight over the old one (#4472): fresh when it was
+/// not shown the frame before.
+fn selected_name_field(ui: &mut egui::Ui, name: &mut String) -> egui::Response {
+    let out = egui::TextEdit::singleline(name).show(ui);
+    let id = out.response.id;
+    let nr = ui.ctx().cumulative_frame_nr();
+    let seen = id.with("shown_frame");
+    let last = ui.ctx().data(|d| d.get_temp::<u64>(seen));
+    ui.ctx().data_mut(|d| d.insert_temp(seen, nr));
+    if last.is_none_or(|f| f + 1 < nr) {
+        out.response.request_focus();
+        let mut state = out.state.clone();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(name.chars().count()),
+        )));
+        state.store(ui.ctx(), id);
+    }
+    out.response.response
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -10207,6 +10356,7 @@ pub(crate) mod tests {
             Dialog::Formula(Default::default()),
             Dialog::TransformEach(Default::default()),
             Dialog::Flare(Default::default()),
+            Dialog::Serials(Default::default()),
             Dialog::Chart(Default::default()),
             Dialog::Pins(Default::default()),
             Dialog::ConvertToBitmap(crate::bitmap_modes::ConvertOptions {
@@ -11996,10 +12146,20 @@ fn edit_text_box(
         d.insert_temp(marks_id, marks);
     });
     let shown = spans.clone();
+    // The text in its own fonts, as on the page (#4553).
+    let mut faces = crate::theme::DocumentFonts::new();
+    for sp in &shown {
+        let k = (sp.font_family.clone(), sp.bold, sp.italic);
+        if !faces.contains_key(&k) {
+            if let Some(f) = crate::theme::document_font(ui.ctx(), &k.0, k.1, k.2) {
+                faces.insert(k, f);
+            }
+        }
+    }
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let mut sp = shown.clone();
         crate::ops2::retext_keeping_styles(&mut sp, buf.as_str());
-        let mut job = edit_text_job_zoomed(&sp, ink, zoom, marks);
+        let mut job = edit_text_job_zoomed(&sp, ink, zoom, marks, &faces);
         job.wrap.max_width = wrap;
         ui.fonts_mut(|f| f.layout_job(job))
     };
@@ -12087,8 +12247,9 @@ fn edit_text_job_zoomed(
     ink: Option<tracedraw_core::Color>,
     zoom: f32,
     marks: bool,
+    faces: &crate::theme::DocumentFonts,
 ) -> egui::text::LayoutJob {
-    let mut job = edit_text_job(spans, ink);
+    let mut job = edit_text_job(spans, ink, faces);
     if (zoom - 1.0).abs() > 1e-3 {
         for s in &mut job.sections {
             s.format.font_id.size *= zoom;
@@ -12192,6 +12353,7 @@ fn span_color(
 fn edit_text_job(
     spans: &[tracedraw_core::TextSpan],
     ink: Option<tracedraw_core::Color>,
+    faces: &crate::theme::DocumentFonts,
 ) -> egui::text::LayoutJob {
     use tracedraw_core::LineStyle;
     let largest = spans.iter().map(|s| s.size_pt).fold(0.0_f64, f64::max);
@@ -12199,17 +12361,21 @@ fn edit_text_job(
     let mut job = egui::text::LayoutJob::default();
     for span in spans {
         let px = (span.size_pt * scale).clamp(9.0, 28.0) as f32;
-        let font = if span.bold {
-            crate::theme::bold(px)
-        } else {
-            egui::FontId::proportional(px)
+        // The span's own font when it is installed (#4553); the
+        // interface font otherwise.
+        let own = faces.get(&(span.font_family.clone(), span.bold, span.italic));
+        let font = match own {
+            Some((family, _)) => egui::FontId::new(px, family.clone()),
+            None if span.bold => crate::theme::bold(px),
+            None => egui::FontId::proportional(px),
         };
+        let slant = span.italic && !own.is_some_and(|(_, own_italic)| *own_italic);
         let color = span_color(span, ink);
         let line = egui::Stroke::new(1.0, color);
         let format = egui::TextFormat {
             font_id: font,
             color,
-            italics: span.italic,
+            italics: slant,
             underline: if span.underline != LineStyle::None {
                 line
             } else {
@@ -12504,6 +12670,44 @@ mod edit_text_tests {
         assert_eq!(got, vec![("helLO ", true), ("WOrld", false)]);
     }
 
+    /// The Edit Text box draws the text in its own font when that font
+    /// is installed (#4553): the face is added to the interface's fonts,
+    /// and from the next frame the box's characters use it; a font that
+    /// is not installed keeps the interface font.
+    #[test]
+    fn the_edit_text_box_shows_the_texts_own_font() {
+        let quicksand = include_bytes!("../../../../crates/text/testdata/Quicksand-VF.ttf");
+        let _ = tracedraw_text::fonts().add_fonts(vec![quicksand.to_vec()]);
+        let ctx = egui::Context::default();
+        let mut got = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                got = crate::theme::document_font(ui.ctx(), "Quicksand", false, false);
+            });
+            out.textures_delta.clear();
+        }
+        let (family, own_italic) = got.expect("the face is in the interface's fonts");
+        assert!(!own_italic);
+        let mut faces = crate::theme::DocumentFonts::new();
+        faces.insert(("Quicksand".into(), false, false), (family.clone(), false));
+        let mut other = TextSpan::new(" b", "No Such Font 4553", 12.0);
+        other.italic = true;
+        let spans = vec![TextSpan::new("a", "Quicksand", 12.0), other];
+        let job = edit_text_job_zoomed(&spans, None, 1.0, false, &faces);
+        assert_eq!(job.sections[0].format.font_id.family, family);
+        assert_eq!(
+            job.sections[1].format.font_id.family,
+            egui::FontFamily::Proportional
+        );
+        assert!(job.sections[1].format.italics, "a slant for a font not installed");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(crate::theme::document_font(ui.ctx(), "No Such Font 4553", false, false).is_none());
+            // Laid out without a missing family.
+            ui.fonts_mut(|f| f.layout_job(job.clone()));
+        });
+        out.textures_delta.clear();
+    }
+
     /// The zoom scales the box's characters only; the marks draw spaces
     /// and tabs one character for one, so the cursor keeps its place
     /// (#3270).
@@ -12513,14 +12717,14 @@ mod edit_text_tests {
             TextSpan::new("a b", "Sans", 10.0),
             TextSpan::new("\tc", "Sans", 20.0),
         ];
-        let plain = edit_text_job_zoomed(&spans, None, 1.0, false);
-        let big = edit_text_job_zoomed(&spans, None, 2.0, false);
+        let plain = edit_text_job_zoomed(&spans, None, 1.0, false, &Default::default());
+        let big = edit_text_job_zoomed(&spans, None, 2.0, false, &Default::default());
         let size = |j: &egui::text::LayoutJob| -> Vec<f32> {
             j.sections.iter().map(|s| s.format.font_id.size).collect()
         };
         let doubled: Vec<f32> = size(&plain).iter().map(|s| s * 2.0).collect();
         assert_eq!(size(&big), doubled);
-        let marked = edit_text_job_zoomed(&spans, None, 1.0, true);
+        let marked = edit_text_job_zoomed(&spans, None, 1.0, true, &Default::default());
         assert_eq!(marked.text, "a\u{00B7}b\u{2192}c");
         assert_eq!(marked.text.chars().count(), plain.text.chars().count());
         for s in &marked.sections {

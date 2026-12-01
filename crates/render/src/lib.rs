@@ -455,6 +455,68 @@ pub fn render_page_progressive(
     first: u32,
     band: &(dyn Fn(u32, &Pixmap) + Sync),
 ) -> Option<Pixmap> {
+    render_page_progressive_prepared(doc, page, opts, cancel, first, band, None)
+}
+
+/// Geometry shared by successive views of one immutable document page.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ProgressivePage {
+    document: std::sync::Arc<Document>,
+    page: PageId,
+    reach: std::sync::OnceLock<(bool, f64)>,
+    bounds: std::sync::OnceLock<PageBounds>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProgressivePage {
+    pub fn new(document: std::sync::Arc<Document>, page: PageId) -> Self {
+        Self { document, page, reach: Default::default(), bounds: Default::default() }
+    }
+
+    pub fn matches(&self, document: &Document, page: PageId) -> bool {
+        self.page == page && std::ptr::eq(self.document.as_ref(), document)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn prepared_zoom_matches_uncached_zoom_and_rejects_other_snapshots() {
+    let mut document = Document::new("page", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let layer = document.pages[0].layers[0].id;
+    let mut shape = Shape::new(ShapeId(100), ShapeKind::Rect {
+        rect: Rect::new(15.0, 20.0, 95.0, 90.0), radius: 5.0, corners: None,
+    });
+    shape.fill = Fill::Solid(Color::BLACK);
+    document.layer_mut(layer).expect("layer").shapes.push(shape);
+    let doc = std::sync::Arc::new(document);
+    let page = doc.pages[0].id;
+    let prepared = ProgressivePage::new(doc.clone(), page);
+    assert!(prepared.matches(&doc, page));
+    assert!(!prepared.matches(&doc, PageId(0)));
+    assert!(!prepared.matches(&doc.as_ref().clone(), page));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for zoom in [4.0, 8.0] {
+        let opts = RenderOptions {
+            width: 900, height: 512, view: ViewTransform {
+                zoom, origin_x: 100.0, origin_y: 500.0, stretch_y: 1.0,
+            }, ..Default::default()
+        };
+        let cached = render_page_progressive_prepared(&doc, page, &opts, &cancel, 100, &|_, _| {}, Some(&prepared)).expect("cached");
+        let fresh = render_page_progressive(&doc, page, &opts, &cancel, 100, &|_, _| {}).expect("fresh");
+        assert_eq!(cached.data(), fresh.data());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_page_progressive_prepared(
+    doc: &Document,
+    page: PageId,
+    opts: &RenderOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    first: u32,
+    band: &(dyn Fn(u32, &Pixmap) + Sync),
+    prepared: Option<&ProgressivePage>,
+) -> Option<Pixmap> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     if (w as u64) * (h as u64) > MAX_PIXELS {
@@ -468,7 +530,11 @@ pub fn render_page_progressive(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(16) as u32;
-    let (lens, blur_mm) = page_reach(doc, page);
+    let prepared = prepared.filter(|p| p.matches(doc, page) && opts.preview.is_none() && opts.focus.is_none());
+    let (lens, blur_mm) = prepared.map_or_else(
+        || page_reach(doc, page),
+        |p| *p.reach.get_or_init(|| page_reach(doc, page)),
+    );
     let bands = if cores < 2 || lens || (w as u64) * (h as u64) < 250_000 {
         None
     } else {
@@ -483,7 +549,13 @@ pub fn render_page_progressive(
     bands.sort_by_key(|b| middle(b).abs_diff(first));
     // Every band's culling asks every object's box: work the boxes out
     // once here instead of once per band (#3559).
-    let boxes = page_bounds_cache(doc, page);
+    let local;
+    let boxes = if let Some(prepared) = prepared {
+        prepared.bounds.get_or_init(|| page_bounds_cache(doc, page))
+    } else {
+        local = page_bounds_cache(doc, page);
+        &local
+    };
     let next = AtomicUsize::new(0);
     // Assemble each band as it finishes instead of keeping a whole
     // picture of bands beside a second whole picture at the end. Only
@@ -503,7 +575,7 @@ pub fn render_page_progressive(
                 let mut o = opts.clone();
                 o.height = ry1 - ry0;
                 o.view.origin_y = opts.view.origin_y - ry0 as f64;
-                let Some(part) = render_page_whole_in(doc, page, &o, Some(cancel), Some(&boxes))
+                let Some(part) = render_page_whole_in(doc, page, &o, Some(cancel), Some(boxes))
                 else {
                     return;
                 };
@@ -4662,9 +4734,11 @@ impl Renderer<'_> {
         // hairline) rather than faded until it disappears, as previews of
         // such files show it.
         let width_px = if hair || true_px < 1.0 { 0.0 } else { true_px };
-        // A dashed hairline keeps its dashes, a pixel per unit of the
-        // pattern at least, as a thin outline's do. It was drawn solid, so
-        // dashed seams of a `.cdr` drawing opened as plain lines (#2463).
+        // A dashed hairline keeps its dashes, as a thin outline's do. It
+        // was drawn solid, so dashed seams of a `.cdr` drawing opened as
+        // plain lines (#2463). Its pattern goes by the hairline's width,
+        // however few pixels that is: held to a pixel per unit, a pattern
+        // of 30 and 20 came out three to ten times too long (#4159).
         let dash = if stroke.dash.is_empty() {
             None
         } else {
@@ -4672,19 +4746,8 @@ impl Renderer<'_> {
                 (Stroke::HAIRLINE * object_scale * self.zoom) as f32
             } else {
                 true_px
-            }
-            .max(1.0);
-            let arr: Vec<f32> = stroke
-                .dash
-                .iter()
-                .map(|d| (*d as f32 * unit).max(0.01))
-                .collect();
-            let arr = if arr.len() % 2 == 1 {
-                [arr.clone(), arr].concat()
-            } else {
-                arr
             };
-            StrokeDash::new(arr, 0.0)
+            dash_pattern(&stroke.dash, unit)
         };
         let sk = SkStroke {
             // An outline wider than the reach covers the picture all the
@@ -4705,6 +4768,27 @@ impl Renderer<'_> {
         };
         (paint, sk)
     }
+}
+
+/// The dash pattern `dash` (entries in outline widths) at `unit` pixels
+/// per width. A pattern whose whole repeat is under a pixel and a half
+/// would be a grey line of dust and costs a stroke piece per pixel, so it
+/// is drawn solid; `None` too when the pattern has no length.
+fn dash_pattern(dash: &[f64], unit: f32) -> Option<StrokeDash> {
+    if !unit.is_finite() || unit <= 0.0 {
+        return None;
+    }
+    let mut arr: Vec<f32> = dash
+        .iter()
+        .map(|d| (*d as f32 * unit).max(0.01))
+        .collect();
+    if arr.len() % 2 == 1 {
+        arr = [arr.clone(), arr].concat();
+    }
+    if arr.iter().sum::<f32>() < 1.5 {
+        return None;
+    }
+    StrokeDash::new(arr, 0.0)
 }
 
 /// The silhouette of a picture on `layer`: its alpha as the coverage, in
@@ -4857,22 +4941,14 @@ fn paint_shown(
         let dash = if stroke.dash.is_empty() {
             None
         } else {
-            // A dashed hairline keeps its dashes, as on the page (#2463).
+            // A dashed hairline keeps its dashes, as on the page (#2463),
+            // at the hairline's width (#4159).
             let unit = if hair {
                 (Stroke::HAIRLINE * object_scale * px_per_mm) as f32
             } else {
                 true_px
-            }
-            .max(1.0);
-            let mut arr: Vec<f32> = stroke
-                .dash
-                .iter()
-                .map(|d| (*d as f32 * unit).max(0.01))
-                .collect();
-            if arr.len() % 2 == 1 {
-                arr = [arr.clone(), arr].concat();
-            }
-            StrokeDash::new(arr, 0.0)
+            };
+            dash_pattern(&stroke.dash, unit)
         };
         let line = SkStroke {
             width: true_px.clamp(1.0, MAX_REACH as f32),
@@ -12622,12 +12698,12 @@ mod tests {
         s.stroke = Some(st);
         doc.layer_mut(layer).unwrap().shapes.push(s);
         let page = doc.pages[0].id;
-        // 4 pixels a millimetre: the hairline is one pixel wide and a unit
-        // of the pattern one pixel.
-        let img = render_page_image(&doc, page, 101.6).unwrap();
-        let row: Vec<u8> = (30..170)
+        // 13.1 pixels a millimetre: a unit of the pattern, the hairline's
+        // width, is one pixel.
+        let img = render_page_image(&doc, page, 25.4 / Stroke::HAIRLINE).unwrap();
+        let row: Vec<u8> = (100..240)
             .map(|x| {
-                (99..102)
+                (326..331)
                     .map(|y| img.pixel(x, y).unwrap().red())
                     .min()
                     .unwrap()
@@ -12639,6 +12715,58 @@ mod tests {
             dark > 30 && white > 30,
             "{dark} dark, {white} white: {row:?}"
         );
+    }
+
+    /// #4159: a dashed hairline's pattern goes by the hairline's width
+    /// however few pixels it is: 30 and 20 at 4 pixels a millimetre are a
+    /// dash of 9 pixels and a gap of 6, not 30 and 20 pixels (held to a
+    /// pixel a unit). A pattern under a pixel and a half is drawn solid.
+    #[test]
+    fn a_dashed_hairline_keeps_its_pattern_length() {
+        let runs_at = |dash: Vec<f64>, dpi: f64| {
+            let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(50.0, 50.0));
+            let layer = doc.pages[0].layers[0].id;
+            let id = doc.ids_mut().shape();
+            let mut s = Shape::new(
+                id,
+                ShapeKind::Path {
+                    path: {
+                        let mut p = BezPath::new();
+                        p.move_to((5.0, 25.0));
+                        p.line_to((45.0, 25.0));
+                        p
+                    },
+                    closed: false,
+                },
+            );
+            let mut st = Stroke::new(Color::BLACK, Stroke::HAIRLINE);
+            st.dash = dash;
+            s.stroke = Some(st);
+            doc.layer_mut(layer).unwrap().shapes.push(s);
+            let page = doc.pages[0].id;
+            let img = render_page_image(&doc, page, dpi).unwrap();
+            let k = dpi / 25.4;
+            let y = (25.0 * k) as u32;
+            let row: Vec<bool> = ((6.0 * k) as u32..(44.0 * k) as u32)
+                .map(|x| {
+                    (y - 2..=y + 2)
+                        .map(|y| img.pixel(x, y).unwrap().red())
+                        .min()
+                        .unwrap()
+                        < 200
+                })
+                .collect();
+            let starts = row.windows(2).filter(|w| !w[0] && w[1]).count();
+            let inked = row.iter().filter(|d| **d).count();
+            (starts, inked, row.len())
+        };
+        // 152 pixels of line, a repeat of 50 hairline widths = 15.2 px.
+        let (starts, _, _) = runs_at(vec![30.0, 20.0], 101.6);
+        assert!((8..=11).contains(&starts), "{starts} dashes");
+        // Zoomed far out the pattern is dust: drawn solid, every pixel.
+        let (starts, inked, len) = runs_at(vec![3.0, 2.0], 25.4);
+        assert_eq!(starts, 0);
+        assert!(inked + 2 >= len, "{inked} of {len}");
     }
 
     /// #3404: round dots, dashes of no length that round caps draw: a

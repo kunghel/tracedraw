@@ -39,6 +39,10 @@ pub struct Builder {
     /// lines cut the objects into parts as guidelines do, and its cells
     /// are parts of their own (#4390).
     pub use_grid: bool,
+    /// The property bar's Use Page, off by default: the page's edges cut
+    /// the objects into parts as guidelines do, and the page is a part
+    /// of its own with nothing selected (#4458).
+    pub use_page: bool,
     /// Alt was held during the drag (not only the Delete mode): a drag
     /// over lines deletes their segments (#4079).
     pub alt: bool,
@@ -57,7 +61,7 @@ pub struct Builder {
 }
 
 struct Hover {
-    key: (u64, Vec<ShapeId>, bool, bool),
+    key: (u64, Vec<ShapeId>, bool, bool, bool),
     part: BezPath,
 }
 
@@ -145,15 +149,33 @@ fn cut_by_open(area: BezPath, open: &[BezPath], p: Point) -> Option<BezPath> {
     Some(piece)
 }
 
+/// `part` grown by `d` on every side, its corners kept sharp.
+fn grown(part: &BezPath, d: f64) -> BezPath {
+    let style = kurbo::Stroke::new(2.0 * d).with_join(kurbo::Join::Miter);
+    let rim = kurbo::stroke(part.iter(), &style, &kurbo::StrokeOpts::default(), 1e-5);
+    overlay(part, &rim, Op::Weld)
+}
+
 /// The room around `p` that the open curves `open` close in on every side
-/// (a cell of a grid of lines, #3814); None when `p` is not closed in.
-fn closed_in(open: &[BezPath], p: Point) -> Option<BezPath> {
+/// (a cell of a grid of lines, #3814), with the guidelines `lines` as
+/// walls too (#4681: a curve crossed by guidelines); None when `p` is not
+/// closed in.
+fn closed_in(
+    open: &[BezPath],
+    lines: &[tracedraw_core::document::GuideLine],
+    p: Point,
+) -> Option<BezPath> {
     let b = open
         .iter()
         .map(|o| o.bounding_box())
         .reduce(|a, b| a.union(b))?
         .inflate(1.0, 1.0);
-    let piece = cut_by_open(b.to_path(1e-3), open, p)?;
+    let start = if lines.is_empty() {
+        b.to_path(1e-3)
+    } else {
+        cell_at(b, lines, p)?
+    };
+    let piece = cut_by_open(start, open, p)?;
     let pb = piece.bounding_box();
     let touches = pb.x0 <= b.x0 + 1e-6
         || pb.y0 <= b.y0 + 1e-6
@@ -193,7 +215,7 @@ pub fn part_at_cut(
     let part = match part_at(areas, p) {
         Some(part) if !open.is_empty() => cut_by_open(part, open, p)?,
         Some(part) => part,
-        None if !open.is_empty() => closed_in(open, p)?,
+        None if !open.is_empty() => closed_in(open, lines, p)?,
         None => return None,
     };
     if lines.is_empty() {
@@ -374,8 +396,19 @@ impl App {
         if self.builder.use_guides {
             lines = self.shown_guide_lines();
         }
-        if self.builder.use_grid {
+        // Only a grid the page shows cuts, as with guidelines (#4682).
+        if self.builder.use_grid && self.show_grid {
             lines.extend(self.builder_grid_lines());
+        }
+        if self.builder.use_page {
+            use tracedraw_core::document::GuideLine;
+            let r = self.page_rect();
+            lines.extend([
+                GuideLine::Vertical { x: r.x0 },
+                GuideLine::Vertical { x: r.x1 },
+                GuideLine::Horizontal { y: r.y0 },
+                GuideLine::Horizontal { y: r.y1 },
+            ]);
         }
         lines
     }
@@ -445,7 +478,8 @@ impl App {
             self.engine.revision(),
             self.selection.clone(),
             self.builder.use_guides,
-            self.builder.use_grid,
+            self.builder.use_grid && self.show_grid,
+            self.builder.use_page,
         );
         if let Some(h) = self.builder.hover.borrow().as_ref() {
             if h.key == key && inside(&h.part, p) {
@@ -469,7 +503,12 @@ impl App {
                 // Off the selection, the rooms of the guidelines are
                 // parts as well, at once, with no click to drop the
                 // selection first (#4223).
-                None => self.builder_free_room(&areas, &lines, p)?,
+                None => match self.builder_free_room(&areas, &open, &lines, p) {
+                    Some(room) => room,
+                    // A place off the objects that the guidelines and
+                    // the objects' edges close in together (#4456).
+                    None => self.builder_walled_room(&areas, &lines, p)?,
+                },
             }
         };
         *self.builder.hover.borrow_mut() = Some(Hover {
@@ -480,10 +519,12 @@ impl App {
     }
 
     /// With Use Guidelines on, the room of the guidelines around `p` when
-    /// it lies clear of every selected object `areas`.
+    /// it lies clear of every selected object `areas`, cut by the selected
+    /// open curves `open` that cross it.
     fn builder_free_room(
         &self,
         areas: &[BezPath],
+        open: &[BezPath],
         lines: &[tracedraw_core::document::GuideLine],
         p: Point,
     ) -> Option<BezPath> {
@@ -491,6 +532,11 @@ impl App {
             return None;
         }
         let room = guide_room(lines, self.builder_guide_bounds(), p)?;
+        let room = if open.is_empty() {
+            room
+        } else {
+            cut_by_open(room, open, p)?
+        };
         let b = room.bounding_box();
         let clear = areas.iter().all(|a| {
             a.bounding_box().intersect(b).area() <= 0.0
@@ -499,6 +545,38 @@ impl App {
                     .all(|q| tracedraw_core::shaping::filled_area(q, Default::default()) < 1e-6)
         });
         clear.then_some(room)
+    }
+
+    /// With Use Guidelines on, the place around `p`, off every selected
+    /// object `areas`, that the guidelines and the objects' edges close in
+    /// on every side together: the room of the guidelines with the objects
+    /// cut out of it, kept when it does not run out to the far bounds
+    /// (#4456: two guidelines across a circle close in its corner).
+    fn builder_walled_room(
+        &self,
+        areas: &[BezPath],
+        lines: &[tracedraw_core::document::GuideLine],
+        p: Point,
+    ) -> Option<BezPath> {
+        if lines.is_empty() || areas.is_empty() || areas.iter().any(|a| inside(a, p)) {
+            return None;
+        }
+        let bounds = self.builder_guide_bounds();
+        let mut piece = cell_at(bounds, lines, p)?;
+        for a in areas {
+            if a.bounding_box().intersect(piece.bounding_box()).area() <= 0.0 {
+                continue;
+            }
+            piece = overlay_parts(&piece, a, Op::Trim)
+                .into_iter()
+                .find(|q| inside(q, p))?;
+        }
+        let pb = piece.bounding_box();
+        let open = pb.x0 <= bounds.x0 + 1e-6
+            || pb.y0 <= bounds.y0 + 1e-6
+            || pb.x1 >= bounds.x1 - 1e-6
+            || pb.y1 >= bounds.y1 - 1e-6;
+        (!open).then_some(piece)
     }
 
     /// `p` is in a room of the guidelines off the selected objects: the
@@ -519,7 +597,7 @@ impl App {
         }
         let lines = self.builder_lines();
         part_at_cut(&areas, &lines, &open, p).is_none()
-            && self.builder_free_room(&areas, &lines, p).is_some()
+            && self.builder_free_room(&areas, &open, &lines, p).is_some()
     }
 
     /// Add the part under `p` to the drag's parts, once.
@@ -658,7 +736,16 @@ impl App {
         // The parts are straight-line pieces of the objects' flattenings
         // (see [`polygon`]): merged and cut out as such, and only then
         // laid back onto the objects' curves (#4123).
-        let union = merged(&parts, &[]);
+        // Open curves cut the parts apart by a thin gap (see
+        // [`OPEN_CUT`]): each part grows over half of it first, so the
+        // parts weld into one outline with no slit left along the lines
+        // between them (#4678).
+        let union = if lines.is_empty() {
+            merged(&parts, &[])
+        } else {
+            let grown: Vec<BezPath> = parts.iter().map(|q| grown(q, OPEN_CUT * 0.6)).collect();
+            tidy_polygon(&without_slivers(&merged(&grown, &[])))
+        };
         let sources: Vec<&BezPath> = areas.iter().collect();
         let area = if sources.is_empty() {
             union.clone()
@@ -695,7 +782,7 @@ impl App {
                 kept.push(q.id);
                 continue;
             }
-            let rest = overlay(&polygon(&q.area), &union, Op::Trim);
+            let rest = without_slivers(&overlay(&polygon(&q.area), &union, Op::Trim));
             if tracedraw_core::shaping::filled_area(&rest, Default::default()) < 1e-6 {
                 gone.push(q.id);
                 continue;
@@ -1048,16 +1135,17 @@ pub fn draw(app: &App, painter: &Painter) {
     };
     // The objects the tool works on are edged in grey, apart from the
     // usual selection colour, so the ones taking part show (#3220).
+    // Each outline is drawn as one joined line, not a line per segment:
+    // separate pieces left notches and doubled halo dots at the joins of
+    // an ellipse's arcs when zoomed in (#4457).
     for q in app.builder_pieces() {
-        for seg in q.area.segments() {
-            let pts: Vec<egui::Pos2> = (0..=8)
-                .map(|i| app.view.to_screen(seg.eval(i as f64 / 8.0)))
-                .collect();
-            painter.add(egui::Shape::line(
+        for (pts, closed) in screen_runs(app, &q.area) {
+            painter.add(run_shape(
                 pts.clone(),
+                closed,
                 egui::Stroke::new(3.0, Color32::from_white_alpha(200)),
             ));
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, Color32::from_gray(96))));
+            painter.add(run_shape(pts, closed, egui::Stroke::new(1.5, Color32::from_gray(96))));
         }
     }
     let mut shown: Vec<BezPath> = app.builder.parts.clone();
@@ -1092,16 +1180,222 @@ pub fn draw(app: &App, painter: &Painter) {
         _ => Vec::new(),
     };
     for path in &doomed {
-        for seg in path.segments() {
-            let pts: Vec<egui::Pos2> = (0..=8)
-                .map(|i| app.view.to_screen(seg.eval(i as f64 / 8.0)))
-                .collect();
-            painter.add(egui::Shape::line(
+        for (pts, closed) in screen_runs(app, path) {
+            painter.add(run_shape(
                 pts.clone(),
+                closed,
                 egui::Stroke::new(4.0, Color32::from_white_alpha(200)),
             ));
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.5, REMOVE_RED)));
+            painter.add(run_shape(pts, closed, egui::Stroke::new(2.5, REMOVE_RED)));
         }
+    }
+}
+
+/// Each subpath of `path` as one run of screen points, its curves cut
+/// into short straight steps, and whether it closes.
+fn screen_runs(app: &App, path: &BezPath) -> Vec<(Vec<egui::Pos2>, bool)> {
+    use tracedraw_core::geometry::PathEl;
+    let zoom = app.view.zoom.max(1e-6) as f64;
+    let mut runs = Vec::new();
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    let mut last = Point::ZERO;
+    let mut start = Point::ZERO;
+    let steps = |len: f64| ((len * zoom / 4.0).ceil() as usize).clamp(1, 256);
+    let flush = |pts: &mut Vec<egui::Pos2>, runs: &mut Vec<(Vec<egui::Pos2>, bool)>, closed: bool| {
+        let run = tidy_run(std::mem::take(pts), closed);
+        if run.len() >= 2 {
+            runs.push((run, closed));
+        }
+    };
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                flush(&mut pts, &mut runs, false);
+                pts.push(app.view.to_screen(p));
+                last = p;
+                start = p;
+            }
+            PathEl::LineTo(p) => {
+                pts.push(app.view.to_screen(p));
+                last = p;
+            }
+            PathEl::QuadTo(a, b) => {
+                let q = kurbo::QuadBez::new(last, a, b);
+                let n = steps(q.perimeter(0.1));
+                pts.extend((1..=n).map(|i| app.view.to_screen(q.eval(i as f64 / n as f64))));
+                last = b;
+            }
+            PathEl::CurveTo(a, b, c) => {
+                let cb = kurbo::CubicBez::new(last, a, b, c);
+                let n = steps(cb.perimeter(0.1));
+                pts.extend((1..=n).map(|i| app.view.to_screen(cb.eval(i as f64 / n as f64))));
+                last = c;
+            }
+            PathEl::ClosePath => {
+                // The closing point is the start again: dropped, the
+                // closed line joins it back.
+                if pts.len() > 1 && (last - start).hypot() * zoom < 0.01 {
+                    pts.pop();
+                }
+                flush(&mut pts, &mut runs, true);
+                last = start;
+            }
+        }
+    }
+    flush(&mut pts, &mut runs, false);
+    runs
+}
+
+/// `pts` without the points that would make a joined screen line throw
+/// long spikes across the canvas (#4663, #4675): a point on (or within
+/// half a pixel of) the one before it, whose direction is undefined, and
+/// a point where the line turns straight back on itself. Where a merge
+/// meets an ellipse's arcs such points came in pairs at the crossings.
+fn tidy_run(pts: Vec<egui::Pos2>, closed: bool) -> Vec<egui::Pos2> {
+    const NEAR: f32 = 0.5;
+    let mut out: Vec<egui::Pos2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            continue;
+        }
+        if out.last().is_some_and(|q| q.distance(p) < NEAR) {
+            continue;
+        }
+        out.push(p);
+    }
+    if closed {
+        while out.len() > 2 && out[0].distance(out[out.len() - 1]) < NEAR {
+            out.pop();
+        }
+    }
+    // Back-and-forth turns, repeated until none is left (taking one out
+    // can make its neighbours one).
+    let mut changed = true;
+    while changed && out.len() > 2 {
+        changed = false;
+        let n = out.len();
+        let mut i = if closed { 0 } else { 1 };
+        let end = if closed { n } else { n - 1 };
+        while i < end && out.len() > 2 {
+            let n = out.len();
+            if i >= n || (!closed && i >= n - 1) {
+                break;
+            }
+            let a = out[(i + n - 1) % n];
+            let b = out[i];
+            let c = out[(i + 1) % n];
+            let (u, v) = (b - a, c - b);
+            let (lu, lv) = (u.length(), v.length());
+            let back = lu > 0.0 && lv > 0.0 && u.dot(v) / (lu * lv) < -0.995;
+            if back || a.distance(b) < NEAR || a.distance(c) < NEAR {
+                out.remove(i);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `path` without its slivers: the subpaths a merge leaves along an
+/// edge it shared with another object, thinner on average than a fiftieth
+/// of a millimetre or smaller than a hundredth of a square millimetre.
+/// They were kept as what was left of the object, stayed selected, and
+/// their sharp ends drew stray lines across the canvas (#4663, #4675).
+fn without_slivers(path: &BezPath) -> BezPath {
+    use tracedraw_core::geometry::PathEl;
+    let mut subs: Vec<BezPath> = Vec::new();
+    for el in path.elements() {
+        if matches!(el, PathEl::MoveTo(_)) || subs.is_empty() {
+            subs.push(BezPath::new());
+        }
+        if let Some(last) = subs.last_mut() {
+            last.push(*el);
+        }
+    }
+    let mut out = BezPath::new();
+    for sub in subs {
+        let area = sub.area().abs();
+        let per = sub.perimeter(1e-3);
+        let thin = per > 0.0 && 2.0 * area / per < 0.02;
+        if area < 0.01 || thin {
+            continue;
+        }
+        for el in sub.elements() {
+            out.push(*el);
+        }
+    }
+    out
+}
+
+/// `path`, made of straight lines, without the nodes a weld of grown
+/// parts leaves: nodes closer than 0.01 to the one before, and nodes on
+/// the straight line between their neighbours. A path with curves is
+/// left as it is.
+fn tidy_polygon(path: &BezPath) -> BezPath {
+    use tracedraw_core::geometry::{Line, ParamCurveNearest as _, PathEl};
+    if path
+        .elements()
+        .iter()
+        .any(|e| matches!(e, PathEl::QuadTo(..) | PathEl::CurveTo(..)))
+    {
+        return path.clone();
+    }
+    let mut rings: Vec<Vec<Point>> = Vec::new();
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => rings.push(vec![*p]),
+            PathEl::LineTo(p) => {
+                if let Some(r) = rings.last_mut() {
+                    r.push(*p);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BezPath::new();
+    for ring in rings {
+        let mut pts: Vec<Point> = Vec::new();
+        for p in ring {
+            if pts.last().is_none_or(|q| (*q - p).hypot() >= 0.01) {
+                pts.push(p);
+            }
+        }
+        while pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).hypot() < 0.01 {
+            pts.pop();
+        }
+        let mut changed = true;
+        while changed && pts.len() > 3 {
+            changed = false;
+            let n = pts.len();
+            for i in 0..n {
+                let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+                if Line::new(a, c).nearest(b, 1e-9).distance_sq.sqrt() < 0.003 {
+                    pts.remove(i);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if pts.len() < 3 {
+            continue;
+        }
+        out.move_to(pts[0]);
+        for p in &pts[1..] {
+            out.line_to(*p);
+        }
+        out.close_path();
+    }
+    out
+}
+
+/// A run of points as one joined line, closed when it closes.
+fn run_shape(pts: Vec<egui::Pos2>, closed: bool, stroke: egui::Stroke) -> egui::Shape {
+    if closed {
+        egui::Shape::closed_line(pts, stroke)
+    } else {
+        egui::Shape::line(pts, stroke)
     }
 }
 
@@ -1129,11 +1423,8 @@ fn hatch(app: &App, painter: &Painter, part: &BezPath, color: Color32) {
         k += gap;
         lines += 1;
     }
-    for seg in part.segments() {
-        let pts: Vec<egui::Pos2> = (0..=8)
-            .map(|i| app.view.to_screen(seg.eval(i as f64 / 8.0)))
-            .collect();
-        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, color)));
+    for (pts, closed) in screen_runs(app, part) {
+        painter.add(run_shape(pts, closed, egui::Stroke::new(1.5, color)));
     }
 }
 
@@ -1527,6 +1818,11 @@ mod tests {
         assert!((area(&whole) - 400.0).abs() < 1e-6, "{}", area(&whole));
         app.builder.use_grid = true;
         assert!(!app.builder_grid_lines().is_empty());
+        // A hidden grid cuts nothing (#4682).
+        app.show_grid = false;
+        let hidden = app.builder_part_at(p).expect("the square");
+        assert!((area(&hidden) - 400.0).abs() < 1e-6, "{}", area(&hidden));
+        app.show_grid = true;
         let cell = app.builder_part_at(p).expect("a cell of the square");
         let b = cell.bounding_box();
         assert!(b.width() <= g.spacing_x + 1e-6 && b.height() <= g.spacing_y + 1e-6, "{b:?}");
@@ -1535,6 +1831,38 @@ mod tests {
         let q = Point::new(o.x + 5.5 * g.spacing_x, o.y - 5.5 * g.spacing_y);
         let room = app.builder_part_at(q).expect("a grid cell");
         assert!((area(&room) - g.spacing_x * g.spacing_y).abs() < 1e-6, "{}", area(&room));
+    }
+
+    /// #4458: with Use Page on, the page's edges cut an object running
+    /// off the page, and with nothing selected the page is a part; with
+    /// guidelines on too, they cut the page.
+    #[test]
+    fn use_page_cuts_by_the_page_edges() {
+        use tracedraw_core::document::GuideLine;
+        let mut app = App::headless();
+        let r = app.page_rect();
+        let a = square(&mut app, r.x1 - 10.0, r.y0 + 10.0, r.x1 + 10.0, r.y0 + 30.0);
+        app.select(vec![a]);
+        app.set_tool(Tool::ShapeBuilder);
+        let on_page = Point::new(r.x1 - 5.0, r.y0 + 20.0);
+        let whole = app.builder_part_at(on_page).expect("the square");
+        assert!((area(&whole) - 400.0).abs() < 1e-6);
+        app.builder.use_page = true;
+        let inside = app.builder_part_at(on_page).expect("its part on the page");
+        assert!((area(&inside) - 200.0).abs() < 1e-6, "{}", area(&inside));
+        app.selection.clear();
+        let page = app.builder_part_at(r.center()).expect("the page");
+        assert!((area(&page) - r.area()).abs() < 1e-3);
+        let page_id = app.page;
+        app.run(Command::AddGuide {
+            page: page_id,
+            guide: GuideLine::Vertical { x: r.center().x }.into(),
+        });
+        app.builder.use_guides = true;
+        let half = app
+            .builder_part_at(Point::new(r.x0 + 1.0, r.center().y))
+            .expect("half the page");
+        assert!((area(&half) - r.area() / 2.0).abs() < 1e-3, "{}", area(&half));
     }
 
     /// With Use Guidelines on and an object still selected, a room of
@@ -1570,6 +1898,44 @@ mod tests {
         assert_ne!(made, a);
         assert!((page_area(&app, made) - 100.0).abs() < 1e-6);
         assert!((page_area(&app, a) - 100.0).abs() < 1e-6, "the object is untouched");
+    }
+
+    /// With Use Guidelines on, two guidelines crossing beside a diamond
+    /// close in, with its edge, the corner between them: that corner is a
+    /// part, and taking it makes an object of it (#4456).
+    #[test]
+    fn two_guidelines_and_an_edge_close_in_a_part() {
+        use tracedraw_core::document::GuideLine;
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut path = BezPath::new();
+        path.move_to((10.0, 0.0));
+        path.line_to((20.0, 10.0));
+        path.line_to((10.0, 20.0));
+        path.line_to((0.0, 10.0));
+        path.close_path();
+        let a = app.engine.new_shape_id();
+        app.run(Command::AddShape {
+            layer,
+            shape: Shape::new(a, ShapeKind::Path { path, closed: true }),
+        });
+        let page = app.page;
+        for line in [GuideLine::Vertical { x: 18.0 }, GuideLine::Horizontal { y: 18.0 }] {
+            app.run(Command::AddGuide { page, guide: line.into() });
+        }
+        app.select(vec![a]);
+        app.set_tool(Tool::ShapeBuilder);
+        app.builder.use_guides = true;
+        let p = Point::new(17.0, 17.0);
+        let corner = app.builder_part_at(p).expect("the corner is a part");
+        assert!((area(&corner) - 18.0).abs() < 1e-3, "{}", area(&corner));
+        assert!(app.builder_part_at(Point::new(30.0, 30.0)).is_none(), "open beyond the crossing");
+        assert!(app.builder_part_at(Point::new(17.0, 25.0)).is_none(), "open above the line");
+        app.builder_take(p);
+        app.builder_finish(false);
+        let made = *app.selection.iter().find(|&&id| id != a).expect("a new object");
+        assert!((page_area(&app, made) - 18.0).abs() < 1e-3);
+        assert!((page_area(&app, a) - 200.0).abs() < 1e-3, "the diamond is untouched");
     }
 
     /// An Alt drag over lines shows, before it ends, the stretches it
@@ -1788,5 +2154,167 @@ mod tests {
         let got = app.doc().find_shape(made).unwrap();
         assert_eq!(got.fill, want.fill);
         assert_eq!(got.stroke, want.stroke);
+    }
+
+    /// A screen line keeps no doubled point and no point where it turns
+    /// straight back, which egui draws as long spikes (#4663, #4675).
+    #[test]
+    fn screen_runs_lose_doubled_points_and_back_turns() {
+        use egui::pos2;
+        let run = vec![
+            pos2(0.0, 0.0),
+            pos2(10.0, 0.0),
+            pos2(10.1, 0.0),
+            pos2(10.0, 10.0),
+            pos2(10.0, 30.0),
+            pos2(10.0, 10.2),
+            pos2(0.0, 10.0),
+            pos2(0.0, 0.2),
+        ];
+        let out = tidy_run(run, true);
+        assert_eq!(
+            out,
+            vec![pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 10.0), pos2(0.0, 10.0)]
+        );
+    }
+
+    /// What a merge leaves of an object along a shared edge, a sliver
+    /// thinner than a fiftieth of a millimetre, is dropped; a real piece
+    /// stays (#4663).
+    #[test]
+    fn slivers_are_dropped_from_what_is_left() {
+        let mut p = rect(0.0, 0.0, 10.0, 10.0);
+        let sliver = rect(20.0, 0.0, 30.0, 0.001);
+        for el in sliver.elements() {
+            p.push(*el);
+        }
+        let kept = without_slivers(&p);
+        assert!((area(&kept) - 100.0).abs() < 1e-9, "{}", area(&kept));
+        assert!(without_slivers(&sliver).elements().is_empty());
+    }
+
+    /// The Shape Builder's options come back as they were left at the
+    /// next start (#4684).
+    #[test]
+    fn the_builder_options_are_kept_in_the_tool_settings() {
+        let mut app = App::headless();
+        app.builder.use_guides = true;
+        app.builder.use_page = true;
+        app.builder.remove_leftovers = true;
+        let prefs = app.tool_prefs();
+        let mut next = App::headless();
+        assert!(!next.builder.use_guides);
+        next.apply_tool_prefs(&prefs);
+        assert!(next.builder.use_guides && next.builder.use_page && next.builder.remove_leftovers);
+        assert!(!next.builder.use_grid && !next.builder.keep_originals);
+    }
+}
+
+#[cfg(test)]
+mod lines_merge_tests {
+    use super::*;
+
+    /// #4681: an open curve shaped like a U with one guideline across it
+    /// and Use Guidelines on: the room the curve and the guideline close
+    /// in is a part; the rest of the U is not closed in.
+    #[test]
+    fn an_open_curve_and_a_guideline_close_in_a_part() {
+        use tracedraw_core::document::GuideLine;
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let page = app.page;
+        app.run(Command::AddGuide {
+            page,
+            guide: GuideLine::Horizontal { y: 10.0 }.into(),
+        });
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((0.0, 20.0));
+        path.line_to((20.0, 20.0));
+        path.line_to((20.0, 0.0));
+        let id = app.engine.new_shape_id();
+        let shape = Shape::new(id, ShapeKind::Path { path, closed: false });
+        app.run(Command::AddShape { layer, shape });
+        app.select(vec![id]);
+        app.set_tool(Tool::ShapeBuilder);
+        app.builder.use_guides = true;
+        let part = app.builder_part_at(Point::new(10.0, 15.0)).expect("a part");
+        let a = tracedraw_core::shaping::filled_area(&part, Default::default());
+        assert!((a - 200.0).abs() < 0.2, "{a}");
+        assert!(app.builder_part_at(Point::new(10.0, 5.0)).is_none());
+    }
+
+    /// #4677: with Use Guidelines on, Alt and a click on an outline takes
+    /// away its stretch only as far as the guideline across it.
+    #[test]
+    fn alt_segments_end_at_guidelines() {
+        use tracedraw_core::document::GuideLine;
+        use tracedraw_core::geometry::ParamCurveArclen as _;
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let page = app.page;
+        app.run(Command::AddGuide {
+            page,
+            guide: GuideLine::Vertical { x: 10.0 }.into(),
+        });
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((40.0, 0.0));
+        let id = app.engine.new_shape_id();
+        let shape = Shape::new(id, ShapeKind::Path { path, closed: false });
+        app.run(Command::AddShape { layer, shape });
+        app.select(vec![id]);
+        app.set_tool(Tool::ShapeBuilder);
+        app.builder.use_guides = true;
+        assert!(app.builder_segment_delete(|app| app.delete_virtual_segment_at(Point::new(5.0, 0.0))));
+        let len: f64 = app
+            .doc()
+            .find_shape(id)
+            .map_or(0.0, |s| s.page_path().segments().map(|s| s.arclen(1e-6)).sum());
+        assert!((len - 30.0).abs() < 0.01, "{len}");
+    }
+
+    /// #4678: four parallel lines and a copy turned across them; three
+    /// cells merged make one object with one outline, an L of six nodes:
+    /// no slit is left along the lines between the cells (each cell is
+    /// cut a hair short of the lines), and the lines lose the stretches
+    /// inside it.
+    #[test]
+    fn cells_of_lines_merge_into_one_outline() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut ids = Vec::new();
+        for turn in [0.0, std::f64::consts::FRAC_PI_2 * 0.9] {
+            for i in 0..4 {
+                let v = 10.0 * i as f64;
+                let mut path = BezPath::new();
+                path.move_to((v, -2.0));
+                path.line_to((v, 32.0));
+                let id = app.engine.new_shape_id();
+                let mut shape = Shape::new(id, ShapeKind::Path { path, closed: false });
+                shape.transform = Affine::translate((15.0, 15.0))
+                    * Affine::rotate(turn)
+                    * Affine::translate((-15.0, -15.0));
+                app.run(Command::AddShape { layer, shape });
+                ids.push(id);
+            }
+        }
+        app.select(ids.clone());
+        app.tool = Tool::ShapeBuilder;
+        for p in [(15.0, 15.0), (25.0, 15.0), (15.0, 25.0)] {
+            app.builder_take(Point::new(p.0, p.1));
+        }
+        app.builder_finish(false);
+        let made = *app.selection.iter().find(|id| !ids.contains(id)).expect("made");
+        let path = app.doc().find_shape(made).unwrap().page_path();
+        let starts = path
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(starts, 1, "{:?}", path.elements());
+        assert_eq!(path.elements().len(), 7, "{:?}", path.elements());
+        let a = tracedraw_core::shaping::filled_area(&path, Default::default());
+        assert!(a > 300.0 && a < 306.0, "{a}");
     }
 }

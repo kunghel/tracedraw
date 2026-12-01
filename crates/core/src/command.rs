@@ -547,6 +547,13 @@ pub enum Command {
         layer: LayerId,
         index: usize,
     },
+    /// Move a whole layer between document pages, retaining its identity and
+    /// properties. An emptied source page receives a fresh empty layer.
+    MoveLayerToPage {
+        layer: LayerId,
+        page: PageId,
+        index: usize,
+    },
     AddGuide {
         page: PageId,
         guide: Guide,
@@ -782,6 +789,7 @@ impl Command {
             Command::DuplicatePage { .. } => "Duplicate Page",
             Command::RenameLayer { .. } => "Rename Layer",
             Command::ReorderLayer { .. } => "Reorder Layer",
+            Command::MoveLayerToPage { .. } => "Move Layer to Page",
             Command::SetShadow {
                 shadow: Some(_), ..
             } => "Drop Shadow",
@@ -1238,8 +1246,19 @@ impl Command {
                     any(doc, *id)?;
                 }
                 for id in shapes {
-                    // A group passes the fill on to everything in it.
-                    for_group_deep(any_mut(doc, *id)?, &mut |s| s.fill = fill.clone());
+                    // A group passes the fill on to everything in it. A
+                    // text takes it on every character: characters with
+                    // their own colour (from a file, or coloured before)
+                    // kept it and the text looked unchanged while its
+                    // fill said the new colour (#4131).
+                    for_group_deep(any_mut(doc, *id)?, &mut |s| {
+                        s.fill = fill.clone();
+                        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+                            for sp in spans {
+                                sp.fill = None;
+                            }
+                        }
+                    });
                 }
             }
             Command::SetStroke { shapes, stroke } => {
@@ -2072,6 +2091,44 @@ impl Command {
                 let l = layers.remove(i);
                 let index = (*index).min(layers.len());
                 layers.insert(index, l);
+            }
+            Command::MoveLayerToPage { layer, page, index } => {
+                // Validate both ends before touching the source, including malformed
+                // requests naming a master layer or a missing destination page.
+                doc.page(*page)?;
+                let source = doc
+                    .pages
+                    .iter()
+                    .find(|p| p.layers.iter().any(|l| l.id == *layer))
+                    .map(|p| p.id)
+                    .ok_or(Error::LayerNotFound(*layer))?;
+                if source == *page {
+                    Command::ReorderLayer {
+                        layer: *layer,
+                        index: *index,
+                    }
+                    .apply(doc)?;
+                } else {
+                    let replacement = if doc.page(source)?.layers.len() == 1 {
+                        Some(Layer::new(
+                            doc.ids_mut().layer(),
+                            doc.layer(*layer)?.name.clone(),
+                        ))
+                    } else {
+                        None
+                    };
+                    let layers = &mut doc.page_mut(source)?.layers;
+                    let at = layers
+                        .iter()
+                        .position(|l| l.id == *layer)
+                        .ok_or(Error::LayerNotFound(*layer))?;
+                    let moved = layers.remove(at);
+                    if let Some(empty) = replacement {
+                        layers.push(empty);
+                    }
+                    let layers = &mut doc.page_mut(*page)?.layers;
+                    layers.insert((*index).min(layers.len()), moved);
+                }
             }
             Command::SetShadow { shapes, shadow } => {
                 for id in shapes {
@@ -4036,6 +4093,44 @@ mod tests {
             assert_eq!(s.fill, red);
             assert!(s.stroke.is_none());
         }
+    }
+
+    /// #4131: a fill given to a whole text reaches every character, also
+    /// the ones that had a colour of their own.
+    #[test]
+    fn a_fill_given_to_a_text_colours_every_character() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        use crate::document::TextSpan;
+        use crate::geometry::Point;
+        let mut black = TextSpan::new("6\n13", "Arial", 24.0);
+        black.fill = Some(Fill::Solid(Color::BLACK));
+        let shape = Shape::new(
+            id,
+            ShapeKind::Text {
+                spans: vec![black, TextSpan::new("20", "Arial", 24.0)],
+                origin: Point::new(1.0, 1.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            },
+        );
+        Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        Command::SetFill {
+            shapes: vec![id],
+            fill: red.clone(),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let s = doc.find_shape(id).unwrap();
+        assert_eq!(s.fill, red);
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("text")
+        };
+        assert!(spans.iter().all(|sp| sp.fill.is_none()), "{spans:?}");
     }
 
     #[test]
