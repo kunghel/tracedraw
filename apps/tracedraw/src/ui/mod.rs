@@ -60,6 +60,7 @@ pub mod effect_picker;
 pub mod effects_docker;
 pub mod envelope_ui;
 pub mod export_docker;
+pub mod quick_export_docker;
 pub mod extrude_bar;
 pub mod field;
 pub mod flare;
@@ -981,6 +982,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         clip_bar::show(app, &ctx);
         focus_bar::show(app, &ctx);
         effect_picker::show(app, &ctx);
+        crate::sprayer_presets::library_window(app, &ctx);
         crate::cut_tools::grid_cut_window(app, &ctx);
         crate::perspective_draw::show_bar(app, &ctx);
     }

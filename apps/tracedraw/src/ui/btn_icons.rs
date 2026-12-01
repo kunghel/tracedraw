@@ -50,6 +50,7 @@ pub enum B {
     Wand,
     Picture,
     Folder,
+    FolderOutline,
     FolderPlus,
     Chat,
     Plug,
@@ -166,6 +167,9 @@ pub fn source(key: &str) -> Option<Src> {
 
 fn exact(key: &str) -> Option<Src> {
     Some(match key {
+        "sprayer.replace" => Src::B(B::Swap),
+        "sprayer.use_selected" => Src::B(B::Check),
+        "sprayer.close_library" => Src::B(B::Cross),
         "guides.lock" => Src::Pic(Pic::Lock(true)),
         "docker.mockup_use_selected" | "docker.mockup_area_from_selection" | "docker.mockup_src_object" => {
             Src::Glyph(Glyph::SelectAll)
@@ -202,6 +206,7 @@ fn exact(key: &str) -> Option<Src> {
         "preflight.show_settings" => Src::Action(Action::Options),
         "table.edit_in_spreadsheet" => Src::B(B::Data),
         "export_docker.export" => Src::Action(Action::Export),
+        "quick_export.export" => Src::Action(Action::Export),
         "dimension.options" => Src::Action(Action::Options),
         "docker.use_sampled" => Src::Tool(Tool::ColorEyedropper),
         "docker.cancel_symbol_edit" => Src::B(B::Cross),
@@ -514,6 +519,7 @@ fn exact(key: &str) -> Option<Src> {
         }
         "tpl.more" => Src::Action(Action::Template),
         "welcome.remove_recent" => Src::B(B::Minus),
+        "dialog.remove_all_tabs" => Src::B(B::Clear),
         "dialog.rename_entry" => Src::B(B::Rename),
         // AI, scripts, macros.
         "ai.refresh_models" | "aiui.test" => Src::B(B::Refresh),
@@ -551,6 +557,8 @@ fn exact(key: &str) -> Option<Src> {
         "options.dynamic_add_angle" => Src::B(B::Plus),
         "options.page_look_reset" => Src::B(B::Reset),
         "options.open_folder" => Src::B(B::Folder),
+        "quick_export.browse" => Src::B(B::FolderOutline),
+        "quick_export.open_folder" => Src::Action(Action::Open),
         "options.clear_folder" => Src::B(B::Clear),
         "options.choose_bitmap" => Src::B(B::Picture),
         "options.command_icon_choose" => Src::B(B::Picture),
@@ -1272,6 +1280,7 @@ pub fn draw_b(painter: &Painter, r: Rect, b: B, color: Color32) {
             circle(11.0, 5.5, 1.5, accent(GOLD), Stroke::NONE);
         }
         Folder => folder(accent(Color32::from_rgb(0xF2, 0xC9, 0x4C))),
+        FolderOutline => folder(Color32::TRANSPARENT),
         FolderPlus => {
             folder(accent(Color32::from_rgb(0xF2, 0xC9, 0x4C)));
             plus(11.0, 9.5, 2.5, accent(GREEN));

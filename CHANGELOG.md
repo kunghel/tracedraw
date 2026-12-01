@@ -6,9 +6,30 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Open .cdr version 16 and newer: Latin letters and digits inside Chinese, Japanese or Korean text take the East Asian font's size, as the program that saved the file shows them; they could come out four times bigger than the letters around them (#4740).
+- Printing straight to a Windows printer: the page is drawn to the printer through GDI in the printer's own pixels. GDI+ read each strip of the page at 96 over the resolution given to its picture file (the screen's), so on a screen at 115% only the top left 87% of each strip was spread over its place and a 100 mm square came out 114.5 mm wide and 93.6 mm tall, the page's right edge cut off (#4754, #4647, #4138, #3697).
+- Export to PDF: the estimated file size is worked out on a worker thread, so ticking Compress pictures or Target file size on a large drawing no longer holds the window until the system calls it not responding (#4748).
+- PDF import as text: a line whose font is missing, or whose letters are partly drawn by another font (Hindi on an English page), is narrowed to the width the file gives it instead of running over the words after it (#4741).
+- Linux Flatpak: copy and paste work on KDE Plasma under Wayland; the package also gets the desktop's X server, whose clipboard is used when the compositor offers no data control protocol (#4730).
 - Move To Own Window: the drawing tools' pointers show in the drawing's own window; only the Pick tool's arrow showed there and the other tools left no pointer at all (#4713).
 - Corners panel: a frame with contents gets its corners cut too; the frame's outline is cut and the contents stay inside it (#4711).
 - Shape tool: the arrow keys move the chosen characters of a text, as dragging them does (#4542).
+- Drawing: a partly transparent object casts its drop shadow once (#4766); the frame background of a partly transparent paragraph text is laid down once (#4770); a lens follows its object's opacity, and at 0% leaves what lies beneath as it is (#4769); Blend If keeps the object's Gaussian blur, grain and feather (#4768); a simulated overprint at partial opacity multiplies with what lies beneath (#4767).
+- Drawing in bands: additional outlines, feather and lenses inside symbols count in the room each band takes, and pictures on half pixels round the same in a band as in the whole picture, so no part is cut off or moved at a band's edge (#4761, #4762, #4763, #4764).
+- Snapping: a moved object snaps a corner, its centre or the grabbed point onto the crossing of a slanted guideline with another guideline (#4751).
+- Shape Builder: with Use Grid on, an isometric or other angled grid from the Grid panel cuts along its own slanted lines (#4743).
+- Shape tool: Curve smoothness reduces the nodes of a clip frame's frame (#4732).
+- Quick Export panel (Window > Panels): exports the selection, the page or all pages to PNG, JPEG, BMP, TIFF, ICO, WebP, PDF, SVG or PSD in one click, each object on its own or together, with resolution, scale, CMYK for JPEG, TIFF and PDF, ICO sizes from 16 to 256 pixels and the last six output folders (PR #4530 by muchenkezhan).
+- Fit Objects to Path: presets keep a motif and its placement settings to use again in any drawing, in a searchable library with pictures; applying one is one undo step, and a live preset follows later edits of its path (#4304; PR #4305 by awd-studio).
+- Windows: another program can show one of its windows as a TraceDraw panel through the drawing's MCP link (dock_window and undock_window), for tools that work beside the drawing (PR #4286 by SnakyWarrior).
+- Export to PDF: Compress pictures and Target file size start off at each export; the quality and size chosen are kept (#4749).
+- Text > Tabs: the list of tab stops scrolls inside the window, and Remove all tabs clears it at once; with many tabs the window grew past the screen and the buttons under the list could not be reached (#4551).
+- Align and Distribute inside a clip frame whose contents are being edited lines the objects up with the frame, not with the page (#4734).
+- A line or an object with no fill lying on a guideline is picked by a click anywhere the guideline would be, also while the guideline shows its rotation handles; the guideline took every click (#4651).
+- Break Apart Keeping Holes works on a text too: it becomes curves first, in the same undo step; on a text not converted it did nothing (#3700).
+- Connectors: an end moved with the Shape tool and dropped anywhere on an object joins it right there, not only on one of its anchors; dropped away from the anchors it let the connector go (#3860).
+- Zoom to Selection, Zoom to Fit and the Zoom tool's box fill the window with only a thin edge round what they show; they left a wide margin (#4093).
+- Export with the options window turned off exports the selection when something is selected, as there is no Selected only box to tick; it wrote the whole page (#4256).
 
 ## 0.55.1 (2026-12-01)
 

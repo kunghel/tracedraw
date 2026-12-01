@@ -4,10 +4,10 @@
 //! text (tabs, columns, bullets, drop cap, statistics, spell check),
 //! colour management, font manager, palette editor, confirmations.
 
-use crate::ui::btn_icons::IconUi;
 use crate::app::{App, Units};
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
+use crate::ui::btn_icons::IconUi;
 use crate::ui::tips::RichTip;
 use egui::{Context, Ui};
 use tracedraw_core::{
@@ -20,6 +20,25 @@ pub use crate::ui::options::OptionsPage;
 
 /// The lowest export resolution: an A4 page comes out 9 x 12 pixels.
 pub const MIN_EXPORT_DPI: f64 = 1.0;
+
+/// Square icon sizes offered to users, in pixels.
+pub const ICO_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+pub const DEFAULT_ICO_SIZE: u32 = 256;
+
+pub(crate) fn ico_size_combo(ui: &mut Ui, size: &mut u32, width: f32) -> egui::Response {
+    let label = |px| format!("{px} × {px} px");
+    crate::ui::keynav::ComboBox::from_id_salt("ico_size")
+        .field_arrow()
+        .selected_text(label(*size))
+        .width(width)
+        .truncate()
+        .show_ui(ui, |ui| {
+            for px in ICO_SIZES {
+                ui.selectable_value(size, px, label(px));
+            }
+        })
+        .response
+}
 
 /// The pixel size a raster export of `w_mm` by `h_mm` has at `dpi` (the
 /// renderer rounds up).
@@ -46,6 +65,8 @@ pub struct ExportState {
     pub remember: bool,
     pub format: usize,
     pub dpi: f64,
+    /// ICO: the side of the square output in pixels.
+    pub ico_size: u32,
     /// More than the current page: every page, or with `page_list` the
     /// pages listed in `pages` (#1382).
     pub all_pages: bool,
@@ -57,6 +78,8 @@ pub struct ExportState {
     /// wide as both (#1972); else every page on its own.
     pub spreads: bool,
     pub selection_only: bool,
+    /// Plain PDF: convert process colours to CMYK for print.
+    pub pdf_cmyk: bool,
     pub transparent: bool,
     /// Bitmaps: edges smoothed (on), or hard pixels all in or all out of
     /// a shape (#3807).
@@ -154,11 +177,13 @@ impl Default for ExportState {
             remember: false,
             format: 0,
             dpi: 300.0,
+            ico_size: DEFAULT_ICO_SIZE,
             all_pages: false,
             page_list: false,
             pages: String::new(),
             spreads: false,
             selection_only: false,
+            pdf_cmyk: false,
             transparent: true,
             anti_alias: true,
             quality: 90,
@@ -485,7 +510,7 @@ pub const SVG_TEXT_KEYS: [&str; 3] = [
     "dialog.svg_text_fonts",
 ];
 
-pub const EXPORT_FORMATS: [(&str, &str); 19] = [
+pub const EXPORT_FORMATS: [(&str, &str); 20] = [
     ("SVG", "svg"),
     ("PDF", "pdf"),
     ("PNG", "png"),
@@ -505,6 +530,7 @@ pub const EXPORT_FORMATS: [(&str, &str); 19] = [
     ("PostScript", "ps"),
     ("PRN", "prn"),
     ("JPEG XL", "jxl"),
+    ("ICO", "ico"),
 ];
 
 /// The kinds of AI file the export writes, as translation keys: the
@@ -528,6 +554,7 @@ pub fn export_patterns(ext: &str) -> &'static str {
         "bmp" => "*.bmp",
         "webp" => "*.webp",
         "jxl" => "*.jxl",
+        "ico" => "*.ico",
         "gif" => "*.gif",
         "eps" => "*.eps",
         "ai" => "*.ai",
@@ -5297,6 +5324,7 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.ai_version.hash(&mut h);
     st.quality.hash(&mut h);
     st.dpi.to_bits().hash(&mut h);
+    st.ico_size.hash(&mut h);
     st.scale_or_one().to_bits().hash(&mut h);
     st.webp_lossless.hash(&mut h);
     st.color_mode.hash(&mut h);
@@ -5327,21 +5355,78 @@ fn pdf_estimate_key(preview_key: u64, st: &ExportState) -> u64 {
     h.finish()
 }
 
+/// The Export dialog's PDF size: the one shown and the key it was made
+/// for, and the one being made on a worker thread.
+#[derive(Clone, Default)]
+struct PdfEstimate {
+    shown: Option<(u64, Option<usize>)>,
+    making: Option<(u64, PdfEstimateSlot)>,
+}
+
+type PdfEstimateSlot = std::sync::Arc<std::sync::Mutex<Option<Option<usize>>>>;
+
 /// The estimated size of the PDF export, made again when its settings
 /// change but not while a slider or field is being dragged, so the
-/// Compress pictures slider moves smoothly (#4452).
+/// Compress pictures slider moves smoothly (#4452). The PDF is written on
+/// a worker thread (#4748): with Compress pictures or a target size on a
+/// large drawing it took long enough for the system to call the window
+/// not responding. `None` until the size for the settings shown is
+/// known; one size is made at a time.
 fn pdf_estimate(app: &App, ui: &Ui, st: &ExportState, preview_key: u64) -> Option<usize> {
     let id = egui::Id::new("export_pdf_estimate");
     let key = pdf_estimate_key(preview_key, st);
-    let cached = ui.ctx().data(|d| d.get_temp::<(u64, Option<usize>)>(id));
-    if let Some((k, bytes)) = cached {
-        if k == key || ui.input(|i| i.pointer.any_down()) {
-            return bytes;
+    let mut est = ui
+        .ctx()
+        .data(|d| d.get_temp::<PdfEstimate>(id))
+        .unwrap_or_default();
+    if let Some((k, slot)) = est.making.clone() {
+        let done = slot.lock().ok().and_then(|mut s| s.take());
+        if let Some(bytes) = done {
+            est.shown = Some((k, bytes));
+            est.making = None;
         }
     }
-    let bytes = crate::export::estimated_pdf_size(app, st);
-    ui.ctx().data_mut(|d| d.insert_temp(id, (key, bytes)));
-    bytes
+    let answer = match est.shown {
+        Some((k, bytes)) if k == key => Some(bytes),
+        _ => None,
+    };
+    let dragging = ui.input(|i| i.pointer.any_down());
+    if answer.is_none() && est.making.is_none() && !dragging {
+        est.making = Some((key, start_pdf_estimate(app, st)));
+    }
+    if est.making.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, est));
+    answer.flatten()
+}
+
+/// The PDF size of `st` made on a worker thread, landing in the slot
+/// returned (on the browser, which has no threads, at once).
+fn start_pdf_estimate(app: &App, st: &ExportState) -> PdfEstimateSlot {
+    let slot: PdfEstimateSlot = Default::default();
+    let job = crate::export::pdf_size_job(app, st);
+    let out = slot.clone();
+    let put = move || {
+        let bytes = job();
+        if let Ok(mut s) = out.lock() {
+            *s = Some(bytes);
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    put();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = std::thread::Builder::new()
+        .name("pdf-estimate".into())
+        .spawn(put)
+    {
+        log::warn!("PDF size estimate: {e}");
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(None);
+        }
+    }
+    slot
 }
 
 /// Draw the preview box (`size` points) and return the estimated size.
@@ -5486,9 +5571,9 @@ pub fn export_format_of(path: &std::path::Path) -> Option<usize> {
 /// (live test of 0.41: only the format of Options > File Formats was
 /// offered); the drawing's name with that format's extension; the folder
 /// exported to last, else the drawing's own (#1817).
-fn export_save_dialog(app: &App, st: &ExportState) -> crate::files::Dialog {
+fn export_save_dialog(app: &App, st: &ExportState, stem: Option<&str>) -> crate::files::Dialog {
     let (name, ext) = EXPORT_FORMATS[st.format.min(EXPORT_FORMATS.len() - 1)];
-    let stem = app.export_stem();
+    let stem = stem.map_or_else(|| app.export_stem(), str::to_owned);
     let mut dialog = crate::files::Dialog::new()
         .set_title(crate::files::Dialog::command_title("menu.file.export"))
         .add_filter(name, &export_extensions(ext));
@@ -5556,22 +5641,33 @@ pub fn export_chosen_file(
 /// says the last options were used and how to see them, and a click on it
 /// opens Options > Global > File Formats, where the setting is.
 pub fn write_export(app: &mut App, path: &std::path::Path, st: &ExportState, last_options: bool) {
+    let work = crate::export::prepare_export(app, path, st);
+    write_prepared_export(app, work, last_options);
+}
+
+pub(crate) fn write_prepared_export(
+    app: &mut App,
+    work: crate::export::ExportWork,
+    last_options: bool,
+) {
     // Off the interface's thread, with a window that shows how far it
     // got: a long export no longer stops the program with nothing on
     // screen.
     if app.save_on_worker {
         app.wait_for_exporting();
-        let work = crate::export::prepare_export(app, path, st);
         match crate::exporting::Exporting::start(work, last_options) {
             Ok(job) => {
-                app.status = trf("status.exporting", &[("p", &path.display().to_string())]);
+                app.status = trf(
+                    "status.exporting",
+                    &[("p", &job.path.display().to_string())],
+                );
                 app.exporting = Some(job);
             }
             Err(e) => export_done(app, Err(e), last_options),
         }
         return;
     }
-    let result = crate::export::export(app, path, st);
+    let result = work.run(&std::sync::atomic::AtomicUsize::new(0));
     export_done(app, result, last_options);
 }
 
@@ -5592,9 +5688,14 @@ pub fn export_done(app: &mut App, result: Result<String, String>, last_options: 
 /// Ask for the file and export to it with `st`'s choices: the options
 /// were chosen first (the presets for the web and office, the browser,
 /// Android) or are not shown (`last_options`).
-pub fn export_with_file_dialog(app: &mut App, st: &ExportState, last_options: bool) {
+pub fn export_with_file_dialog(
+    app: &mut App,
+    st: &ExportState,
+    last_options: bool,
+    stem: Option<&str>,
+) {
     let st = st.clone();
-    export_save_dialog(app, &st).save_file(app, move |app, path| {
+    export_save_dialog(app, &st, stem).save_file(app, move |app, path| {
         let mut st = st;
         let path = export_chosen_file(app, &mut st, path);
         write_export(app, &path, &st, last_options);
@@ -5607,7 +5708,7 @@ pub fn export_with_file_dialog(app: &mut App, st: &ExportState, last_options: bo
 /// show this dialog again" on, Shift not held) the file is written right
 /// after the Save dialog with the last options instead.
 pub fn choose_export_file(app: &mut App, st: ExportState, skip: bool) {
-    export_save_dialog(app, &st).save_file(app, move |app, path| {
+    export_save_dialog(app, &st, None).save_file(app, move |app, path| {
         let mut st = st;
         let path = export_chosen_file(app, &mut st, path);
         if skip {
@@ -5932,7 +6033,24 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         ));
                 });
                 let scripted = st.script.is_some();
+                let (_, ext) = EXPORT_FORMATS[st.format.min(EXPORT_FORMATS.len() - 1)];
                 let raster = !scripted && ((2..=7).contains(&st.format) || st.format == 15);
+                if !scripted && ext == "ico" {
+                    ui.horizontal(|ui| {
+                        let label = ui.label(tr("docker.size"));
+                        ico_size_combo(ui, &mut st.ico_size, 108.0).labelled_by(label.id);
+                    });
+                    ui.checkbox(&mut st.transparent, tr("dialog.transparent_background"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "dialog.transparent_background",
+                            "dialog.export_transparent_desc",
+                        ));
+                    ui.checkbox(&mut st.anti_alias, tr("dialog.anti_aliasing"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "dialog.anti_aliasing",
+                            "dialog.export_anti_alias_desc",
+                        ));
+                }
                 if raster {
                     ui.horizontal(|ui| {
                         ui.label(tr("dialog.resolution"));
@@ -5990,7 +6108,6 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         )
                         .rich_tip(crate::ui::tips::keyed("dialog.quality"));
                     }
-                    let (_, ext) = EXPORT_FORMATS[st.format.min(EXPORT_FORMATS.len() - 1)];
                     if ExportColorMode::applies_to(ext) {
                         // RGB, CMYK inks for print or grey (#1763).
                         ui.horizontal(|ui| {
@@ -6511,7 +6628,7 @@ pub fn export_dialog_ok(app: &mut App, st: &ExportState) {
     }
     match st.target.clone() {
         Some(path) => write_export(app, &path, st, false),
-        None => export_with_file_dialog(app, st, false),
+        None => export_with_file_dialog(app, st, false, None),
     }
     app.keep_export_choices(st);
 }
@@ -9381,6 +9498,15 @@ fn paragraph_dialog(app: &mut App, ctx: &Context, which: &Dialog, close: &mut bo
                     );
                 }
                 let mut remove = None;
+                // The list scrolls in a room of its own, so the window keeps
+                // its size as tabs are added or removed (#4551).
+                let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                egui::ScrollArea::vertical()
+                    .id_salt("tab_stops_list")
+                    .min_scrolled_height(row_h * 6.0)
+                    .max_height(row_h * 6.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 for (i, t) in p.tabs.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         let tip = crate::ui::tips::pair("dialog.tab_stop", "dialog.tab_stop_desc");
@@ -9420,6 +9546,7 @@ fn paragraph_dialog(app: &mut App, ctx: &Context, which: &Dialog, close: &mut bo
                         }
                     });
                 }
+                    });
                 if let Some(i) = remove {
                     p.tabs.remove(i);
                     changed = true;
@@ -9446,6 +9573,18 @@ fn paragraph_dialog(app: &mut App, ctx: &Context, which: &Dialog, close: &mut bo
                     .clicked()
                 {
                     p.tabs.push(TabStop::left(next_tab_position(&p.tabs)));
+                    changed = true;
+                }
+                // Every tab stop at once (#4551).
+                if ui
+                    .add_enabled(
+                        !p.tabs.is_empty(),
+                        crate::ui::btn_icons::Ib::new("dialog.remove_all_tabs"),
+                    )
+                    .rich_tip(crate::ui::tips::keyed("dialog.remove_all_tabs"))
+                    .clicked()
+                {
+                    p.tabs.clear();
                     changed = true;
                 }
             }

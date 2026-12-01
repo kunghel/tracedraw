@@ -1708,6 +1708,11 @@ pub struct App {
     /// with no preview (#1136).
     pub fit_path_for: Option<(Option<u64>, Vec<ShapeId>)>,
     pub fit_path_edited: bool,
+    /// Local state of the reusable sprayer preset controls.
+    pub sprayer_preset_pick: Option<usize>,
+    pub sprayer_preset_name: String,
+    pub(crate) sprayer_library: crate::sprayer_presets::LibraryBrowser,
+    pub(crate) sprayer_preset_pictures: Vec<Option<crate::sprayer_presets::Thumbnail>>,
     /// The Fit Objects to Path preview and what it was worked out for.
     pub fit_path_preview: Option<(crate::ops2::FitPreviewKey, Vec<tracedraw_core::BezPath>)>,
     /// Outlines a docker previews on the canvas this frame (page space).
@@ -2347,6 +2352,8 @@ pub struct App {
     pub shelf: crate::shelf::Shelf,
     /// The Export docker's assets.
     pub export_assets: crate::export_assets::ExportAssets,
+    /// The compact Quick Export docker's choices.
+    pub quick_export: crate::quick_export::QuickExportState,
     /// A colour dragged from a palette (`Some(None)`: No Color).
     pub palette_drag: Option<Option<Color>>,
     /// The fill being dragged from the status bar onto an object.
@@ -2830,6 +2837,7 @@ pub enum DockerTab {
     Shape3d,
     Shelf,
     Export,
+    QuickExport,
     Comments,
     AiGenerate,
     Effects,
@@ -2845,6 +2853,10 @@ pub enum DockerTab {
     PixelImage,
     PixelHistogram,
     PixelHints,
+    /// A window of another program docked as a panel
+    /// (external_panel.rs): kept out of [`DockerTab::ALL`] and the menus,
+    /// opened only by that program.
+    External,
 }
 
 impl DockerTab {
@@ -2860,7 +2872,7 @@ impl DockerTab {
         DockerTab::PixelHistogram,
     ];
 
-    pub const ALL: [DockerTab; 53] = [
+    pub const ALL: [DockerTab; 54] = [
         DockerTab::Properties,
         DockerTab::Objects,
         DockerTab::Hints,
@@ -2879,6 +2891,7 @@ impl DockerTab {
         DockerTab::SelectSame,
         DockerTab::AiGenerate,
         DockerTab::Export,
+        DockerTab::QuickExport,
         DockerTab::Comments,
         DockerTab::Scripts,
         DockerTab::Palettes,
@@ -2931,6 +2944,7 @@ impl DockerTab {
             DockerTab::FindReplace,
             DockerTab::SelectSame,
             DockerTab::Export,
+            DockerTab::QuickExport,
             DockerTab::PrintMerge,
             DockerTab::AiGenerate,
         ],
@@ -3039,6 +3053,7 @@ impl DockerTab {
             DockerTab::Shape3d => "docker.shape3d",
             DockerTab::Shelf => "docker.shelf",
             DockerTab::Export => "docker.export",
+            DockerTab::QuickExport => "docker.quick_export",
             DockerTab::Comments => "docker.comments",
             DockerTab::AiGenerate => "docker.ai_generate",
             DockerTab::Macros => "docker.macros",
@@ -3052,6 +3067,7 @@ impl DockerTab {
             DockerTab::PixelImage => "pixel.section.picture",
             DockerTab::PixelHistogram => "pixel.section.histogram",
             DockerTab::PixelHints => "pixel.section.hints",
+            DockerTab::External => "docker.external_panel",
         }
     }
 
@@ -3740,6 +3756,10 @@ impl App {
             fit_path: Default::default(),
             fit_path_for: None,
             fit_path_edited: false,
+            sprayer_preset_pick: None,
+            sprayer_preset_name: String::new(),
+            sprayer_library: Default::default(),
+            sprayer_preset_pictures: Vec::new(),
             fit_path_preview: None,
             docker_preview: Vec::new(),
             docker_preview_point: None,
@@ -3872,6 +3892,7 @@ impl App {
             recent_thumbs: Default::default(),
             shelf: Default::default(),
             export_assets: crate::export_assets::ExportAssets::new(),
+            quick_export: Default::default(),
             palette_drag: None,
             fill_drag: None,
             doc_palette_rect: None,
@@ -4517,6 +4538,7 @@ impl App {
         self.apply_toolbox_picks(&s.toolbox);
         self.duplicate_offset = Vec2::new(s.duplicate_offset_mm[0], s.duplicate_offset_mm[1]);
         self.units = Units::from_id(&s.units);
+        self.sprayer_preset_pictures.clear();
         self.settings = s;
         self.apply_color_settings();
         // The palettes made in TraceDraw, then the bars as they were left.
@@ -11562,10 +11584,17 @@ impl App {
             st.selection_only = true;
         }
         let skip = self.settings.formats.skip_export_dialog && !show_options;
+        // With the options window turned off there is no Selected only box
+        // to tick: a selection is what goes (#4256: the toolbar's Export
+        // wrote the whole page with objects selected). Shift shows the
+        // window to choose otherwise.
+        if skip {
+            st.selection_only = !self.selection.is_empty();
+        }
         if EXPORT_FILE_FIRST {
             choose_export_file(self, st, skip);
         } else if skip {
-            export_with_file_dialog(self, &st, true);
+            export_with_file_dialog(self, &st, true, None);
             self.keep_export_choices(&st);
         } else {
             self.dialog = Dialog::Export(st);
@@ -12810,10 +12839,7 @@ impl App {
             self.fit_pending = true;
             return;
         };
-        self.view.fit(
-            b.inflate(b.width() * 0.05 + 1.0, b.height() * 0.05 + 1.0),
-            self.canvas_rect,
-        );
+        self.view.fit_tight(b, self.canvas_rect);
     }
 
     /// The bounds of what the current page draws: its objects with their
@@ -12841,10 +12867,7 @@ impl App {
     pub fn zoom_to_selection(&mut self) {
         self.note_view_step(crate::view_steps::ViewStep::FitSelection);
         if let Some(b) = self.selection_bounds() {
-            self.view.fit(
-                b.inflate(b.width() * 0.1 + 1.0, b.height() * 0.1 + 1.0),
-                self.canvas_rect,
-            );
+            self.view.fit_tight(b, self.canvas_rect);
         }
     }
 

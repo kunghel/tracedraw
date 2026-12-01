@@ -403,6 +403,9 @@ pub struct Settings {
     /// The folder exported to last: File > Export's dialog opens there
     /// (#1817).
     pub last_export_dir: Option<PathBuf>,
+    /// Quick Export destinations used on this computer, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quick_export_folders: Vec<PathBuf>,
     /// Folders bookmarked in the Save Drawing dialog (#1391).
     pub folder_bookmarks: Vec<PathBuf>,
     pub color: ColorPrefs,
@@ -1161,6 +1164,9 @@ pub struct Settings {
     /// The looks saved in the Effects docker's Presets (#2160).
     #[serde(default)]
     pub style_presets: Vec<crate::style_presets::StylePreset>,
+    /// Reusable vector motifs and placement settings for Fit Objects to Path.
+    #[serde(default, deserialize_with = "crate::sprayer_presets::deserialize_library")]
+    pub sprayer_presets: Vec<crate::sprayer_presets::SprayerPreset>,
     /// The outlines saved in the Outline Pen dialog's Presets (#4090).
     #[serde(default)]
     pub outline_presets: Vec<crate::outline_presets::OutlinePreset>,
@@ -2829,6 +2835,7 @@ impl Default for Settings {
             last_dir: None,
             pattern_folder: None,
             last_export_dir: None,
+            quick_export_folders: Vec::new(),
             folder_bookmarks: Vec::new(),
             color: ColorPrefs::default(),
             show_outline_flyout: false,
@@ -3024,6 +3031,7 @@ impl Default for Settings {
             path_tick_mm: default_path_tick(),
             screen_margins: crate::ui::screen_margins::ScreenMargins::default(),
             style_presets: Vec::new(),
+            sprayer_presets: Vec::new(),
             outline_presets: Vec::new(),
             fx_presets: Vec::new(),
             fx_settings_only: false,
@@ -3105,6 +3113,7 @@ impl Settings {
             last_dir: self.last_dir.clone(),
             pattern_folder: self.pattern_folder.clone(),
             last_export_dir: self.last_export_dir.clone(),
+            quick_export_folders: self.quick_export_folders.clone(),
             folder_bookmarks: self.folder_bookmarks.clone(),
             window_maximized: self.window_maximized,
             window_size: self.window_size,
@@ -3131,6 +3140,8 @@ impl Settings {
     ///    (#3829).
     pub fn upgrade(mut self) -> Settings {
         self.autocorrect.upgrade();
+        self.quick_export_folders
+            .truncate(crate::quick_export::RECENT_FOLDER_LIMIT);
         if self.upgrades < 1 {
             self.treat_all_filled = true;
         }
