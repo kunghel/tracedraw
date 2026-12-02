@@ -1227,6 +1227,46 @@ pub(crate) fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
         DockerTab::VectorMosaic | DockerTab::PictureMosaic | DockerTab::SymbolScatter => {
             Some(|p, r| glyph_pic(p, r, Glyph::Mosaic))
         }
+        // A wavy path with small diamonds bent along it (#4586).
+        DockerTab::PathPattern => Some(|p, r| {
+            let c = r.center();
+            let s = egui::Stroke::new(1.1, Tokens::icon());
+            let wave = |x: f32| c + egui::vec2(x, -3.0 * (x / 7.5 * std::f32::consts::PI).sin());
+            let pts: Vec<egui::Pos2> = (0..=16).map(|i| wave(-7.5 + 15.0 * i as f32 / 16.0)).collect();
+            p.add(egui::Shape::line(pts, s));
+            for x in [-5.0f32, 0.0, 5.0] {
+                let q = wave(x);
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        q + egui::vec2(0.0, -2.6),
+                        q + egui::vec2(2.0, 0.0),
+                        q + egui::vec2(0.0, 2.6),
+                        q + egui::vec2(-2.0, 0.0),
+                    ],
+                    Tokens::icon(),
+                    egui::Stroke::NONE,
+                ));
+            }
+        }),
+        // Five colour stripes side by side: a generated palette (#4564).
+        DockerTab::PaletteGenerator => Some(|p, r| {
+            let c = r.center();
+            let cols = [
+                egui::Color32::from_rgb(0x26, 0x46, 0x53),
+                egui::Color32::from_rgb(0x2A, 0x9D, 0x8F),
+                egui::Color32::from_rgb(0xE9, 0xC4, 0x6A),
+                egui::Color32::from_rgb(0xF4, 0xA2, 0x61),
+                egui::Color32::from_rgb(0xE7, 0x6F, 0x51),
+            ];
+            for (k, col) in cols.into_iter().enumerate() {
+                let x = c.x - 7.5 + 3.0 * k as f32;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, c.y - 7.0), egui::vec2(3.0, 14.0)),
+                    0.0,
+                    col,
+                );
+            }
+        }),
         // The Graph Paper tool's picture, reused until the panel gets its
         // own (a new picture waits for the maintainer's choice).
         DockerTab::ShapeGenerator => {
@@ -1822,8 +1862,10 @@ fn mesh_node_transparency_row(app: &mut App, ui: &mut Ui) {
 /// fills nonzero); a selection that differs shows the box mixed.
 fn fill_winding_row(app: &mut App, ui: &mut Ui) {
     use tracedraw_core::shaping::FillRule;
+    // The shared selection (no copy of the selected objects each frame,
+    // #4521).
     let ids: Vec<(tracedraw_core::ShapeId, FillRule)> = app
-        .selected_shapes()
+        .selected_rc()
         .iter()
         // Curves and polygons: the outlines whose contours can overlap.
         .filter(|s| matches!(s.kind, ShapeKind::Path { .. } | ShapeKind::Polygon { .. }))
@@ -2661,20 +2703,24 @@ pub struct SummaryInfo {
 /// The Summary section's figures for the selection; `None` with nothing
 /// selected.
 pub fn summary_info(app: &App) -> Option<SummaryInfo> {
-    let shapes = app.selected_shapes();
+    let shapes = app.selected_rc();
     if shapes.is_empty() {
         return None;
     }
     let b = app.selection_bounds()?;
     let doc = app.doc();
+    // Each layer walked once against the selected ids: asking every
+    // layer for every selected object walked a layer of thousands once
+    // for each of thousands selected, each frame (#4521).
+    let ids: std::collections::HashSet<tracedraw_core::ShapeId> = shapes.iter().map(|s| s.id).collect();
     let mut layers = Vec::new();
     for layer in doc.all_layers() {
-        if shapes.iter().any(|s| layer_holds(layer, s.id)) && !layers.contains(&layer.name) {
+        if layer_holds_any(layer, &ids) && !layers.contains(&layer.name) {
             layers.push(layer.name.clone());
         }
     }
     let mut kinds: Vec<String> = Vec::new();
-    for s in &shapes {
+    for s in shapes.iter() {
         let k = kind_name(&s.kind);
         if !kinds.contains(&k) {
             kinds.push(k);
@@ -2708,21 +2754,25 @@ pub fn summary_info(app: &App) -> Option<SummaryInfo> {
     })
 }
 
-/// Whether `layer` holds the shape `id`, inside groups and clip frames too.
-fn layer_holds(layer: &tracedraw_core::document::Layer, id: tracedraw_core::ShapeId) -> bool {
-    fn walk(s: &tracedraw_core::Shape, id: tracedraw_core::ShapeId) -> bool {
-        if s.id == id {
+/// Whether `layer` holds one of the shapes `ids`, inside groups and clip
+/// frames too.
+fn layer_holds_any(
+    layer: &tracedraw_core::document::Layer,
+    ids: &std::collections::HashSet<tracedraw_core::ShapeId>,
+) -> bool {
+    fn walk(s: &tracedraw_core::Shape, ids: &std::collections::HashSet<tracedraw_core::ShapeId>) -> bool {
+        if ids.contains(&s.id) {
             return true;
         }
         match &s.kind {
-            ShapeKind::Group { children } => children.iter().any(|c| walk(c, id)),
+            ShapeKind::Group { children } => children.iter().any(|c| walk(c, ids)),
             ShapeKind::ClipFrame { frame, contents } => {
-                walk(frame, id) || contents.iter().any(|c| walk(c, id))
+                walk(frame, ids) || contents.iter().any(|c| walk(c, ids))
             }
             _ => false,
         }
     }
-    layer.shapes.iter().any(|s| walk(s, id))
+    !ids.is_empty() && layer.shapes.iter().any(|s| walk(s, ids))
 }
 
 /// The Summary section: the selection in figures (count, layer, kind,
@@ -3080,6 +3130,42 @@ fn qr_section(
                     }
                     ui.end_row();
                 }
+                if next.symbol == tracedraw_core::QrSymbol::Qr {
+                    // Error correction (#4637).
+                    ui.label(tr("qr.ec")).rich_tip(tr("qr.ec_tip"));
+                    crate::ui::keynav::ComboBox::from_id_salt(("qr_ec", id.raw()))
+                        .selected_text(tr(next.ec.key()))
+                        .show_ui(ui, |ui| {
+                            for e in tracedraw_core::QrEc::ALL {
+                                if ui.selectable_label(next.ec == e, tr(e.key())).clicked() && e != next.ec {
+                                    next.ec = e;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+                // The light margin round the code (#4637).
+                ui.label(tr("qr.margin")).rich_tip(tr("qr.margin_tip"));
+                {
+                    let units = app.units;
+                    let mut v = units.from_mm(crate::qr::quiet_mm(&next));
+                    if ui
+                        .add(
+                            crate::ui::field::NumField::new(&mut v)
+                                .speed(0.05)
+                                .max_decimals(2)
+                                .range(0.0..=units.from_mm(100.0))
+                                .suffix(format!(" {}", units.short())),
+                        )
+                        .rich_tip(tr("qr.margin_tip"))
+                        .changed()
+                    {
+                        next.margin_mm = Some(units.to_mm(v).clamp(0.0, 100.0));
+                        changed = true;
+                    }
+                }
+                ui.end_row();
                 ui.label(tr("qr.frame"));
                 crate::ui::keynav::ComboBox::from_id_salt(("qr_frame", id.raw()))
                     .selected_text(tr(next.frame.key()))
@@ -3094,7 +3180,45 @@ fn qr_section(
                         }
                     });
                 ui.end_row();
+                if next.frame != QrFrame::None {
+                    // The frame's line and its text's size (#4637).
+                    ui.label(tr("qr.frame_width"));
+                    let units = app.units;
+                    let pixel = next.pixel_mm.max(0.01);
+                    let mut v = units.from_mm(next.frame_width_mm.unwrap_or(pixel * 0.6));
+                    if ui
+                        .add(
+                            crate::ui::field::NumField::new(&mut v)
+                                .speed(0.02)
+                                .max_decimals(2)
+                                .range(units.from_mm(0.05)..=units.from_mm(50.0))
+                                .suffix(format!(" {}", units.short())),
+                        )
+                        .changed()
+                    {
+                        next.frame_width_mm = Some(units.to_mm(v).clamp(0.05, 50.0));
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
                 if next.frame == QrFrame::Label {
+                    ui.label(tr("qr.frame_text_size"));
+                    let band = crate::qr::label_band_mm(&next);
+                    let mut pt = next.frame_text_pt.unwrap_or((band * 0.55) / 25.4 * 72.0);
+                    if ui
+                        .add(
+                            crate::ui::field::NumField::new(&mut pt)
+                                .speed(0.2)
+                                .max_decimals(1)
+                                .range(1.0..=500.0)
+                                .suffix(" pt"),
+                        )
+                        .changed()
+                    {
+                        next.frame_text_pt = Some(pt.clamp(1.0, 500.0));
+                        changed = true;
+                    }
+                    ui.end_row();
                     ui.label(tr("qr.frame_text"));
                     let edit_id = egui::Id::new(("qr_frame_text", id.raw()));
                     let mut text: String = ui
@@ -4889,6 +5013,23 @@ pub(crate) fn procedural_editor(ui: &mut Ui, p: &mut Procedural) -> bool {
     changed
 }
 
+/// An arrowhead's name in the interface's language (#4932: the built-in
+/// heads were listed in English whatever the language); a drawn head
+/// keeps the name it was given.
+pub(crate) fn arrowhead_name(a: &Arrowhead) -> String {
+    let key = match a {
+        Arrowhead::None => "docker.arrowhead_none",
+        Arrowhead::Arrow => "docker.arrowhead_arrow",
+        Arrowhead::OpenArrow => "docker.arrowhead_open_arrow",
+        Arrowhead::Circle => "docker.arrowhead_circle",
+        Arrowhead::Square => "docker.arrowhead_square",
+        Arrowhead::Bar => "docker.arrowhead_bar",
+        Arrowhead::Diamond => "docker.arrowhead_diamond",
+        Arrowhead::Custom { name, .. } => return name.clone(),
+    };
+    tr(key)
+}
+
 pub(crate) fn arrow_combo(
     ui: &mut Ui,
     id: &str,
@@ -4902,9 +5043,9 @@ pub(crate) fn arrow_combo(
     // picture before it) the list shows the arrowhead's name alone.
     let shown = match (label.is_empty(), mixed) {
         (true, true) => String::new(),
-        (true, false) => a.name().to_string(),
+        (true, false) => arrowhead_name(a),
         (false, true) => format!("{label}:"),
-        (false, false) => format!("{label}: {}", a.name()),
+        (false, false) => format!("{label}: {}", arrowhead_name(a)),
     };
     let tip = if id.to_lowercase().ends_with("end") {
         "toolbar.end_arrow"
@@ -4915,7 +5056,7 @@ pub(crate) fn arrow_combo(
         .selected_text(shown)
         .show_ui(ui, |ui| {
             for k in Arrowhead::ALL {
-                if ui.selectable_label(!mixed && *a == k, k.name()).clicked() {
+                if ui.selectable_label(!mixed && *a == k, arrowhead_name(&k)).clicked() {
                     *a = k;
                     changed = true;
                 }

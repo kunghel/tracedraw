@@ -57,6 +57,17 @@ pub struct Builder {
     /// the last Accept) cut, and the objects they made (#4123).
     pub session_sources: Vec<ShapeId>,
     pub session_made: Vec<ShapeId>,
+    /// The fill the shapes it builds get, chosen in the tool's right-click
+    /// menu (#4744); None: the fill of the object they came from.
+    pub fill: Option<tracedraw_core::Fill>,
+    /// Their outline likewise; `Some(None)`: no outline (#4744).
+    pub outline: Option<Option<tracedraw_core::Stroke>>,
+    /// The property bar's Segments only, off by default: a drag or a
+    /// click works on the segments of the outlines between their
+    /// crossings and never on areas, so a small slip of the pointer
+    /// cannot merge or take away a part (#4746). Add copies the segments
+    /// into a new line, Delete takes them away; Alt does the other one.
+    pub segment_mode: bool,
     hover: std::cell::RefCell<Option<Hover>>,
 }
 
@@ -71,6 +82,109 @@ pub struct Piece {
     pub id: ShapeId,
     pub area: BezPath,
     pub to_page: Affine,
+}
+
+/// The two ends of a one-run line.
+fn line_ends(path: &BezPath) -> Option<(Point, Point)> {
+    let mut segs = path.segments();
+    let first = segs.next()?;
+    let last = path.segments().last()?;
+    Some((first.start(), last.end()))
+}
+
+/// `a` and `b` are the same stretch of line, either way round.
+fn same_line(a: &BezPath, b: &BezPath) -> bool {
+    let (Some((a0, a1)), Some((b0, b1))) = (line_ends(a), line_ends(b)) else {
+        return false;
+    };
+    let near = |p: Point, q: Point| (p - q).hypot() < 1e-6;
+    let mid = |p: &BezPath| p.segments().next().map(|s| s.eval(0.5));
+    let same_mid = match (mid(a), mid(b), b.segments().last().map(|s| s.eval(0.5))) {
+        (Some(m), Some(n), Some(o)) => near(m, n) || near(m, o),
+        _ => false,
+    };
+    ((near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))) && same_mid
+}
+
+/// `path` run the other way.
+fn reversed_line(path: &BezPath) -> BezPath {
+    let segs: Vec<_> = path.segments().collect();
+    let mut out = BezPath::new();
+    for (i, seg) in segs.iter().rev().enumerate() {
+        let seg = seg.reverse();
+        if i == 0 {
+            out.move_to(seg.start());
+        }
+        match seg {
+            tracedraw_core::geometry::PathSeg::Line(l) => out.line_to(l.p1),
+            tracedraw_core::geometry::PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
+            tracedraw_core::geometry::PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
+        }
+    }
+    out
+}
+
+/// `b` added to the end of `a` (its first point dropped, as it is
+/// where `a` ends).
+fn append_line(a: &mut BezPath, b: &BezPath) {
+    for seg in b.segments() {
+        match seg {
+            tracedraw_core::geometry::PathSeg::Line(l) => a.line_to(l.p1),
+            tracedraw_core::geometry::PathSeg::Quad(q) => a.quad_to(q.p1, q.p2),
+            tracedraw_core::geometry::PathSeg::Cubic(c) => a.curve_to(c.p1, c.p2, c.p3),
+        }
+    }
+}
+
+/// Lines that meet end to end joined into one (either way round), each
+/// keeping the object of its first piece (#4746).
+fn chain_lines(lines: Vec<(Shape, BezPath)>) -> Vec<(Shape, BezPath)> {
+    let near = |p: Point, q: Point| (p - q).hypot() < 1e-6;
+    let mut left: Vec<(Shape, BezPath)> = lines
+        .into_iter()
+        .filter(|(_, l)| line_ends(l).is_some())
+        .collect();
+    let mut out = Vec::new();
+    while !left.is_empty() {
+        let (src, mut path) = left.remove(0);
+        while let Some((s0, s1)) = line_ends(&path) {
+            if near(s0, s1) {
+                break;
+            }
+            let mut joined = false;
+            for i in 0..left.len() {
+                let Some((b0, b1)) = line_ends(&left[i].1) else {
+                    continue;
+                };
+                if near(s1, b0) {
+                    let (_, b) = left.remove(i);
+                    append_line(&mut path, &b);
+                } else if near(s1, b1) {
+                    let (_, b) = left.remove(i);
+                    append_line(&mut path, &reversed_line(&b));
+                } else if near(s0, b1) {
+                    let (_, b) = left.remove(i);
+                    let mut front = b;
+                    append_line(&mut front, &path);
+                    path = front;
+                } else if near(s0, b0) {
+                    let (_, b) = left.remove(i);
+                    let mut front = reversed_line(&b);
+                    append_line(&mut front, &path);
+                    path = front;
+                } else {
+                    continue;
+                }
+                joined = true;
+                break;
+            }
+            if !joined {
+                break;
+            }
+        }
+        out.push((src, path));
+    }
+    out
 }
 
 /// Whether `p` lies inside `path`, read with the even-odd rule.
@@ -311,8 +425,16 @@ fn usable(s: &Shape) -> bool {
             ShapeKind::Path { closed, .. } => *closed,
             ShapeKind::Rect { .. } | ShapeKind::Polygon { .. } => true,
             ShapeKind::Ellipse { arc, .. } => arc.is_none(),
+            // A clip frame lends its frame's outline: parts can be made
+            // from it, but the clip frame itself is never cut (#4558).
+            ShapeKind::ClipFrame { frame, .. } => usable(frame),
             _ => false,
         }
+}
+
+/// A clip frame: its outline makes parts, it is left as it is (#4558).
+fn is_clip_frame(s: &Shape) -> bool {
+    matches!(s.kind, ShapeKind::ClipFrame { .. })
 }
 
 impl App {
@@ -438,7 +560,7 @@ impl App {
         // straight lines of the plain grid cut before (#4743).
         let geom = self.grid_geom();
         if !geom.rectilinear() {
-            return angled_grid_lines(&geom, r);
+            return angled_grid_lines(&geom, r, self.view.zoom as f64);
         }
         let steps = |lo: f64, hi: f64, step: f64, from: f64| -> Option<Vec<f64>> {
             if !(step.is_finite() && step > 1e-6) {
@@ -654,6 +776,17 @@ impl App {
     /// crossings, as Segment Delete takes them (#4079); otherwise the
     /// parts crossed merge, or with Alt or Delete go.
     pub fn builder_drag_end(&mut self, points: &[Point]) {
+        if self.builder.segment_mode {
+            self.builder.parts.clear();
+            let pts = points.to_vec();
+            if self.builder.remove {
+                self.builder_segment_delete(|app| app.delete_virtual_segments_along(&pts));
+            } else {
+                let found = self.virtual_segments_with_source_along(&pts, Some(&self.selection.clone()));
+                self.builder_segment_add(found);
+            }
+            return;
+        }
         if self.builder.alt && self.builder_pieces().is_empty() {
             self.builder.parts.clear();
             let pts = points.to_vec();
@@ -665,6 +798,10 @@ impl App {
     }
 
     pub fn shape_builder_input(&mut self, response: &Response, p: Point, mods: Modifiers) {
+        if self.builder.segment_mode {
+            self.builder_segment_input(response, p, mods);
+            return;
+        }
         let pieces = self.builder_has_work();
         // Alt and a click on an outline of the selection: its segment
         // between the nearest crossings goes, as with Segment Delete
@@ -729,6 +866,98 @@ impl App {
         }
     }
 
+    /// The Shape Builder in Segments only (#4746): a click on an outline
+    /// of the selection adds its segment between the nearest crossings
+    /// (a new line) or takes it away; a drag does so to every segment it
+    /// crosses. Areas are never merged or taken away. A click away from
+    /// every outline selects.
+    fn builder_segment_input(&mut self, response: &Response, p: Point, mods: Modifiers) {
+        let remove = mods.alt != self.builder.delete_mode;
+        if response.clicked_by(PointerButton::Primary) {
+            if self.selection.is_empty() || !self.builder_outline_near(p) {
+                self.click_select(p, mods);
+                if !self.builder_has_work() {
+                    self.status = crate::i18n::tr("status.shape_builder_select");
+                }
+                return;
+            }
+            if remove {
+                self.builder_segment_delete(|app| app.delete_virtual_segment_at(p));
+            } else {
+                let found = self.virtual_segment_with_source_at(p, Some(&self.selection.clone()));
+                self.builder_segment_add(found.into_iter().collect());
+            }
+            return;
+        }
+        if response.drag_started_by(PointerButton::Primary) {
+            self.builder.parts.clear();
+            self.builder.alt = mods.alt;
+            self.builder.remove = remove;
+            self.drag = Drag::Freehand { points: vec![p] };
+        }
+        if response.dragged_by(PointerButton::Primary) {
+            self.builder.alt = mods.alt;
+            self.builder.remove = remove;
+            let step = 1.0 / self.view.zoom.max(1e-6) as f64;
+            if let Drag::Freehand { points } = &mut self.drag {
+                if points.last().is_none_or(|last| (p - *last).hypot() > step) {
+                    points.push(p);
+                }
+            }
+        }
+    }
+
+    /// Segments only, Add (#4746): the segments `found` (page paths with
+    /// the objects they are stretches of) become new lines, those that
+    /// meet end to end joined into one, each with the outline of the
+    /// object it came from; the objects stay as they are. One undo step.
+    pub fn builder_segment_add(&mut self, found: Vec<(Shape, BezPath)>) -> bool {
+        let Some(layer) = self.active_layer() else {
+            return false;
+        };
+        let mut lines: Vec<(Shape, BezPath)> = Vec::new();
+        for (src, path) in found {
+            // A segment already taken (crossed twice) is added once.
+            if lines.iter().any(|(_, l)| same_line(l, &path)) {
+                continue;
+            }
+            lines.push((src, path));
+        }
+        let chains = chain_lines(lines);
+        if chains.is_empty() {
+            return false;
+        }
+        let mut cmds = Vec::new();
+        let mut made = Vec::new();
+        for (src, path) in chains {
+            let id = self.engine.new_shape_id();
+            let mut shape = Shape::new(id, ShapeKind::Path { path, closed: false });
+            shape.fill = tracedraw_core::style::Fill::None;
+            let mut stroke = src.stroke.clone().unwrap_or_default();
+            // The width the source shows on the page.
+            if stroke.scale_with_object {
+                let [a, b, c, d, _, _] = src.transform.as_coeffs();
+                let f = (a * d - b * c).abs().sqrt();
+                if f.is_finite() && f > 1e-9 {
+                    stroke.width *= f;
+                }
+                stroke.scale_with_object = false;
+            }
+            shape.stroke = Some(stroke);
+            shape.opacity = src.opacity;
+            cmds.push(Command::AddShape { layer, shape });
+            made.push(id);
+        }
+        if let Err(e) = self.engine.run_batch("Shape Builder Segment", &cmds) {
+            self.status = e.to_string();
+            return false;
+        }
+        self.builder.session_steps += 1;
+        self.builder.session_made.extend(made.iter().copied());
+        self.status = crate::i18n::trf("status.shape_builder_segments", &[("n", &made.len().to_string())]);
+        true
+    }
+
     /// The drag ended: merge the parts crossed into a new object cut out
     /// of the objects they came from, or with `remove` (Alt) only cut
     /// them out. One undo step. Objects left with nothing are deleted.
@@ -771,6 +1000,7 @@ impl App {
         let look = pieces
             .iter()
             .rev()
+            .filter(|q| !self.doc().find_shape(q.id).is_some_and(is_clip_frame))
             .find(|q| inside(&q.area, probe))
             .map(|q| q.id);
         let mut cmds = Vec::new();
@@ -781,7 +1011,10 @@ impl App {
         // Keep Originals: a merge leaves the objects as they were (#3220).
         let keep = self.builder.keep_originals && !remove;
         for q in &pieces {
-            if keep {
+            // A clip frame keeps its frame and contents whatever Keep
+            // Originals says (#4558): its outline only lends parts.
+            let clip = self.doc().find_shape(q.id).is_some_and(is_clip_frame);
+            if keep || clip {
                 kept.push(q.id);
                 continue;
             }
@@ -847,6 +1080,13 @@ impl App {
                 // Made of guidelines alone: the default fill and outline
                 // of a new curve (#4123).
                 self.doc().defaults.apply_to(&mut s);
+            }
+            // The colours chosen in the tool's right-click menu (#4744).
+            if let Some(fill) = &self.builder.fill {
+                s.fill = fill.clone();
+            }
+            if let Some(outline) = &self.builder.outline {
+                s.stroke = outline.clone();
             }
             cmds.push(Command::AddShape { layer, shape: s });
             made = Some(id);
@@ -932,6 +1172,18 @@ impl App {
 }
 
 impl App {
+    /// The Shape Builder's eyedropper (#4744): the shapes it builds next
+    /// take the fill and outline of the object under `p`. False when no
+    /// object is there.
+    pub fn builder_take_colors_at(&mut self, p: Point) -> bool {
+        let Some(src) = self.hit_test_to_read(p).and_then(|id| self.doc().find_shape(id).cloned()) else {
+            return false;
+        };
+        self.builder.fill = Some(src.fill.clone());
+        self.builder.outline = Some(src.stroke.clone());
+        true
+    }
+
     /// The Shape Builder's Accept (#3220): the shapes built stay, and the
     /// Pick tool comes back.
     pub fn builder_accept(&mut self) {
@@ -1155,22 +1407,13 @@ pub fn draw(app: &App, painter: &Painter) {
             painter.add(run_shape(pts, closed, egui::Stroke::new(1.5, Color32::from_gray(96))));
         }
     }
-    let mut shown: Vec<BezPath> = app.builder.parts.clone();
-    if let Some(at) = painter.ctx().pointer_hover_pos() {
-        if painter.clip_rect().contains(at) {
-            if let Some(part) = app.builder_part_at(app.view.to_page(at)) {
-                if !shown.iter().any(|q| q == &part) {
-                    shown.push(part);
-                }
-            }
-        }
-    }
-    for part in &shown {
-        hatch(app, painter, part, color);
-    }
     // The stretches of lines Alt takes away, in red: those a drag has
     // crossed, or the one an Alt click under the pointer would (#4223).
     let scope = Some(&app.selection);
+    if app.builder.segment_mode {
+        draw_segments(app, painter, color);
+        return;
+    }
     let doomed: Vec<BezPath> = match &app.drag {
         Drag::Freehand { points } if app.builder.alt && app.builder_pieces().is_empty() => {
             app.virtual_segments_along(points, scope)
@@ -1186,6 +1429,21 @@ pub fn draw(app: &App, painter: &Painter) {
             .collect(),
         _ => Vec::new(),
     };
+    let mut shown: Vec<BezPath> = app.builder.parts.clone();
+    // A segment under the pointer is the only thing marked: the area
+    // beside it is not lit as well (#4747).
+    if let Some(at) = painter.ctx().pointer_hover_pos().filter(|_| doomed.is_empty()) {
+        if painter.clip_rect().contains(at) {
+            if let Some(part) = app.builder_part_at(app.view.to_page(at)) {
+                if !shown.iter().any(|q| q == &part) {
+                    shown.push(part);
+                }
+            }
+        }
+    }
+    for part in &shown {
+        hatch(app, painter, part, color);
+    }
     for path in &doomed {
         for (pts, closed) in screen_runs(app, path) {
             painter.add(run_shape(
@@ -1194,6 +1452,36 @@ pub fn draw(app: &App, painter: &Painter) {
                 egui::Stroke::new(4.0, Color32::from_white_alpha(200)),
             ));
             painter.add(run_shape(pts, closed, egui::Stroke::new(2.5, REMOVE_RED)));
+        }
+    }
+}
+
+/// Segments only (#4746): the segments a drag has crossed, or the one
+/// under the pointer, marked in `color` (red when they go); no area is
+/// lit.
+fn draw_segments(app: &App, painter: &Painter, color: Color32) {
+    let scope = Some(&app.selection);
+    let marked: Vec<BezPath> = match &app.drag {
+        Drag::Freehand { points } => app.virtual_segments_along(points, scope),
+        Drag::None if !app.selection.is_empty() => painter
+            .ctx()
+            .pointer_hover_pos()
+            .filter(|at| painter.clip_rect().contains(*at))
+            .map(|at| app.view.to_page(at))
+            .filter(|p| app.builder_outline_near(*p))
+            .and_then(|p| app.virtual_segment_at(p, scope))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    for path in &marked {
+        for (pts, closed) in screen_runs(app, path) {
+            painter.add(run_shape(
+                pts.clone(),
+                closed,
+                egui::Stroke::new(4.0, Color32::from_white_alpha(200)),
+            ));
+            painter.add(run_shape(pts, closed, egui::Stroke::new(2.5, color)));
         }
     }
 }
@@ -1459,6 +1747,7 @@ fn clip_line(part: &BezPath, a: Point, z: Point) -> Vec<(Point, Point)> {
 fn angled_grid_lines(
     geom: &crate::grid_geom::GridGeom,
     r: tracedraw_core::geometry::Rect,
+    zoom: f64,
 ) -> Vec<tracedraw_core::document::GuideLine> {
     use tracedraw_core::document::GuideLine;
     use tracedraw_core::geometry::{Point, Vec2};
@@ -1482,13 +1771,21 @@ fn angled_grid_lines(
     let [a, b] = geom.axes;
     let (u0, u1) = span(&|p| p.0);
     let (v0, v1) = span(&|p| p.1);
+    // A cell's subdivisions cut only while the window shows them: hidden
+    // at the zoom in use, they cut the objects along lines that were not
+    // there (#4853, #4855).
+    let sin = geom.skew_sine();
+    let shows_sub = |axis: &crate::grid_geom::Axis| {
+        let sub_px = axis.spacing / f64::from(axis.divisions.max(1)) * sin * zoom;
+        axis.divisions > 1 && sub_px >= crate::canvas::GRID_MIN_SUB
+    };
     let mut out: Vec<GuideLine> = a
-        .lines_between(u0, u1, 1.0, true, 400)
+        .lines_between(u0, u1, 1.0, shows_sub(&a), 400)
         .into_iter()
         .map(|(u, _)| line(geom.from_uv(u, 0.0), b.dir))
         .collect();
     out.extend(
-        b.lines_between(v0, v1, 1.0, true, 400)
+        b.lines_between(v0, v1, 1.0, shows_sub(&b), 400)
             .into_iter()
             .map(|(v, _)| line(geom.from_uv(0.0, v), a.dir)),
     );
@@ -1632,6 +1929,34 @@ mod tests {
         app.engine.undo().unwrap();
         assert!(app.doc().find_shape(a).is_some());
         assert!(app.doc().find_shape(made).is_none());
+    }
+
+    /// #4558: a clip frame's outline makes parts with the other objects;
+    /// a merge over it makes the new object and leaves the clip frame, its
+    /// frame and contents, as they were.
+    #[test]
+    fn a_clip_frame_lends_its_outline_and_stays_whole() {
+        let mut app = App::headless();
+        let frame = square(&mut app, 0.0, 0.0, 20.0, 20.0);
+        let inner = square(&mut app, 5.0, 5.0, 15.0, 15.0);
+        app.place_inside(vec![inner], frame);
+        let clip = app.selection.first().copied().unwrap_or(frame);
+        assert!(matches!(app.doc().find_shape(clip).map(|s| &s.kind), Some(ShapeKind::ClipFrame { .. })));
+        let b = square(&mut app, 10.0, 0.0, 30.0, 20.0);
+        app.select(vec![clip, b]);
+        app.tool = Tool::ShapeBuilder;
+        assert_eq!(app.builder_pieces().len(), 2);
+        let before = app.doc().find_shape(clip).cloned();
+        app.builder_take(Point::new(15.0, 10.0));
+        app.builder_finish(false);
+        assert_eq!(app.doc().find_shape(clip).cloned(), before, "the clip frame is untouched");
+        let made = app
+            .selection
+            .iter()
+            .copied()
+            .find(|id| *id != clip && *id != b)
+            .expect("a new object");
+        assert!((page_area(&app, made) - 200.0).abs() < 1e-6);
     }
 
     /// #4223: a group selected works as the objects in it; the part left
@@ -1875,7 +2200,8 @@ mod tests {
         };
         let geom = crate::grid_geom::GridGeom::of(&g, Point::ZERO, 1.0, 1.0);
         assert!(!geom.rectilinear());
-        let lines = angled_grid_lines(&geom, tracedraw_core::geometry::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let r = tracedraw_core::geometry::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let lines = angled_grid_lines(&geom, r, 1.0);
         let angles: Vec<f64> = lines
             .iter()
             .filter_map(|l| match l {
@@ -2358,6 +2684,61 @@ mod lines_merge_tests {
             .find_shape(id)
             .map_or(0.0, |s| s.page_path().segments().map(|s| s.arclen(1e-6)).sum());
         assert!((len - 30.0).abs() < 0.01, "{len}");
+    }
+
+    /// Segments only (#4746): two squares overlapping; a drag across the
+    /// free bottom edge of the left one makes the stretch of its outline
+    /// between the two crossings with the other square a new open line with the left
+    /// square's outline, and no area is made or cut; Alt removes it from
+    /// the square instead.
+    #[test]
+    fn segments_only_makes_lines_and_never_areas() {
+        use tracedraw_core::geometry::ParamCurveArclen as _;
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut ids = Vec::new();
+        for (x, y) in [(0.0, 0.0), (10.0, 5.0)] {
+            let id = app.engine.new_shape_id();
+            let mut shape = Shape::new(
+                id,
+                ShapeKind::Path {
+                    path: tracedraw_core::geometry::Rect::new(x, y, x + 20.0, y + 20.0).to_path(0.1),
+                    closed: true,
+                },
+            );
+            shape.stroke = Some(tracedraw_core::style::Stroke {
+                width: 2.0,
+                ..Default::default()
+            });
+            app.run(Command::AddShape { layer, shape });
+            ids.push(id);
+        }
+        app.select(ids.clone());
+        app.set_tool(Tool::ShapeBuilder);
+        app.builder.segment_mode = true;
+        let before = app.doc().layer(layer).map_or(0, |l| l.shapes.len());
+        let found = app.virtual_segments_with_source_along(
+            &[Point::new(5.0, -3.0), Point::new(5.0, 3.0)],
+            Some(&ids),
+        );
+        assert!(!found.is_empty());
+        assert!(app.builder_segment_add(found));
+        let shapes: Vec<Shape> = app.doc().layer(layer).map(|l| l.shapes.clone()).unwrap_or_default();
+        assert_eq!(shapes.len(), before + 1, "one new line");
+        let line = shapes.iter().find(|s| !ids.contains(&s.id)).expect("line");
+        assert!(matches!(line.kind, ShapeKind::Path { closed: false, .. }));
+        assert_eq!(line.fill, tracedraw_core::style::Fill::None);
+        assert_eq!(line.stroke.as_ref().map(|s| s.width), Some(2.0));
+        let len: f64 = line.page_path().segments().map(|s| s.arclen(1e-6)).sum();
+        // From the crossing on the top edge round the free corners to the
+        // crossing on the right edge: 10 + 20 + 20 + 5.
+        assert!((len - 55.0).abs() < 0.05, "crossing to crossing: {len}");
+        // The squares are untouched.
+        for id in &ids {
+            let s = app.doc().find_shape(*id).expect("square");
+            assert!(matches!(s.kind, ShapeKind::Path { closed: true, .. }));
+        }
+        assert_eq!(app.engine.undo_label(), Some("Shape Builder Segment"));
     }
 
     /// #4678: four parallel lines and a copy turned across them; three

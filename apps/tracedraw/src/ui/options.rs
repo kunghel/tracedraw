@@ -1514,6 +1514,11 @@ fn display_page(app: &mut App, ui: &mut Ui) {
             "options.clip_contents_outline",
             "options.clip_contents_outline_tip",
         ));
+        ui.checkbox(&mut app.settings.auto_pan, tr("options.auto_pan"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.auto_pan",
+                "options.auto_pan_tip",
+            ));
         ui.checkbox(&mut app.settings.touch_keys, tr("options.touch_keys"))
             .rich_tip(crate::ui::tips::pair(
                 "options.touch_keys",
@@ -5096,6 +5101,11 @@ fn pick_page(app: &mut App, ui: &mut Ui) {
         tr("options.treat_all_filled"),
     )
     .rich_tip(crate::ui::tips::keyed("options.treat_all_filled"));
+    ui.checkbox(
+        &mut app.settings.text_on_letters,
+        tr("options.text_on_letters"),
+    )
+    .rich_tip(crate::ui::tips::keyed("options.text_on_letters"));
     ui.checkbox(
         &mut app.settings.marquee_touching,
         tr("options.marquee_touching"),

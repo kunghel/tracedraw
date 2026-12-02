@@ -62,11 +62,19 @@ struct Actions {
     in_front: Option<(LayerId, bool)>,
     /// The desktop takes objects put beside the page, or not (#3100).
     desktop_takes: Option<bool>,
+    /// Collapse Layers (true) or Expand Layers (false) from a layer's
+    /// right-click menu (#4640).
+    collapse_all: Option<bool>,
+    /// Layers Start Collapsed turned on or off (#4640).
+    start_collapsed: Option<bool>,
     pick: Option<LayerId>,
     select: Option<ShapeId>,
     /// An object's eye or padlock was clicked (#832).
     object_visible: Option<(ShapeId, bool)>,
     object_locked: Option<(ShapeId, bool)>,
+    /// An object's "fx" mark was clicked: its effects switched on (true)
+    /// or off, kept in its effect stack either way (#4680).
+    object_fx: Option<(ShapeId, bool)>,
     rename_layer: Option<(LayerId, String)>,
     rename_object: Option<(ShapeId, String)>,
     rename_page: Option<String>,
@@ -263,6 +271,86 @@ pub(crate) fn paint_eye(ui: &Ui, r: Rect, on: bool) {
         for dx in [-3.5f32, 0.0, 3.5] {
             let base = Pos2::new(c.x + dx, c.y + 3.0 * (1.0 - (dx / w).powi(2)));
             p.line_segment([base, base + Vec2::new(dx * 0.15, 2.0)], stroke);
+        }
+    }
+}
+
+/// The "fx" mark of an object row with effects: dark when they are
+/// drawn, pale and struck through when they are switched off (#4680).
+pub(crate) fn paint_fx(ui: &Ui, r: Rect, on: bool) {
+    let p = ui.painter();
+    let color = if on {
+        Tokens::icon()
+    } else {
+        Tokens::icon_off()
+    };
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        "fx",
+        egui::FontId::proportional(11.0),
+        color,
+    );
+    if !on {
+        let y = r.center().y;
+        p.line_segment(
+            [Pos2::new(r.left() + 3.0, y + 4.0), Pos2::new(r.right() - 3.0, y - 4.0)],
+            Stroke::new(1.0, color),
+        );
+    }
+}
+
+/// The tip of an object's "fx" mark: its effects, each marked when it is
+/// switched off, and what a click does.
+fn effects_tip(s: &Shape) -> String {
+    let mut tip = String::new();
+    for (e, on) in s.effect_stack() {
+        tip.push_str(&tr(crate::ui::effects_docker::effect_key(&e)));
+        if !on {
+            tip.push_str(&format!(" ({})", tr("docker.effect_off")));
+        }
+        tip.push('\n');
+    }
+    tip.push_str(&tr("docker.effects_toggle"));
+    tip
+}
+
+/// Switch all the effects of `id` on or off, keeping them in its effect
+/// stack (each at its place) so they come back as they were; with `id`
+/// among several selected objects, theirs too, in one undo step (#4680).
+pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
+    let ids = if app.selection.len() > 1 && app.selection.contains(&id) {
+        app.selection.clone()
+    } else {
+        vec![id]
+    };
+    let mut cmds = Vec::new();
+    for sid in ids {
+        let Some(shape) = app.doc().find_shape(sid) else {
+            continue;
+        };
+        if shape.effects.is_empty() && shape.parked_effects.is_empty() {
+            continue;
+        }
+        let stack = shape
+            .effect_stack()
+            .into_iter()
+            .map(|(e, _)| (e, on))
+            .collect();
+        let (effects, parked) = Shape::split_stack(stack);
+        cmds.push(Command::SetEffectStack {
+            shape: sid,
+            effects,
+            parked,
+        });
+    }
+    match cmds.len() {
+        0 => {}
+        1 => app.run(cmds.pop().unwrap()),
+        _ => {
+            if let Err(e) = app.engine.run_batch("Effects On/Off", &cmds) {
+                app.status = e.to_string();
+            }
         }
     }
 }
@@ -644,13 +732,22 @@ pub fn objects_docker(app: &mut App, ui: &mut Ui) {
     // The search field at the top of the panel (#4258).
     layer_search(ui);
     let content_h = (ui.available_height() - BAR_H - 4.0).max(40.0);
-    let out = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .max_height(content_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            objects(app, ui);
-        });
+        .auto_shrink([false, false]);
+    if let Some(offset) = drag_scroll_offset(ui) {
+        scroll = scroll.vertical_scroll_offset(offset);
+    }
+    let out = scroll.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        objects(app, ui);
+    });
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(LIST_SCROLL),
+            (out.state.offset.y, out.inner_rect, out.content_size.y),
+        )
+    });
     if ui.rect_contains_pointer(out.inner_rect) {
         app.objects_hover_frame = Some(ui.ctx().cumulative_frame_nr());
     }
@@ -662,6 +759,50 @@ pub fn objects_docker(app: &mut App, ui: &mut Ui) {
         zoom_thumbs(app, steps);
     }
     bottom_bar(app, ui);
+}
+
+/// The list's scroll offset, its rect and the height of its content,
+/// last frame (see [`drag_scroll_offset`]).
+const LIST_SCROLL: &str = "objects_list_scroll";
+
+/// How near the list's top or bottom edge, in points, a dragged row
+/// scrolls the list, and how far it scrolls a frame there.
+const DRAG_EDGE: f32 = 24.0;
+const DRAG_EDGE_STEP: f32 = 10.0;
+
+/// While a row is dragged with the mouse button held, the offset the list
+/// scrolls to: the wheel scrolls it, and holding the row near its top or
+/// bottom edge scrolls it on, so a row can be taken to a place far up or
+/// down a long list (#4782: the list stood still while a row was held).
+fn drag_scroll_offset(ui: &Ui) -> Option<f32> {
+    let dragging = ui.ctx().data(|d| d.get_temp::<RowDrag>(egui::Id::new(ROW_DRAG)).is_some());
+    let (down, pos, wheel) = ui.input(|i| {
+        (i.pointer.primary_down(), i.pointer.latest_pos(), i.smooth_scroll_delta.y)
+    });
+    if !dragging || !down {
+        return None;
+    }
+    let (offset, rect, content) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, Rect, f32)>(egui::Id::new(LIST_SCROLL)))?;
+    let pos = pos?;
+    if pos.x < rect.left() || pos.x > rect.right() {
+        return None;
+    }
+    let mut step = -wheel;
+    if pos.y < rect.top() + DRAG_EDGE {
+        step -= DRAG_EDGE_STEP;
+    } else if pos.y > rect.bottom() - DRAG_EDGE {
+        step += DRAG_EDGE_STEP;
+    }
+    if step == 0.0 {
+        return None;
+    }
+    // The wheel is taken here, so the list does not scroll twice.
+    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    ui.ctx().request_repaint();
+    let most = (content - rect.height()).max(0.0);
+    Some((offset + step).clamp(0.0, most))
 }
 
 /// The thumbnails `steps` steps larger (smaller when negative).
@@ -706,9 +847,34 @@ pub fn reveal_selection(app: &mut App) {
     app.objects_open_groups.extend(open);
 }
 
+/// Every layer of the drawing, of its pages and Master Page.
+fn all_layer_ids(app: &App) -> Vec<LayerId> {
+    let doc = app.doc();
+    doc.pages
+        .iter()
+        .flat_map(|p| p.layers.iter())
+        .chain(doc.master.iter())
+        .map(|l| l.id)
+        .collect()
+}
+
+/// With Layers Start Collapsed on, a layer the list has not shown before
+/// (in a drawing opened or a layer added) starts collapsed (#4640).
+pub(crate) fn note_new_layers(app: &mut App) {
+    let ids = all_layer_ids(app);
+    let start = app.settings.objects_layers_start_collapsed;
+    let drawing = app.engine.instance();
+    for id in ids {
+        if app.objects_seen_layers.insert((drawing, id)) && start {
+            app.objects_collapsed.insert(id);
+        }
+    }
+}
+
 /// The tree: the pages and their layers (all of them, or the current
 /// one), then the Master Page.
 pub fn objects(app: &mut App, ui: &mut Ui) {
+    note_new_layers(app);
     let scroll_to = scroll_target(app, ui);
     if scroll_to.is_some() {
         reveal_selection(app);
@@ -852,7 +1018,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                     index: i,
                     count,
                     master: true,
-                    shown: layer.applies_to(index),
+                    shown: doc.layer_shows_on(layer, index),
                     page: None,
                 };
                 layer_rows(app, ui, layer, place, active, &mut act);
@@ -911,7 +1077,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                         index: i,
                         count,
                         master: true,
-                        shown: layer.applies_to(index),
+                        shown: doc.layer_shows_on(layer, index),
                         page: None,
                     },
                     active,
@@ -967,7 +1133,10 @@ fn node_row(
 
 /// `s` is selected, or holds a selected object: one of a group's or a
 /// clip frame's own (#4135).
-fn holds_selection(selection: &[ShapeId], s: &Shape) -> bool {
+fn holds_selection(selection: &std::collections::HashSet<ShapeId>, s: &Shape) -> bool {
+    if selection.is_empty() {
+        return false;
+    }
     if selection.contains(&s.id) {
         return true;
     }
@@ -1000,7 +1169,11 @@ fn layer_rows(
     });
     // A collapsed layer shows that it holds the selection: a mark at the
     // end of its row, as its hidden rows would be highlighted (#4135).
-    let holds = !open && layer.shapes.iter().any(|s| holds_selection(&app.selection, s));
+    // Nothing selected: nothing to look for (#4521). Otherwise the
+    // selection's set, not a walk of the list for each object.
+    let holds = !open
+        && !act.selected.is_empty()
+        && layer.shapes.iter().any(|s| holds_selection(&act.selected, s));
     let resp = resp.rich_tip_with(|| {
         let range = layer
             .page_range
@@ -1174,6 +1347,9 @@ fn layer_rows(
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "docker.collapse_layers",
+            "docker.expand_layers",
+            "docker.layers_start_collapsed",
             "docker.delete_layer",
         ])
         .iter()
@@ -1452,6 +1628,23 @@ fn layer_rows(
                         ui.close();
                     }
                 }
+                "docker.collapse_layers" | "docker.expand_layers" => {
+                    let collapse = key == "docker.collapse_layers";
+                    if collapse {
+                        crate::ui::menus::sep(ui);
+                    }
+                    if show_item(ui, key) && ui.ibutton(key).clicked() {
+                        act.collapse_all = Some(collapse);
+                        ui.close();
+                    }
+                }
+                "docker.layers_start_collapsed" => {
+                    let mut on = app.settings.objects_layers_start_collapsed;
+                    if show_item(ui, key) && ui.itoggle(&mut on, key).clicked() {
+                        act.start_collapsed = Some(on);
+                        ui.close();
+                    }
+                }
                 "docker.delete_layer" => {
                     crate::ui::menus::sep(ui);
                     if show_item(ui, "docker.delete_layer")
@@ -1496,12 +1689,36 @@ fn layer_rows(
                 object_rows(app, ui, s, LAYER_OBJECT_DEPTH, act);
             }
         }
+        // A long flat layer: the rows well out of sight above and below
+        // the list's window take their place together, one space for a
+        // run of them, instead of one each (#4521). Their order (for
+        // Shift+click) and the ids of the rows after them stay as they
+        // were. Not while a search, a drag, a reveal or a PowerClip edit
+        // needs each row.
+        #[cfg(test)]
+        let skips_on = !NO_SKIP.with(|n| n.get());
+        #[cfg(not(test))]
+        let skips_on = true;
+        let mut skip = (skips_on
+            && layer.shapes.len() >= SKIP_RUNS_FROM
+            && act.object_filter.is_empty()
+            && frame.is_none()
+            && act.scroll_to.is_none()
+            && ui.ctx().dragged_id().is_none())
+        .then(|| RowSkip::new(ui, act.thumb_size));
         for s in layer.shapes.iter().rev() {
             if contents.contains(&s.id) || away.contains(&s.id) {
                 continue;
             }
             if !act.object_filter.is_empty() && !shape_hit(s, &act.object_filter) {
                 continue;
+            }
+            if let Some(k) = skip.as_mut() {
+                if k.skips(ui, app, s) {
+                    act.row_order.push(s.id);
+                    continue;
+                }
+                k.flush(ui);
             }
             object_rows(app, ui, s, LAYER_OBJECT_DEPTH, act);
             if Some(s.id) == frame {
@@ -1515,7 +1732,78 @@ fn layer_rows(
                 }
             }
         }
+        if let Some(k) = skip.as_mut() {
+            k.flush(ui);
+        }
         act.object_filter.clear();
+    }
+}
+
+/// Layers with at least this many objects lay out runs of rows out of
+/// sight together (#4521).
+const SKIP_RUNS_FROM: usize = 200;
+
+#[cfg(test)]
+thread_local! {
+    // The object rows laid out in sight this frame, with their place and
+    // id; and whether runs out of sight are laid out row by row, for the
+    // tests.
+    static SHOWN_ROWS: std::cell::RefCell<Vec<(ShapeId, Rect, egui::Id)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NO_SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A run of object rows out of sight, laid out together when a row in
+/// sight (or the layer's end) comes (#4521).
+struct RowSkip {
+    /// A row's height and the space from one row's top to the next.
+    height: f32,
+    step: f32,
+    /// The rows waiting to take their place.
+    pending: usize,
+    /// Where a row may show: the list's window, a row more each way.
+    shown: (f32, f32),
+}
+
+impl RowSkip {
+    fn new(ui: &Ui, thumb_size: f32) -> Self {
+        let height = (thumb_size + 6.0).max(ROW_H);
+        let step = height + ui.spacing().item_spacing.y;
+        let clip = ui.clip_rect();
+        Self {
+            height,
+            step,
+            pending: 0,
+            shown: (clip.top() - step, clip.bottom() + step),
+        }
+    }
+
+    /// Whether the row of `s` lies out of sight and opens nothing, so it
+    /// waits with the run instead of being laid out on its own.
+    fn skips(&mut self, ui: &Ui, app: &App, s: &Shape) -> bool {
+        let top = ui.cursor().top() + self.pending as f32 * self.step;
+        let out = top + self.height < self.shown.0 || top > self.shown.1;
+        let opens = matches!(s.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. })
+            && app.objects_open_groups.contains(&s.id);
+        if out && !opens {
+            self.pending += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The waiting rows take their place: one space as tall as they are
+    /// together, and the ids they would have used passed over.
+    fn flush(&mut self, ui: &mut Ui) {
+        if self.pending == 0 {
+            return;
+        }
+        let n = self.pending;
+        self.pending = 0;
+        let h = n as f32 * self.step - ui.spacing().item_spacing.y;
+        ui.allocate_space(Vec2::new(ui.available_width(), h));
+        ui.skip_ahead_auto_ids(n - 1);
     }
 }
 
@@ -1694,7 +1982,7 @@ pub(crate) fn open_row_menu(app: &mut App, id: ShapeId, pos: Pos2) {
         let outside_range = app
             .doc()
             .layer(layer)
-            .is_ok_and(|layer| layer.page_range.is_some() && !layer.applies_to(app.page_index()));
+            .is_ok_and(|layer| app.doc().layer_hidden_on(layer, app.page_index()));
         if outside_range && !activate_range_layer(app, layer) {
             app.context_menu = None;
             app.context_docker = None;
@@ -2334,6 +2622,10 @@ fn object_rows(app: &App, ui: &mut Ui, s: &Shape, depth: usize, act: &mut Action
         ui.scroll_to_rect(rect, None);
     }
     let visible = ui.is_rect_visible(rect);
+    #[cfg(test)]
+    if visible {
+        SHOWN_ROWS.with(|r| r.borrow_mut().push((s.id, rect, id)));
+    }
     let resp = (visible || ui.ctx().is_being_dragged(id))
         .then(|| ui.interact(rect, id, Sense::click_and_drag()));
     let children: Option<&Vec<Shape>> = match &s.kind {
@@ -2420,8 +2712,11 @@ fn object_row(
     } else {
         Tokens::text_dim()
     };
-    // The name stops short of the eye and padlock.
-    let name_room = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 48.0, rect.max.y));
+    // An object with effects has an "fx" mark before its eye (#4680).
+    let has_fx = !s.effects.is_empty() || !s.parked_effects.is_empty();
+    // The name stops short of the eye and padlock (and the fx mark).
+    let end = if has_fx { 70.0 } else { 48.0 };
+    let name_room = Rect::from_min_max(rect.min, Pos2::new(rect.right() - end, rect.max.y));
     // Renamed in place: an edit box over the name (#4472).
     let field = Rect::from_min_max(
         Pos2::new(x - 2.0, rect.top() + 1.0),
@@ -2445,6 +2740,15 @@ fn object_row(
     paint_eye(ui, er, s.visible);
     if e.rich_tip(tr("docker.show_hide")).clicked() {
         act.object_visible = Some((s.id, !s.visible));
+    }
+    if has_fx {
+        let on = !s.effects.is_empty();
+        let (fr, f) = hot(ui, rect, eye_x - 22.0, 20.0, base.with("fx"));
+        paint_fx(ui, fr, on);
+        let f = f.rich_tip_with(|| effects_tip(s));
+        if f.clicked() {
+            act.object_fx = Some((s.id, !on));
+        }
     }
     let (lr, l) = hot(ui, rect, lock_x, 18.0, base.with("lock"));
     paint_lock(ui, lr, s.locked);
@@ -2497,13 +2801,26 @@ fn object_row(
     }
 }
 
+/// A white (or nearly white) object with no outline, which a white tile
+/// would hide: its thumbnail sits on the transparency grid (#4559).
+pub(crate) fn thumb_on_grid(s: &Shape) -> bool {
+    let outlined = s.stroke.as_ref().is_some_and(|st| st.width > 0.0);
+    !outlined
+        && crate::app::fill_preview_color(&s.fill)
+            .is_some_and(|c| c.r() >= 235 && c.g() >= 235 && c.b() >= 235)
+}
+
 /// The thumbnail of `s` in the square `r`: the object drawn small on a
 /// white tile, centred; dimmed when the object is hidden. Until its
 /// picture is drawn (a few per frame), the swatch of its fill and outline
-/// stands in.
+/// stands in. A white object with no outline sits on the transparency
+/// grid instead, so it shows (#4559).
 fn paint_thumb(app: &App, ui: &Ui, r: Rect, s: &Shape, act: &mut Actions) {
     let p = ui.painter();
     p.rect_filled(r, 2.0, Color32::WHITE);
+    if thumb_on_grid(s) {
+        crate::ui::before_after::checkerboard(p, r.shrink(1.0));
+    }
     p.rect_stroke(
         r,
         2.0,
@@ -4531,6 +4848,15 @@ fn apply_layer_switch(
 }
 
 fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
+    // The layer rows in sight take objects dragged from the drawing and
+    // let go on them (#4838).
+    let shown = ui.clip_rect();
+    app.objects_layer_rows = act
+        .layer_drop_rows
+        .iter()
+        .filter(|(_, r)| shown.contains(r.center()))
+        .copied()
+        .collect();
     if let Some((id, pos, page)) = drag_rows(
         app,
         ui,
@@ -4585,6 +4911,9 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
         };
         app.run(Command::SetVisible { shapes, visible });
     }
+    if let Some((id, on)) = act.object_fx {
+        set_object_effects_on(app, id, on);
+    }
     if let Some((id, locked)) = act.object_locked {
         app.run(Command::SetLocked {
             shapes: vec![id],
@@ -4599,6 +4928,16 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     }
     if let Some(takes) = act.desktop_takes {
         app.settings.desktop_takes_objects_beside_page = takes;
+    }
+    if let Some(on) = act.start_collapsed {
+        app.settings.objects_layers_start_collapsed = on;
+    }
+    if let Some(collapse) = act.collapse_all {
+        if collapse {
+            app.objects_collapsed.extend(all_layer_ids(app));
+        } else {
+            app.objects_collapsed.clear();
+        }
     }
     if let Some(layer) = act.collapse {
         if !app.objects_collapsed.remove(&layer) {
@@ -4780,9 +5119,10 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     let mut select = act.select;
     if let Some(id) = select {
         if let Some(layer) = layer_holding(app, id) {
-            let outside_range = app.doc().layer(layer).is_ok_and(|layer| {
-                layer.page_range.is_some() && !layer.applies_to(app.page_index())
-            });
+            let outside_range = app
+                .doc()
+                .layer(layer)
+                .is_ok_and(|layer| app.doc().layer_hidden_on(layer, app.page_index()));
             if outside_range && !activate_range_layer(app, layer) {
                 select = None;
             }
@@ -4916,7 +5256,7 @@ fn select_row(
     let mut unavailable = app.locked_ids();
     let index = app.page_index();
     for layer in &app.doc().master {
-        if layer.page_range.is_some() && !layer.applies_to(index) {
+        if app.doc().layer_hidden_on(layer, index) {
             for shape in &layer.shapes {
                 exclude(shape, &mut unavailable);
             }
@@ -5003,6 +5343,48 @@ pub(crate) mod tests {
         // No row clicked before: Shift selects the one row.
         select_row(&mut app, rows[4], &rows, None, true, false);
         assert_eq!(app.selection, vec![rows[4]]);
+    }
+
+    /// #4680: the "fx" mark of an object row switches its effects off and
+    /// back on; switched off they stay in its effect stack, at their
+    /// places, and with several objects selected all go in one undo step.
+    #[test]
+    fn the_fx_mark_switches_an_objects_effects_off_and_back_on() {
+        use tracedraw_core::live::Effect;
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("shape");
+        let b = app.new_shape(rect_kind()).expect("shape");
+        let blur = Effect::GaussianBlur {
+            radius: 4.0,
+            pins: Vec::new(),
+        };
+        for id in [a, b] {
+            app.run(Command::SetEffects {
+                shape: id,
+                effects: vec![blur.clone()],
+            });
+        }
+        set_object_effects_on(&mut app, a, false);
+        let s = app.doc().find_shape(a).unwrap();
+        assert!(s.effects.is_empty(), "nothing is drawn");
+        assert_eq!(s.effect_stack(), vec![(blur.clone(), false)]);
+        assert_eq!(
+            app.doc().find_shape(b).unwrap().effects.len(),
+            1,
+            "an object out of the selection keeps its own"
+        );
+        set_object_effects_on(&mut app, a, true);
+        assert_eq!(app.doc().find_shape(a).unwrap().effects, vec![blur.clone()]);
+        // Both selected: both off together, back with one undo.
+        app.select(vec![a, b]);
+        set_object_effects_on(&mut app, b, false);
+        for id in [a, b] {
+            assert!(app.doc().find_shape(id).unwrap().effects.is_empty());
+        }
+        app.undo();
+        for id in [a, b] {
+            assert_eq!(app.doc().find_shape(id).unwrap().effects, vec![blur.clone()]);
+        }
     }
 
     /// A new drawing without its desktop layer, for the tests of the
@@ -6169,6 +6551,51 @@ pub(crate) mod tests {
         assert!(app.objects_open_groups.is_empty());
     }
 
+    /// A long flat layer lays out the rows out of sight in runs (#4521):
+    /// at every scroll offset the rows in sight have the same places and
+    /// ids as when each row is laid out, and the list is as tall.
+    #[test]
+    fn long_layers_lay_out_rows_out_of_sight_in_runs() {
+        let mut app = App::headless();
+        let layer = app.doc().pages[0].layers[0].id;
+        let shapes: Vec<Shape> = (0..3500)
+            .map(|i| {
+                let mut s = Shape::new(ShapeId(10_000 + i), rect_kind());
+                s.transform = tracedraw_core::geometry::Affine::translate((i as f64 % 50.0, 0.0));
+                s
+            })
+            .collect();
+        let mut doc = app.doc().clone();
+        doc.layer_mut(layer).expect("layer").shapes = shapes;
+        app.engine.replace(doc);
+        let frame = |app: &mut App, offset: f32, skip: bool| {
+            NO_SKIP.with(|n| n.set(!skip));
+            SHOWN_ROWS.with(|r| r.borrow_mut().clear());
+            let mut height = 0.0;
+            with_ui(|ui| {
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("runs_test")
+                    .max_height(500.0)
+                    .auto_shrink([false, false])
+                    .vertical_scroll_offset(offset)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        objects(app, ui);
+                    });
+                height = out.content_size.y;
+            });
+            NO_SKIP.with(|n| n.set(false));
+            (SHOWN_ROWS.with(|r| r.borrow().clone()), height)
+        };
+        for offset in [0.0, 1234.5, 40_000.0, 75_000.0] {
+            let (each, h_each) = frame(&mut app, offset, false);
+            let (runs, h_runs) = frame(&mut app, offset, true);
+            assert!(!each.is_empty(), "rows in sight at {offset}");
+            assert_eq!(each, runs, "the same rows, places and ids at {offset}");
+            assert_eq!(h_each, h_runs, "the list as tall at {offset}");
+        }
+    }
+
     /// A collapsed layer marks that it holds the selection, a group
     /// selected in it or an object inside one of its groups (#4135).
     #[test]
@@ -6181,7 +6608,10 @@ pub(crate) mod tests {
         let g = app.selection[0];
         let layer = app.doc().pages[0].layers[0].id;
         let shapes = app.doc().pages[0].layers[0].shapes.clone();
-        let holds = |sel: &[ShapeId]| shapes.iter().any(|s| holds_selection(sel, s));
+        let holds = |sel: &[ShapeId]| {
+            let sel: std::collections::HashSet<ShapeId> = sel.iter().copied().collect();
+            shapes.iter().any(|s| holds_selection(&sel, s))
+        };
         assert!(holds(&[g]));
         assert!(holds(&[b]), "an object inside a group");
         assert!(!holds(&[]));

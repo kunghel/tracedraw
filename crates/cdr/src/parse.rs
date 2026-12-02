@@ -77,6 +77,17 @@ pub fn set_free_ram(bytes: u64) {
     FREE_RAM.store(bytes, Ordering::Relaxed);
 }
 
+/// Bytes the pictures of one file may take once decoded. `free_ram` 0
+/// means unknown (2 GiB is assumed, a small desktop). Pictures together
+/// may take 35% of free RAM, at most 1536 MiB, and at least 96 MiB, but
+/// never more than half of what is free: less free memory never gives a
+/// larger budget.
+fn bitmap_budget(free_ram: u64) -> u64 {
+    let free = if free_ram == 0 { 2 << 30 } else { free_ram };
+    let floor = (96u64 << 20).min(free / 2);
+    (free * 35 / 100).clamp(floor, 1536 << 20)
+}
+
 /// How much the file's pictures may shrink so they fit the RAM the caller
 /// saw and the 32 768 px pixmap side. 1.0 = draw as stored.
 fn plan_bitmap_scale(datas: &[&[u8]], v: u16, free_ram: u64) -> f64 {
@@ -93,15 +104,8 @@ fn plan_bitmap_scale(datas: &[&[u8]], v: u16, free_ram: u64) -> f64 {
     if px == 0 {
         return 1.0;
     }
-    // Unknown RAM: assume 2 GiB free (a small desktop).
-    let free = if free_ram >= 512 << 20 {
-        free_ram
-    } else {
-        2 << 30
-    };
-    // Pictures together may take 35% of free RAM, 96 MiB at least,
-    // 1536 MiB at most.
-    let budget = (free * 35 / 100).clamp(96 << 20, 1536 << 20);
+    let free = if free_ram == 0 { 2 << 30 } else { free_ram };
+    let budget = bitmap_budget(free_ram);
     let rgba = px.saturating_mul(4);
     let mut k = if rgba > budget {
         (budget as f64 / rgba as f64).sqrt()
@@ -309,7 +313,52 @@ const OBJ_PATH: u32 = 0x25;
 /// Each piece between the knots is the Bezier curve from
 /// (a + 4b + c) / 6 to (b + 4c + d) / 6 with its handles at a third and
 /// two thirds of the way from b to c.
+#[cfg(test)]
 fn b_spline_path(points: &[Point], closed: bool) -> BezPath {
+    b_spline_path_with_cusps(points, &[], closed)
+}
+
+/// The B-spline of [`plain_b_spline`] with the points `cusps` marks (by index) as cusp
+/// nodes (#4825): the curve passes through each of them, with a corner
+/// there, each stretch between two of them an open B-spline from the one
+/// to the other.
+fn b_spline_path_with_cusps(points: &[Point], cusps: &[bool], closed: bool) -> BezPath {
+    let n = points.len();
+    let is_cusp = |i: usize| cusps.get(i).copied().unwrap_or(false);
+    let inner: Vec<usize> = (0..n)
+        .filter(|i| is_cusp(*i) && (closed || (*i > 0 && *i + 1 < n)))
+        .collect();
+    if n < 3 || inner.is_empty() {
+        return plain_b_spline(points, closed);
+    }
+    // The stretches from cusp to cusp (from the ends of an open one).
+    let mut stops: Vec<usize> = Vec::new();
+    if closed {
+        stops.extend(inner.iter().copied());
+        stops.push(inner[0] + n);
+    } else {
+        stops.push(0);
+        stops.extend(inner.iter().copied());
+        stops.push(n - 1);
+    }
+    let mut path = BezPath::new();
+    for w in stops.windows(2) {
+        let run: Vec<Point> = (w[0]..=w[1]).map(|i| points[i % n]).collect();
+        let part = plain_b_spline(&run, false);
+        // Each stretch starts where the one before ended: its move is
+        // left out but for the first.
+        let skip = usize::from(!path.elements().is_empty());
+        for el in part.elements().iter().skip(skip) {
+            path.push(*el);
+        }
+    }
+    if closed {
+        path.close_path();
+    }
+    path
+}
+
+fn plain_b_spline(points: &[Point], closed: bool) -> BezPath {
     let mut path = BezPath::new();
     let n = points.len();
     if n < 3 {
@@ -621,6 +670,14 @@ struct Ctx<'a> {
     embedded_packages: HashMap<String, String>,
     /// The `.tdraw` drawings packages wrap whole, by storage name.
     embedded_package_files: HashMap<String, Vec<u8>>,
+    /// Every package's file, by storage name: an embedded file kept in
+    /// the drawing, opened with its own program on a double click
+    /// (#4491).
+    embedded_any_files: HashMap<String, Vec<u8>>,
+    /// The package (file name, storage name) of the object being read.
+    pending_package: Option<(String, String)>,
+    /// The embedded files of the objects read, by their shape.
+    embedded_files: Vec<tracedraw_core::EmbeddedFile>,
     /// The object just read drew a metafile: its objects need ids from
     /// the document's source.
     pending_renumber: bool,
@@ -768,6 +825,9 @@ impl<'a> Ctx<'a> {
             embedded_metafiles: HashMap::new(),
             embedded_packages: HashMap::new(),
             embedded_package_files: HashMap::new(),
+            embedded_any_files: HashMap::new(),
+            pending_package: None,
+            embedded_files: Vec::new(),
             pending_renumber: false,
             pattern_tiles: HashMap::new(),
             vector_patterns: HashMap::new(),
@@ -938,6 +998,8 @@ pub(crate) fn parse_document_kept_data(
                 label.to_ascii_lowercase().ends_with(".tdraw")
             });
             ctx.embedded_package_files.extend(drawings);
+            let files = crate::ole::embedded_package_files(ctx.data(c), |_| true);
+            ctx.embedded_any_files.extend(files);
         }
     });
     ctx.read_bitmaps(&bitmaps);
@@ -1308,6 +1370,7 @@ pub(crate) fn parse_document_kept_data(
         ));
     }
     doc.symbols.extend(std::mem::take(&mut ctx.symbols));
+    doc.metadata.embedded_files = std::mem::take(&mut ctx.embedded_files);
     ctx.report.pages = doc.pages.len();
     ctx.report.layers = doc.pages.iter().map(|p| p.layers.len()).sum();
     ctx.report.shapes = doc
@@ -3421,8 +3484,10 @@ impl<'a> Ctx<'a> {
     ///   (the B-spline tool, #2723): the shape is the smooth uniform cubic
     ///   B-spline they steer, inside the polygon through them, not that
     ///   polygon. Seen too as the outlines of clip frames, closed outlines
-    ///   of some hundred points close together. The u32 a point is not
-    ///   read.
+    ///   of some hundred points close together. The u32 a point is taken
+    ///   as its node's kind, 1 a cusp node the curve passes through
+    ///   (#4825, assumed: the reporter's picture shows a cusp node of a
+    ///   B-spline opening as a smooth one; no file).
     fn read_connector(&mut self, oc: &Chunk) -> Option<ShapeKind> {
         let mut found = None;
         oc.walk(&mut |c, _| {
@@ -3444,7 +3509,8 @@ impl<'a> Ctx<'a> {
                 }
                 points.push(p);
             }
-            let path = b_spline_path(&points, closed);
+            let cusps: Vec<bool> = (0..n).map(|_| r.u32() == Some(1)).collect();
+            let path = b_spline_path_with_cusps(&points, &cusps, closed);
             return Some(ShapeKind::Path { path, closed });
         }
         let mut r = self.reader_at(d, 8);
@@ -3877,6 +3943,7 @@ impl<'a> Ctx<'a> {
                     self.report.warn(format!(
                         "embedded file \"{label}\" has no picture; shown as a box"
                     ));
+                    self.pending_package = Some((label.clone(), name.to_string()));
                     self.pending_renumber = true;
                     return Some(ShapeKind::Group { children: vec![b] });
                 }
@@ -5340,6 +5407,14 @@ impl<'a> Ctx<'a> {
             };
         }
         shape.fill = fill;
+        // Version 16+: a fountain's colours with their own transparency
+        // (#3866): the alphas are in the style string only.
+        if let (Fill::Fountain(f), Some(alphas)) = (
+            &mut shape.fill,
+            style_string.as_deref().and_then(text::object_fill_stop_opacity),
+        ) {
+            apply_stop_opacity(f, &alphas);
+        }
         shape.stroke = stroke;
         // A drawn embedded object's objects carry their own colours.
         if matches!(shape.kind, ShapeKind::Group { .. }) {
@@ -5708,6 +5783,17 @@ impl<'a> Ctx<'a> {
                         let visible = shape.visible && !self.shape_hidden(c);
                         if std::mem::take(&mut self.pending_renumber) {
                             renumber(&mut shape, ids);
+                        }
+                        // A wrapped file: kept with its object, to open
+                        // with its own program (#4491).
+                        if let Some((label, name)) = self.pending_package.take() {
+                            if let Some(bytes) = self.embedded_any_files.get(&name) {
+                                self.embedded_files.push(tracedraw_core::EmbeddedFile {
+                                    shape: shape.id,
+                                    name: label,
+                                    data: bytes.clone().into(),
+                                });
+                            }
                         }
                         if std::mem::take(&mut self.pending_cmyk) {
                             shape.cmyk_bitmap = true;
@@ -6176,13 +6262,43 @@ impl<'a> Ctx<'a> {
         let body = self.lens_body(d, arg)?;
         match body.get(5).copied()? {
             3 => Some(tracedraw_core::live::Lens::Invert),
+            // A tinted grayscale lens (#4252: the reporter's version 22
+            // file, a green rectangle over a black and white drawing that
+            // shows it in shades of that green): its colour in the first
+            // slot.
+            5 => match self.lens_colour(body) {
+                Some(color) => Some(tracedraw_core::live::Lens::TintedGrayscale { color }),
+                None => {
+                    self.report
+                        .warn("tinted grayscale lens without its colour; drawn without its lens");
+                    None
+                }
+            },
             other => {
+                log::debug!("lens type {other}: {body:02x?}");
                 self.report.warn(format!(
                     "lens type {other} not read; drawn without its lens"
                 ));
                 None
             }
         }
+    }
+
+    /// The first colour slot of a lens record: after the type, two bytes
+    /// and the slot's head (1, then its length 12 as a u32), a colour
+    /// record of 12 bytes.
+    fn lens_colour(&mut self, body: &'a [u8]) -> Option<Color> {
+        let head = [1u8, 12, 0, 0, 0];
+        let at = body
+            .get(6..)?
+            .windows(head.len())
+            .take(4)
+            .position(|w| w == head)?
+            + 6
+            + head.len();
+        body.get(at..at + 12)?;
+        let mut r = self.reader_at(body, at);
+        self.read_color(&mut r)
     }
 
     /// Whether the transparency argument holds a lens (of any type).
@@ -6542,6 +6658,7 @@ impl<'a> Ctx<'a> {
         match kind_code {
             // Rectangle: width, height from (0,0), then corner radii.
             OBJ_RECT => {
+                let mut corner_kind = None;
                 let (w, h, radii) = if v < 15 {
                     let w = r.coord()?;
                     let h = r.coord()?;
@@ -6579,18 +6696,37 @@ impl<'a> Ctx<'a> {
                     r.skip(7);
                     let half = w.abs().min(h.abs()) / 2.0;
                     // Each radius is followed by 16 bytes of corner data
-                    // (corner type and unknown fields) except the last.
+                    // except the last (which has its first 4 at least):
+                    // the corner's kind as a 32-bit number, then fields
+                    // not read. The kind: 0 round, 1 scalloped, 2
+                    // chamfered, as a version 21 file of three equal
+                    // rectangles shows next to the PDF the program saved
+                    // of it (#4752).
                     let mut radii = Vec::new();
                     let mut lengths = Vec::new();
+                    let mut kinds = Vec::new();
                     for gap in [16usize, 16, 16, 0] {
                         let Some(raw) = r.f64() else { break };
+                        let kind = if r.remaining() >= 4 { r.u32() } else { None };
                         if raw.is_finite() {
                             let length = raw > RADIUS_LENGTH_FROM;
                             radii.push(if length { raw * UNIT_MM } else { raw * half });
                             lengths.push(if length { 1.0 } else { 0.0 });
+                            kinds.push(kind.unwrap_or(0));
                         }
-                        r.skip(gap);
+                        r.skip(gap.saturating_sub(4));
                     }
+                    // One kind for the rectangle: that of its first
+                    // corner with a size.
+                    corner_kind = radii
+                        .iter()
+                        .zip(&kinds)
+                        .find(|(r, _)| **r > 1e-9)
+                        .and_then(|(_, k)| match k {
+                            1 => Some(tracedraw_core::CornerKind::Scallop),
+                            2 => Some(tracedraw_core::CornerKind::Chamfer),
+                            _ => None,
+                        });
                     // A length is the corner's size on the page: a
                     // rectangle the file scales keeps it (#4126).
                     if lengths.contains(&1.0) {
@@ -6605,10 +6741,11 @@ impl<'a> Ctx<'a> {
                     0.0_f64.max(w),
                     0.0_f64.max(h),
                 );
-                Some(ShapeKind::rect_with_corners(
-                    rect,
-                    file_corners(&radii, w, h),
-                ))
+                let mut corners = file_corners(&radii, w, h);
+                if let Some(kind) = corner_kind {
+                    corners.kind = kind;
+                }
+                Some(ShapeKind::rect_with_corners(rect, corners))
             }
             // Ellipse: width, height, start/end angle, pie flag.
             OBJ_ELLIPSE => {
@@ -7162,12 +7299,16 @@ fn decode_bitmap(
         let planes = encode_gray_png(width, height.saturating_mul(4), &planes);
         tracedraw_core::picture_inks::PictureInks::cmyk(&png, planes.into())
     });
+    let png: tracedraw_core::SharedBytes = png.into();
+    // The first draw takes these pixels instead of inflating the PNG
+    // just written from them (#4292).
+    tracedraw_core::bytes::offer_pixels(&png, out_w, out_h, rgba);
     Some(Ok((
         image_id,
         BitmapDef {
             width_px: out_w,
             height_px: out_h,
-            png: png.into(),
+            png,
             cmyk,
             inks,
             mono: (bpp == 1).then(|| {
@@ -7747,6 +7888,32 @@ fn nearest_on(b: &tracedraw_core::document::Baseline, p: Point) -> Option<(f64, 
     best
 }
 
+/// A fitted text's transform without stretch or slant (#4818): the
+/// letters follow the curve on the page at the height the transform
+/// gives them, upright to the baseline, not stretched sideways with the
+/// curve. Rotation, mirroring and the place are kept; the scale is the
+/// one the transform gives the letters' height.
+fn upright(m: Affine) -> Affine {
+    let [a, b, c, d, e, f] = m.as_coeffs();
+    let height = c.hypot(d);
+    let similar = (a - d).abs() < 1e-6 * height.max(1.0) && (b + c).abs() < 1e-6 * height.max(1.0)
+        || (a + d).abs() < 1e-6 * height.max(1.0) && (b - c).abs() < 1e-6 * height.max(1.0);
+    if similar || !height.is_finite() || height < 1e-12 || a.hypot(b) < 1e-12 {
+        return m;
+    }
+    let angle = b.atan2(a);
+    let flip = if a * d - b * c < 0.0 { -1.0 } else { 1.0 };
+    let (sn, cs) = angle.sin_cos();
+    Affine::new([
+        height * cs,
+        height * sn,
+        -flip * height * sn,
+        flip * height * cs,
+        e,
+        f,
+    ])
+}
+
 /// Place text `t` on `curve` centred at the anchor's target, its letters
 /// standing away from the curve's middle: a version 12 disc label's line
 /// along the bottom of its circle has its box reach a capital's height
@@ -7765,6 +7932,7 @@ fn fit_text_at(t: &mut Shape, curve: &Shape, anchor: Anchor) -> bool {
     if !det.is_finite() || det.abs() < 1e-12 {
         return false;
     }
+    t.transform = upright(t.transform);
     let to_local = Affine::translate(-origin.to_vec2()) * t.transform.inverse();
     let path = to_local * text_path_of(curve);
     let target = to_local * anchor.target;
@@ -7823,6 +7991,8 @@ fn fit_text(t: &mut Shape, curve: &Shape, fitted: &OnPathText) -> bool {
     if !det.is_finite() || det.abs() < 1e-12 {
         return false;
     }
+    t.transform = upright(t.transform);
+    let det = t.transform.determinant();
     let to_local = Affine::translate(-origin.to_vec2()) * t.transform.inverse();
     let on_page = text_path_of(curve);
     let from_start = text_starts_at_offset(on_page.clone(), fitted);
@@ -8108,6 +8278,32 @@ fn radial_frame(d: &[u8]) -> Option<tracedraw_core::style::FountainHandles> {
         end: Point::new(start.x + xa, start.y + xb),
         skew: Point::new(start.x + ya, start.y + yb),
     })
+}
+
+/// Gives each stop of `f` the opacity `alphas` (position from the first
+/// colour, opacity; in order of position) has there, run straight between
+/// its entries. Radial and square fountains list their stops from the
+/// edge (`mirror_centred_stops`), the style string from the first colour.
+fn apply_stop_opacity(f: &mut Fountain, alphas: &[(f64, f32)]) {
+    let flipped = matches!(f.kind, FountainKind::Radial | FountainKind::Square);
+    let at = |p: f64| -> f32 {
+        let p = if flipped { 1.0 - p } else { p };
+        let Some(first) = alphas.first() else { return 1.0 };
+        if p <= first.0 {
+            return first.1;
+        }
+        for w in alphas.windows(2) {
+            let ((p0, a0), (p1, a1)) = (w[0], w[1]);
+            if p <= p1 {
+                let t = if p1 > p0 { (p - p0) / (p1 - p0) } else { 1.0 };
+                return a0 + (a1 - a0) * t as f32;
+            }
+        }
+        alphas.last().map_or(1.0, |l| l.1)
+    };
+    for s in &mut f.stops {
+        s.opacity = at(s.pos).clamp(0.0, 1.0);
+    }
 }
 
 /// The run of a version 16+ linear fill from the tail after its stops
@@ -9233,6 +9429,25 @@ fn grey_mask(f: &tracedraw_core::Fountain) -> Fill {
 pub(crate) mod tests {
     use super::*;
 
+    /// #4899: a known low reading of free RAM is used as it is (only 0
+    /// means unknown), and less free RAM never gives a larger budget.
+    #[test]
+    fn bitmap_budget_never_grows_when_free_ram_drops() {
+        const MIB: u64 = 1 << 20;
+        let b = |m: u64| bitmap_budget(m * MIB);
+        assert_eq!(bitmap_budget(0), (2u64 << 30) * 35 / 100);
+        assert_eq!(b(512), 512 * MIB * 35 / 100);
+        assert!(b(511) <= b(512), "{} > {}", b(511), b(512));
+        assert_eq!(b(100), 50 * MIB);
+        assert!(b(100) <= 100 * MIB / 2);
+        let mut last = 0;
+        for m in (1..=8192).step_by(7) {
+            assert!(b(m) >= last, "budget fell at {m} MiB");
+            last = b(m);
+        }
+        assert_eq!(b(64 * 1024), 1536 * MIB);
+    }
+
     /// A version 16+ radial fountain of 1.0 by 1.0 runs from the centre
     /// to the object's edges, its half axes on the box's half sides, as
     /// the radial transparency of #3805 is drawn (it faded out at the
@@ -10278,6 +10493,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// #3866: the style string's alphas run along the stops by position;
+    /// a radial fountain's stops count from its edge.
+    #[test]
+    fn fountain_stops_take_the_style_string_transparency() {
+        let black = Color::BLACK;
+        let mut f = Fountain {
+            kind: FountainKind::Linear,
+            stops: vec![Stop::new(0.0, black), Stop::new(0.5, black), Stop::new(1.0, black)],
+            ..Default::default()
+        };
+        apply_stop_opacity(&mut f, &[(0.0, 1.0), (1.0, 0.0)]);
+        let got: Vec<f32> = f.stops.iter().map(|s| s.opacity).collect();
+        assert_eq!(got, vec![1.0, 0.5, 0.0]);
+        f.kind = FountainKind::Radial;
+        apply_stop_opacity(&mut f, &[(0.0, 1.0), (1.0, 0.0)]);
+        let got: Vec<f32> = f.stops.iter().map(|s| s.opacity).collect();
+        assert_eq!(got, vec![0.0, 0.5, 1.0]);
+    }
+
     /// The mid point of a two-colour linear fountain fill is where its
     /// colours are mixed half and half, in percent of the way from the
     /// first (#1257): the reporter's page 4 (mid point 9) turns from its
@@ -11047,6 +11281,40 @@ pub(crate) mod tests {
         // 20000 units are 2 mm, not 20000 times half the side (a capsule).
         assert!((read(15, 20000.0) - 2.0).abs() < 1e-9);
         assert!((read(22, 20000.0) - 2.0).abs() < 1e-9);
+    }
+
+    /// #4752: the number after each corner's radius is its kind, 0 round,
+    /// 1 scalloped, 2 chamfered (a version 21 file of three rectangles
+    /// alike but for it, drawn so in the PDF of it); they opened round.
+    #[test]
+    fn rectangle_corner_kinds_are_read() {
+        use tracedraw_core::CornerKind;
+        let read = |kind: u32| {
+            let mut c = f64s(&[254000.0, 127000.0]);
+            c.extend_from_slice(&f64s(&[1.0, 1.0]));
+            c.extend_from_slice(&[0, 0, 0, 0, 0x3b, 0x02, 0, 0]);
+            for _ in 0..4 {
+                c.extend_from_slice(&f64s(&[0.4]));
+                c.extend_from_slice(&u32s(&[kind, 0x23b, 0, 0x23b]));
+            }
+            let obj = list(
+                b"obj ",
+                &chunk(b"loda", &loda(OBJ_RECT, &[(ARG_COORDS, c)])),
+            );
+            let body = [
+                chunk(b"mcfg", &mcfg(21, 2_540_000, 2_540_000)),
+                list(b"page", &list(b"layr", &obj)),
+            ]
+            .concat();
+            let (doc, _) = parse(&riff(b"CDRL", &body), 21);
+            let s = first_shape(&doc).clone();
+            let c = s.page_corners().expect("a rectangle");
+            assert!(c.radii.iter().all(|r| (r - 2.54).abs() < 1e-9), "{c:?}");
+            c.kind
+        };
+        assert_eq!(read(0), CornerKind::Round);
+        assert_eq!(read(1), CornerKind::Scallop);
+        assert_eq!(read(2), CornerKind::Chamfer);
     }
 
     /// An object the file has paragraph text wrap round (arguments 13001
@@ -16102,6 +16370,22 @@ pub(crate) mod tests {
         assert_eq!(s.opacity, 1.0);
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
+        // Type 5, a tinted grayscale lens (#4252), its colour in the first
+        // slot: CMYK 255 (model 3) 100 % cyan and yellow, a green.
+        let mut tint = vec![1u8, 1, 0, 0, 0, 5, 0, 0];
+        tint.extend_from_slice(&[1, 12, 0, 0, 0, 3, 0, 5, 0, 0, 0, 0, 0, 255, 0, 255, 0]);
+        tint.resize(126, 0);
+        let (doc, rep) = rect_with_transparency_record(&tint);
+        assert_eq!(rep.shapes, 1, "{:?}", rep.warnings);
+        let s = first_shape(&doc);
+        let [Effect::Lens(Lens::TintedGrayscale { color })] = s.effects.as_slice() else {
+            panic!("{:?}", s.effects);
+        };
+        let [r, g, b] = color.to_rgb8();
+        assert!(r < 80 && g > 120 && b < 120, "{color:?}");
+        assert_eq!(s.opacity, 1.0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
         // Another lens type: reported, the object read as before.
         lens[5] = 7;
         let (doc, rep) = rect_with_transparency_record(&lens);
@@ -16956,6 +17240,75 @@ pub(crate) mod tests {
         assert!(anchored_path_for_text(&shapes, &curves, &far, cap).is_none());
     }
 
+    /// #4818: a text stretched sideways and fitted to a circle keeps its
+    /// letters upright at their height; the circle stays the circle on
+    /// the page, not one squeezed through the stretch.
+    #[test]
+    fn a_stretched_fitted_text_follows_the_curve_unstretched() {
+        use tracedraw_core::document::{ParagraphStyle, TextSpan};
+        use tracedraw_core::geometry::Shape as _;
+        use tracedraw_core::ShapeId;
+        let circle = Shape::new(
+            ShapeId(1),
+            ShapeKind::Ellipse {
+                rect: Rect::new(200.0, 200.0, 400.0, 400.0),
+                arc: None,
+            },
+        );
+        let mut t = Shape::new(
+            ShapeId(2),
+            ShapeKind::Text {
+                spans: vec![TextSpan::new("ALONG THE TOP", "Arial", 40.0)],
+                origin: Point::ZERO,
+                frame: None,
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            },
+        );
+        t.transform = Affine::new([1.5, 0.0, 0.0, 1.0, -100.0, 380.0]);
+        let fitted = OnPathText {
+            settings: Some(text::PathSettings {
+                placement: 4,
+                offset: 0,
+                distance: 0,
+                mirror_h: false,
+                mirror_v: false,
+            }),
+            page_box: None,
+        };
+        assert!(fit_text(&mut t, &circle, &fitted));
+        let [a, b, c, d, e, f] = t.transform.as_coeffs();
+        assert!((a - 1.0).abs() < 1e-9 && (d - 1.0).abs() < 1e-9, "{:?}", t.transform);
+        assert!(b.abs() < 1e-9 && c.abs() < 1e-9, "{:?}", t.transform);
+        assert!((e + 100.0).abs() < 1e-9 && (f - 380.0).abs() < 1e-9);
+        let ShapeKind::Text {
+            on_path: Some(tp), ..
+        } = &t.kind
+        else {
+            panic!("{:?}", t.kind);
+        };
+        let on_page = (t.transform * tp.path.clone()).bounding_box();
+        for (got, want) in [
+            (on_page.x0, 200.0),
+            (on_page.y0, 200.0),
+            (on_page.x1, 400.0),
+            (on_page.y1, 400.0),
+        ] {
+            assert!((got - want).abs() < 1e-6, "{on_page:?}");
+        }
+        // An unstretched text keeps its transform as it was.
+        let turned = Affine::rotate(0.3).then_scale(2.0).then_translate((5.0, 7.0).into());
+        assert_eq!(upright(turned), turned);
+        let mirrored = Affine::new([-2.0, 0.0, 0.0, 2.0, 1.0, 1.0]);
+        assert_eq!(upright(mirrored), mirrored);
+        // A slanted one loses the slant and keeps its height and turn.
+        let slanted = upright(Affine::new([1.0, 0.0, 0.5, 2.0, 0.0, 0.0]));
+        let [a, b, c, d, _, _] = slanted.as_coeffs();
+        assert!((c.hypot(d) - 0.5f64.hypot(2.0)).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9);
+        assert!((a - d).abs() < 1e-9);
+    }
+
     /// Symbols (#2177), as a version 15 file holds them (the test writes
     /// version 14, whose rectangles are simpler): the definition a
     /// group of `LIST sytr` (named in argument 19201), the symbol table
@@ -17453,7 +17806,7 @@ pub(crate) mod tests {
         let mut ppdt = 4u16.to_le_bytes().to_vec();
         ppdt.extend_from_slice(&u32s(&[1]));
         ppdt.extend_from_slice(&i32s(&[0, 0, 254_000, 0, 254_000, 127_000, 0, 127_000]));
-        ppdt.extend_from_slice(&u32s(&[1, 0, 1, 0]));
+        ppdt.extend_from_slice(&u32s(&[0, 0, 0, 0]));
         let obj = list(
             b"obj ",
             &[
@@ -17494,6 +17847,45 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #4825: a point whose u32 is 1 is a cusp node: the curve passes
+    /// through it with a corner; the others steer it smoothly.
+    #[test]
+    fn b_spline_cusp_nodes_are_passed_through() {
+        use tracedraw_core::geometry::PathEl;
+        let pts = [
+            Point::new(0.0, 0.0),
+            Point::new(20.0, 0.0),
+            Point::new(20.0, 10.0),
+            Point::new(0.0, 10.0),
+        ];
+        let ends = |path: &BezPath| -> Vec<Point> {
+            path.elements()
+                .iter()
+                .filter_map(|e| match e {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::CurveTo(_, _, p) => Some(*p),
+                    _ => None,
+                })
+                .collect()
+        };
+        let smooth = b_spline_path_with_cusps(&pts, &[false; 4], true);
+        assert!(!ends(&smooth).contains(&pts[1]));
+        let cusp = b_spline_path_with_cusps(&pts, &[false, true, false, false], true);
+        let e = ends(&cusp);
+        assert!(e.contains(&pts[1]), "{e:?}");
+        assert!(!e.contains(&pts[2]));
+        assert!(matches!(cusp.elements().last(), Some(PathEl::ClosePath)));
+        assert_eq!(
+            cusp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(),
+            1
+        );
+        // Open: a cusp between the ends.
+        let open = b_spline_path_with_cusps(&pts, &[false, false, true, false], false);
+        let e = ends(&open);
+        assert_eq!(e.first(), Some(&pts[0]));
+        assert_eq!(e.last(), Some(&pts[3]));
+        assert!(e.contains(&pts[2]));
     }
 
     /// An open B-spline starts at its first point and ends at its last,
@@ -17648,7 +18040,7 @@ pub(crate) mod tests {
         );
         let ole = crate::ole::tests::compound_named(
             "\u{1}Ole10Native",
-            &crate::ole::tests::package("New.crv3d"),
+            &crate::ole::tests::package_with("New.crv3d", b"the file itself"),
         );
         let body = [
             chunk(b"mcfg", &mcfg(12, 2_540_000, 2_540_000)),
@@ -17667,6 +18059,11 @@ pub(crate) mod tests {
         assert!((rect.width() - 20.0).abs() < 1e-9 && (rect.height() - 10.0).abs() < 1e-9);
         assert_eq!(children[0].name.as_deref(), Some("New.crv3d"));
         assert!(rep.warnings.iter().any(|w| w.contains("New.crv3d")));
+        // #4491: the file is kept with the object, to open with its own
+        // program.
+        let f = doc.metadata.embedded_file(first_shape(&doc).id).expect("kept");
+        assert_eq!(f.name, "New.crv3d");
+        assert_eq!(&f.data[..], b"the file itself");
     }
 
     #[test]

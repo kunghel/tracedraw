@@ -327,6 +327,9 @@ pub struct Settings {
     /// widths and opacity may be, 0 to 100 %.
     pub similar_tolerance: u32,
     pub language: String,
+    /// The Palette Generator's gallery of saved palettes (#4564).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_palettes: Vec<crate::palette_gen::SavedPalette>,
     pub recent_files: Vec<PathBuf>,
     /// Options > General: how many documents the recent list keeps, 1 to
     /// `RECENT_DOCUMENTS_MAX` (#4608); the Welcome Screen shows them all,
@@ -373,6 +376,16 @@ pub struct Settings {
     /// Ctrl+Arrow distance (micro nudge), mm.
     #[serde(default = "default_micro_nudge")]
     pub micro_nudge_mm: f64,
+    /// How much wider and longer the font list was dragged, points (#4791).
+    pub font_list_grow: [f32; 2],
+    /// The font list shows the selected text in each font instead of the
+    /// family names (#4791).
+    pub font_list_show_text: bool,
+    /// The Objects panel lists a layer collapsed the first time it shows
+    /// it (#4640).
+    pub objects_layers_start_collapsed: bool,
+    /// Nudge distances kept in the list beside the Nudge field, mm (#4797).
+    pub nudge_presets_mm: Vec<f64>,
     pub duplicate_offset_mm: [f64; 2],
     pub default_dpi: f64,
     pub snap: SnapPrefs,
@@ -670,6 +683,10 @@ pub struct Settings {
     /// of what it holds, past its edge too (#3804). Off hides them.
     #[serde(default = "default_true")]
     pub clip_contents_outline: bool,
+    /// Options > Display: a drag near the window's edge scrolls the view
+    /// (#2051). Off keeps the view still (#4479).
+    #[serde(default = "default_true")]
+    pub auto_pan: bool,
     /// Options > Display: Shift, Ctrl, Alt and Delete on the drawing,
     /// where there is a touch screen (#1996).
     #[serde(default = "default_true")]
@@ -754,6 +771,11 @@ pub struct Settings {
     /// by default).
     #[serde(default = "default_true")]
     pub treat_all_filled: bool,
+    /// Options > Tools > Pick: text is picked only on its letters, not
+    /// anywhere in its box, so objects seen through the letters' holes
+    /// and gaps can be clicked (#4956). Off by default.
+    #[serde(default)]
+    pub text_on_letters: bool,
     /// Options > TraceDraw > Edit: how visible the objects outside the
     /// one in focus stay, in percent.
     #[serde(default = "default_focus_visibility")]
@@ -1177,6 +1199,15 @@ pub struct Settings {
     /// seen on the drawing instead of in Before and After panes (#2799).
     #[serde(default)]
     pub fx_settings_only: bool,
+    /// Gaussian Blur's window shows the Before and After panes like the
+    /// other effects: its Values only box unticked (#4484). Off, it opens
+    /// small with its value alone (#4091).
+    #[serde(default)]
+    pub fx_blur_previews: bool,
+    /// Image > Resample's last settings, its next opening starts from
+    /// (#4184); none: the first defaults.
+    #[serde(default)]
+    pub resample_last: Option<ResampleLast>,
     /// A bitmap effect's settings open in the Effects docker beside the
     /// drawing, the effect seen on the drawing, instead of in a dialog
     /// (#4253). Off: the dialog, as before.
@@ -1316,7 +1347,7 @@ fn default_desktop() -> [u8; 3] {
 }
 
 /// How many one-time upgrades `Settings::upgrade` knows.
-const UPGRADES: u32 = 10;
+const UPGRADES: u32 = 11;
 
 fn default_outline_units() -> String {
     "pt".into()
@@ -2295,6 +2326,9 @@ pub struct ToolPrefs {
     pub builder_grid: bool,
     pub builder_page: bool,
     pub builder_leftovers: bool,
+    /// The Shape Builder's Segments only (#4746).
+    #[serde(default)]
+    pub builder_segments: bool,
     pub complex_points: u32,
     pub complex_sharpness: u32,
     pub rect_corners: tracedraw_core::Corners,
@@ -2450,6 +2484,7 @@ impl Default for ToolPrefs {
             builder_grid: false,
             builder_page: false,
             builder_leftovers: false,
+            builder_segments: false,
             complex_points: 9,
             complex_sharpness: 2,
             rect_corners: tracedraw_core::Corners::tool_default(),
@@ -2804,6 +2839,7 @@ impl Default for Settings {
             macros_keep_going: true,
             similar_tolerance: 10,
             language: String::new(),
+            saved_palettes: Vec::new(),
             recent_files: Vec::new(),
             recent_documents: default_recent_documents(),
             workspace: "default".into(),
@@ -2821,6 +2857,10 @@ impl Default for Settings {
             units: "mm".into(),
             nudge_mm: 2.54,
             super_nudge_mm: default_super_nudge(),
+            nudge_presets_mm: Vec::new(),
+            objects_layers_start_collapsed: false,
+            font_list_grow: [0.0, 0.0],
+            font_list_show_text: false,
             micro_nudge_mm: default_micro_nudge(),
             // In place: the next Duplicate repeats what is done to the
             // copy (#1494).
@@ -2866,6 +2906,7 @@ impl Default for Settings {
             live_transform_preview: false,
             transform_outline_over_objects: true,
             clip_contents_outline: true,
+            auto_pan: true,
             touch_keys: true,
             touch_selection_bar: true,
             selection_bar_mouse: false,
@@ -2888,6 +2929,7 @@ impl Default for Settings {
             text_increment_pt: default_text_increment(),
             default_tab_mm: default_tab_spacing(),
             treat_all_filled: true,
+            text_on_letters: false,
             focus_visibility: default_focus_visibility(),
             focus_double_click: true,
             comment_author: String::new(),
@@ -2915,7 +2957,8 @@ impl Default for Settings {
             wheel_zoom_centers: false,
             ctrl_wheel_zooms: false,
             smooth_zoom: true,
-            same_view_on_every_page: false,
+            // Going to another page keeps the view (#4878, #4538).
+            same_view_on_every_page: true,
             light_zoom: false,
             benchmarks: Vec::new(),
             benchmark_resume: None,
@@ -3035,6 +3078,8 @@ impl Default for Settings {
             outline_presets: Vec::new(),
             fx_presets: Vec::new(),
             fx_settings_only: false,
+            fx_blur_previews: false,
+            resample_last: None,
             fx_in_panel: false,
             shaping_live: false,
             object_apps: Vec::new(),
@@ -3109,6 +3154,7 @@ impl Settings {
     /// folders and the window's size.
     pub fn reset_keeping_history(&self) -> Settings {
         Settings {
+            saved_palettes: self.saved_palettes.clone(),
             recent_files: self.recent_files.clone(),
             last_dir: self.last_dir.clone(),
             pattern_folder: self.pattern_folder.clone(),
@@ -3218,6 +3264,12 @@ impl Settings {
                     c.clear();
                 }
             }
+        }
+        // Same view on every page came on for new preferences (#4878,
+        // #4538: going to another page should keep the view). On once;
+        // switched off afterwards it stays off.
+        if self.upgrades < 11 {
+            self.same_view_on_every_page = true;
         }
         self.upgrades = self.upgrades.max(UPGRADES);
         self.migrate_ai();
@@ -4599,4 +4651,18 @@ mod context_menu_preference_tests {
         assert!(prefs.is_default());
         assert_eq!(serde_json::to_string(&prefs).expect("preferences"), "{}");
     }
+}
+
+/// Image > Resample's settings kept for its next opening (#4184): the
+/// method and the file format by their place in their lists, the JPEG
+/// quality, the target size, whether the aspect is kept, and the paper
+/// last fitted to (mm), if any.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResampleLast {
+    pub method: u8,
+    pub format: u8,
+    pub quality: u8,
+    pub target_kb: f64,
+    pub keep_aspect: bool,
+    pub paper: Option<(f64, f64)>,
 }

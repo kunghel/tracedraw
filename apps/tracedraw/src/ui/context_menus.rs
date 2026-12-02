@@ -219,6 +219,7 @@ macro_rules! object_items {
             "menu.object.add_dimensions_each",
             "context.dimension_label_text",
             "menu.object.symbol_edit",
+            "menu.object.symbol_revert",
             "context.internet_links",
             "docker.hyperlink",
             "docker.object_styles",
@@ -295,6 +296,7 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "menu.file.import",
             "menu.layout.insert_page",
             "menu.layout.rename_page",
+            "pages.master_menu",
             "menu.layout.page_size",
             "menu.layout.page_background",
             "menu.view.zoom_to_page",
@@ -498,6 +500,9 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "docker.collapse_layers",
+            "docker.expand_layers",
+            "docker.layers_start_collapsed",
             "docker.delete_layer",
         ],
     },
@@ -645,6 +650,8 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
         key: "context_menu.font",
         items: &[
             "font_manager.install",
+            "font_manager.install_user",
+            "font_manager.install_all_users",
             "font_manager.uninstall",
             "font_manager.use_in_drawing",
             "font_manager.remove_favorite",
@@ -671,7 +678,7 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
     MenuDefinition {
         id: "shelf",
         key: "context_menu.shelf",
-        items: &["shelf.place", "shelf.rename", "shelf.move_to_folder", "shelf.no_folder", "shelf.remove"],
+        items: &["shelf.place", "shelf.place_original", "shelf.rename", "shelf.move_to_folder", "shelf.no_folder", "shelf.remove"],
     },
     MenuDefinition {
         id: "my_shapes",

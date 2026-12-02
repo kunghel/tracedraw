@@ -175,6 +175,18 @@ fn view(room: f32) -> f32 {
     (room - 2.0 * BUTTON).max(1.0)
 }
 
+/// The slide of a long bar at its start: by the width of the « button,
+/// which shows only once the bar is slid further, so the first item
+/// begins where it does on a bar that fits (in the «'s place) and stays
+/// put when the tool changes to one with a longer bar (#4759). Sliding
+/// from there moves the items with the finger or wheel, with no jump.
+pub const START: f32 = BUTTON;
+
+/// The slide "«" gives: `previous_offset`, no further back than the start.
+pub fn back_offset(items: &[(f32, f32)], room: f32, offset: f32) -> f32 {
+    previous_offset(items, room, offset).max(START)
+}
+
 /// The largest slide: the bar's end just inside the room.
 pub fn max_offset(content: f32, room: f32) -> f32 {
     if content <= room + 0.5 {
@@ -688,9 +700,20 @@ fn strip(
     let along = |v: Vec2| if horizontal { v.x } else { v.y };
     let room = along(full.size()).max(0.0);
     let long = st.content > room + 0.5;
-    st.offset = st.offset.clamp(0.0, max_offset(st.content, room));
+    st.offset = if long {
+        st.offset.clamp(START, max_offset(st.content, room))
+    } else {
+        0.0
+    };
     let lead = if long { BUTTON } else { 0.0 };
     let shown = if long { view(room) } else { room };
+    // At the start no « shows, so the first item, slid into its place,
+    // is not cut by the room kept for it.
+    let clip_lead = if long && st.offset <= START + 0.5 {
+        0.0
+    } else {
+        lead
+    };
     // Laid out as the bar was, slid by the offset, clipped to the room
     // left between the buttons across the whole panel.
     let panel = ui.clip_rect();
@@ -699,7 +722,7 @@ fn strip(
             Pos2::new(full.min.x + lead - st.offset, full.min.y),
             Vec2::new(100_000.0, full.height().max(1.0)),
             Rect::from_min_max(
-                Pos2::new(full.min.x + lead, panel.min.y),
+                Pos2::new(full.min.x + clip_lead, panel.min.y),
                 Pos2::new(full.min.x + lead + shown, panel.max.y),
             ),
             Layout::left_to_right(Align::Min),
@@ -709,7 +732,7 @@ fn strip(
             Pos2::new(full.min.x, full.min.y + lead - st.offset),
             Vec2::new(full.width().max(1.0), 100_000.0),
             Rect::from_min_max(
-                Pos2::new(panel.min.x, full.min.y + lead),
+                Pos2::new(panel.min.x, full.min.y + clip_lead),
                 Pos2::new(panel.max.x, full.min.y + lead + shown),
             ),
             Layout::top_down(Align::Center),
@@ -794,7 +817,8 @@ fn strip(
         )
     };
     let bar_resp = ui.allocate_rect(taken, Sense::hover());
-    let mut offset = st.offset;
+    // A bar just grown longer than its room starts at the start.
+    let mut offset = if long { st.offset } else { START };
     if content > room + 0.5 {
         if long != (content > room + 0.5) {
             ui.ctx().request_repaint();
@@ -841,7 +865,7 @@ fn strip(
                 ),
             )
         };
-        let can_back = offset > 0.5;
+        let can_back = offset > START + 0.5;
         let can_forward = offset < max_offset(content, room) - 0.5;
         // Each button shows only while there is more of the bar its way
         // (#3588), and the items cut at that end fade out, so a bar with
@@ -872,7 +896,7 @@ fn strip(
                 arrow(ui, &back_resp, true);
             }
             if back_resp.rich_tip(back_tip).clicked() {
-                offset = previous_offset(&items, room, offset);
+                offset = back_offset(&items, room, offset);
             }
         }
         if can_forward {
@@ -923,7 +947,7 @@ fn strip(
                 offset = end - view(room);
             }
         }
-        offset = offset.clamp(0.0, max_offset(content, room));
+        offset = offset.clamp(START, max_offset(content, room));
         if offset != st.offset {
             ui.ctx().request_repaint();
         }
@@ -1038,6 +1062,52 @@ mod tests {
         (0..10)
             .map(|i| (i as f32 * 40.0, i as f32 * 40.0 + 40.0))
             .collect()
+    }
+
+    #[test]
+    fn back_to_the_start_leaves_no_gap_before_the_first_item() {
+        // #4759: at the start the first item sits where the « would be.
+        let it = items();
+        assert_eq!(back_offset(&it, 200.0, 80.0), START);
+        assert_eq!(back_offset(&it, 200.0, 236.0), 80.0);
+    }
+
+    #[test]
+    fn a_long_bar_begins_at_the_left_edge_like_a_short_one() {
+        // #4759: the first item of a bar longer than its room starts at
+        // the edge of the room, as on a bar that fits, until it is slid.
+        let ctx = crate::theme::ui_context();
+        let mut w = f32::NAN;
+        let mut first = |n: usize| {
+            let mut x = f32::NAN;
+            for i in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 40.0))),
+                    time: Some(i as f64 * 0.02),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    row(ui, &format!("lead_test_{n}"), |ui| {
+                        for i in 0..n {
+                            let r = ui.add_sized([40.0, 40.0], egui::Button::new(format!("{i}")));
+                            if i == 0 {
+                                x = r.rect.min.x;
+                                // Not cut by the room of the hidden «.
+                                if n > 4 {
+                                    w = r.interact_rect.width();
+                                }
+                            }
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            x
+        };
+        let short = first(4);
+        let long = first(12);
+        assert!((short - long).abs() < 0.5, "short bar at {short}, long one at {long}");
+        assert!(w > 39.5, "the first item of a long bar is cut to {w}");
     }
 
     #[test]

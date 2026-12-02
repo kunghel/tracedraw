@@ -1010,6 +1010,9 @@ pub struct Clipboard {
     /// Guidelines copied with no objects selected: pasted where they were
     /// (#376).
     pub guides: Vec<tracedraw_core::document::Guide>,
+    /// The centre of the page copied from: pasted on a page of another
+    /// size, the objects keep their place from the page's centre (#4755).
+    pub page_center: Option<Point>,
 }
 
 /// Centres of rotation the user moved. One object's is kept in the
@@ -1043,12 +1046,32 @@ pub const IMPORT_EXTENSIONS: &[&str] = &[
     "tsv", "pmd", "pm6", "p65", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "jxl",
 ];
 
-/// The memory the undo steps of one drawing may hold before the oldest
-/// go (the newest always stays), next to Undo levels' step count.
+/// The least memory the undo steps of one drawing may hold before the
+/// oldest go (the newest always stays), next to Undo levels' step count.
 #[cfg(not(target_arch = "wasm32"))]
 pub const UNDO_MEMORY: usize = 1 << 30;
 #[cfg(target_arch = "wasm32")]
 pub const UNDO_MEMORY: usize = 256 << 20;
+
+/// The memory the undo steps of one drawing may hold: a third of the
+/// machine's memory, and never less than [`UNDO_MEMORY`]. Each step keeps
+/// a copy of the drawing, so with 1 GB a drawing of half a million
+/// objects (about 2 KB each) had room for its newest step only, and Undo
+/// went back one step and no further (#4845).
+pub fn undo_memory() -> usize {
+    #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+    {
+        UNDO_MEMORY
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+    {
+        static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BYTES.get_or_init(|| {
+            let third = crate::opening::total_ram() / 3;
+            usize::try_from(third).unwrap_or(usize::MAX).max(UNDO_MEMORY)
+        })
+    }
+}
 
 /// Auto-backups being written on a thread: the folder, and each file's
 /// name and the drawing's state it holds with how its write went.
@@ -1483,6 +1506,10 @@ pub struct App {
     pub last_transform_each: crate::ui::transform_each::TransformEach,
     /// The Light Flare settings used last.
     pub last_flare: crate::ui::flare::Flare,
+    /// Object > Insert > Calendar's settings, for the next one (#4662).
+    pub last_calendar: crate::ui::calendar::Calendar,
+    /// Object > Insert > Impact Lines' settings (#4850).
+    pub last_impact: crate::ui::impact::Impact,
     /// The Serial Numbers settings used last.
     pub last_serials: crate::ui::serials::Serials,
     /// The settings of the chart inserted last.
@@ -1545,11 +1572,18 @@ pub struct App {
     pub eyedropper_groups: crate::eyedropper::AttrGroups,
     /// Apply mode (after a sample) versus Select mode.
     pub eyedropper_apply: bool,
+    /// Shift held alone with the Colour Eyedropper since it went down
+    /// (no click or other key yet): let go, it switches Select and Apply
+    /// (#4723). `None` while Shift is up.
+    pub eyedropper_shift_tap: Option<bool>,
     /// Bitmap sample box side in pixels: 1, 2 or 5.
     pub eyedropper_sample: u32,
     /// Sample from Screen: the next click anywhere in the window samples
     /// the colour shown there (#3040).
     pub eyedropper_screen: bool,
+    /// The colour eyedropper started from the status bar's outline part
+    /// (#4671): the colour goes to the outline without Shift.
+    pub eyedropper_to_outline: bool,
     /// The Shape tool's Bulge, percent: 100 bows a segment into a quarter
     /// circle, negative the other way (#3335).
     pub segment_bulge: f64,
@@ -1607,6 +1641,11 @@ pub struct App {
     /// plain objects' geometric bounds measured once per change of the
     /// drawing share it (see [`App::plain_bounds_cached`], #3559).
     pub visual_cache: std::cell::RefCell<(u64, std::collections::HashMap<ShapeId, Rect>)>,
+    /// The letters of each text clicked at, as curves in page space,
+    /// for "Pick text only on its letters" (#4956); kept until the
+    /// drawing changes.
+    pub letters_cache:
+        std::cell::RefCell<(u64, std::collections::HashMap<ShapeId, tracedraw_core::geometry::BezPath>)>,
     /// The Edit Fill dialog's fill is shown on the selection as an engine
     /// preview (#436).
     pub fill_preview: bool,
@@ -1734,6 +1773,9 @@ pub struct App {
     /// The other objects' boxes for alignment guides, kept while the
     /// drawing, the page, the view and the objects left out stay the same.
     pub align_cache: std::cell::RefCell<Option<crate::snap::AlignCache>>,
+    /// The snapping geometry of the page's objects in pieces with their
+    /// boxes, kept for the drawing's revision (#4905).
+    pub snap_pieces: std::cell::RefCell<crate::snap::SnapPieces>,
     pub dialog: crate::ui::dialogs::Dialog,
     /// The Help page of the dialog being drawn, for its "?" button
     /// (`help.rs`).
@@ -1765,6 +1807,11 @@ pub struct App {
     pub dialog_return: Option<Box<crate::ui::dialogs::Dialog>>,
     /// The Import PDF question was answered for the file about to be read.
     pub pdf_text_chosen: bool,
+    /// Files picked together in File > Open still to open, each once the
+    /// dialog the one before asked (a PDF's text question) is answered
+    /// (#4954: the second PDF's question took the place of the first's,
+    /// so only one of several PDFs opened).
+    pub open_queue: std::collections::VecDeque<PathBuf>,
     /// The PDF about to be opened comes in as pictures (#2570).
     pub pdf_open_picture: Option<crate::ui::pdf_import_dialog::PdfOpenPicture>,
     /// The pictures of the PDF just opened that came in smaller than the
@@ -1873,6 +1920,8 @@ pub struct App {
     pub preview_session: Option<crate::ui::preview::PreviewSession>,
     /// File > Print Preview, while it is open.
     pub print_preview: Option<crate::ui::print_preview::PrintPreview>,
+    /// The Print dialog's own preview, while it shows (#4837).
+    pub print_inline: Option<crate::ui::print_preview::InlinePreview>,
     /// The printer list being read off the interface's thread for the
     /// Print dialog, and the last list read (#614).
     pub printer_fetch: Option<std::sync::mpsc::Receiver<Vec<crate::printers::Printer>>>,
@@ -2151,6 +2200,9 @@ pub struct App {
     pub drop_menu: Option<crate::drop_menu::DropMenu>,
     /// Objects docker: layers shown closed, groups shown open.
     pub objects_collapsed: std::collections::HashSet<tracedraw_core::LayerId>,
+    /// The layers the Objects panel has listed, so a new one can start
+    /// collapsed (#4640).
+    pub objects_seen_layers: std::collections::HashSet<(u64, tracedraw_core::LayerId)>,
     pub objects_open_groups: std::collections::HashSet<ShapeId>,
     /// Objects docker: the pages and the Master Page nodes shown closed.
     pub objects_closed_pages: std::collections::HashSet<tracedraw_core::PageId>,
@@ -2340,6 +2392,9 @@ pub struct App {
     )>,
     /// The Table tool's drag and bar choices.
     pub table_ui: crate::table_tool::TableUi,
+    /// Pages chosen together in the Multipage View and the Pages panel
+    /// (#4739).
+    pub page_batch: crate::page_batch::PageBatch,
     pub missing_fonts: Vec<String>,
     /// Ask which font draws each missing family after a drawing opens
     /// (the Missing Fonts dialog, #936): the windowed application only;
@@ -2363,6 +2418,10 @@ pub struct App {
     /// Where the Color Styles docker is this frame, for objects let go
     /// on it (#2625).
     pub color_styles_rect: Option<egui::Rect>,
+    /// The layer rows of the Objects docker this frame and where they
+    /// are, for objects dragged from the drawing and let go on one
+    /// (#4838).
+    pub objects_layer_rows: Vec<(tracedraw_core::LayerId, egui::Rect)>,
     /// The styles picked in the Color Styles docker (#778).
     pub color_styles_sel: Vec<usize>,
     /// Where the bars of the user's own palettes were last drawn, by
@@ -2504,6 +2563,14 @@ pub struct App {
     /// The document revision blends were last brought up to date with
     /// their end objects (see [`App::refresh_blends`]).
     pub blends_checked: u64,
+    /// The drawing's revision when the patterns along paths last
+    /// followed their pattern objects (see
+    /// [`App::refresh_path_patterns`]), and the object and revision of the
+    /// last settings change made in the panel (#4586).
+    pub path_patterns_checked: u64,
+    pub path_pattern_step: Option<(ShapeId, u64)>,
+    /// The Palette Generator panel's palette (#4564).
+    pub palette_gen: crate::palette_gen::Generator,
     /// The drawing's revision when the live fits last followed their
     /// paths and objects (see [`App::refresh_live_fits`]).
     pub live_fits_checked: u64,
@@ -2830,6 +2897,10 @@ pub enum DockerTab {
     VectorMosaic,
     PictureMosaic,
     ShapeGenerator,
+    /// Pattern Along Path (#4586).
+    PathPattern,
+    /// Palette Generator (#4564).
+    PaletteGenerator,
     MathShapes,
     SymbolScatter,
     FrameGenerator,
@@ -2872,7 +2943,7 @@ impl DockerTab {
         DockerTab::PixelHistogram,
     ];
 
-    pub const ALL: [DockerTab; 54] = [
+    pub const ALL: [DockerTab; 56] = [
         DockerTab::Properties,
         DockerTab::Objects,
         DockerTab::Hints,
@@ -2895,9 +2966,11 @@ impl DockerTab {
         DockerTab::Comments,
         DockerTab::Scripts,
         DockerTab::Palettes,
+        DockerTab::PaletteGenerator,
         DockerTab::Lens,
         DockerTab::Blend,
         DockerTab::Contour,
+        DockerTab::PathPattern,
         DockerTab::Envelope,
         DockerTab::Extrude,
         DockerTab::Bevel,
@@ -2971,6 +3044,7 @@ impl DockerTab {
         &[
             DockerTab::Color,
             DockerTab::Palettes,
+            DockerTab::PaletteGenerator,
             DockerTab::ColorStyles,
             DockerTab::FillGallery,
         ],
@@ -2984,10 +3058,11 @@ impl DockerTab {
     ];
 
     /// Window > Panels > Effects.
-    pub const EFFECTS_MENU: [DockerTab; 15] = [
+    pub const EFFECTS_MENU: [DockerTab; 16] = [
         DockerTab::Effects,
         DockerTab::Blend,
         DockerTab::Contour,
+        DockerTab::PathPattern,
         DockerTab::Envelope,
         DockerTab::Extrude,
         DockerTab::Bevel,
@@ -3046,6 +3121,8 @@ impl DockerTab {
             DockerTab::VectorMosaic => "docker.vector_mosaic",
             DockerTab::PictureMosaic => "docker.picture_mosaic",
             DockerTab::ShapeGenerator => "docker.shape_generator",
+            DockerTab::PathPattern => "docker.path_pattern",
+            DockerTab::PaletteGenerator => "docker.palette_generator",
             DockerTab::MathShapes => "docker.math_shapes",
             DockerTab::SymbolScatter => "docker.symbol_scatter",
             DockerTab::FrameGenerator => "docker.frame_generator",
@@ -3655,6 +3732,8 @@ impl App {
             last_formula: None,
             last_transform_each: Default::default(),
             last_flare: Default::default(),
+            last_calendar: Default::default(),
+            last_impact: Default::default(),
             last_serials: Default::default(),
             last_chart: None,
             blend_steps: 20,
@@ -3689,8 +3768,10 @@ impl App {
             eyedropper_attrs: None,
             eyedropper_groups: Default::default(),
             eyedropper_apply: false,
+            eyedropper_shift_tap: None,
             eyedropper_sample: 1,
             eyedropper_screen: false,
+            eyedropper_to_outline: false,
             segment_bulge: 50.0,
             screen_sample: None,
             screen_sample_frames: 0,
@@ -3714,6 +3795,7 @@ impl App {
             effect_preview: Default::default(),
             node_drag_shown: None,
             visual_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
+            letters_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
             fill_preview: false,
             outline_preview: false,
             recolor_preview: false,
@@ -3750,6 +3832,7 @@ impl App {
             live_guides: Default::default(),
             guide_anchors: Default::default(),
             align_cache: Default::default(),
+            snap_pieces: Default::default(),
             corners: Default::default(),
             corner_bar_op: Default::default(),
             join_settings: Default::default(),
@@ -3778,6 +3861,7 @@ impl App {
             pending_text_link: None,
             dialog_return: None,
             pdf_text_chosen: false,
+            open_queue: Default::default(),
             pdf_open_picture: None,
             pdf_shrunk: Vec::new(),
             open_limits: None,
@@ -3819,6 +3903,7 @@ impl App {
             fullscreen_preview: false,
             preview_session: None,
             print_preview: None,
+            print_inline: None,
             printer_fetch: None,
             print_job: None,
             print_progress: Default::default(),
@@ -3897,6 +3982,7 @@ impl App {
             fill_drag: None,
             doc_palette_rect: None,
             color_styles_rect: None,
+            objects_layer_rows: Vec::new(),
             color_styles_sel: Vec::new(),
             palette_drop_rects: Vec::new(),
             palette_strip_rects: Vec::new(),
@@ -3941,6 +4027,7 @@ impl App {
             tracker: Default::default(),
             drop_menu: None,
             objects_collapsed: Default::default(),
+            objects_seen_layers: Default::default(),
             objects_open_groups: Default::default(),
             settings_written: None,
             settings_saved: None,
@@ -4031,6 +4118,7 @@ impl App {
             clip_edit_shell: None,
             clip_edit_outer: Vec::new(),
             table_ui: Default::default(),
+            page_batch: Default::default(),
             missing_fonts: Vec::new(),
             ask_missing_fonts: true,
             shaping_op: crate::ops::Shaping::Weld,
@@ -4089,6 +4177,9 @@ impl App {
             callout_style: Default::default(),
             callouts_checked: 0,
             blends_checked: 0,
+            path_patterns_checked: 0,
+            path_pattern_step: None,
+            palette_gen: crate::palette_gen::Generator::default(),
             live_fits_checked: 0,
             live_handle_cache: Default::default(),
             text_follow_checked: 0,
@@ -4316,7 +4407,7 @@ impl App {
         }
         self.raster.borrow_mut().invalidate();
         let levels = self.settings.undo_levels.max(1);
-        let bytes = UNDO_MEMORY;
+        let bytes = undo_memory();
         self.engine.set_max_history(levels);
         self.engine.set_max_history_bytes(bytes);
         for slot in &mut self.docs {
@@ -4761,6 +4852,7 @@ impl App {
             builder_grid: self.builder.use_grid,
             builder_page: self.builder.use_page,
             builder_leftovers: self.builder.remove_leftovers,
+            builder_segments: self.builder.segment_mode,
             complex_points: self.complex_points,
             complex_sharpness: self.complex_sharpness,
             rect_corners: self.rect_corners,
@@ -4860,6 +4952,10 @@ impl App {
         self.polygon_points = t.polygon_points.clamp(3, 500);
         // Negative: inverted stars (#1331).
         self.star_sharpness = finite(t.star_sharpness, -1.0, 1.0, 0.5);
+        // A 0 saved by an older version drew polygons with the Star tool.
+        if !tracedraw_core::geometry::is_star_sharpness(self.star_sharpness) {
+            self.star_sharpness = 0.5;
+        }
         self.star_complex = t.star_complex;
         // The Shape Builder's options stay as they were left (#4684).
         self.builder.keep_originals = t.builder_keep;
@@ -4867,6 +4963,7 @@ impl App {
         self.builder.use_grid = t.builder_grid;
         self.builder.use_page = t.builder_page;
         self.builder.remove_leftovers = t.builder_leftovers;
+        self.builder.segment_mode = t.builder_segments;
         use tracedraw_core::geometry::{complex_star_max_sharpness, COMPLEX_STAR_MIN_POINTS};
         self.complex_points = t.complex_points.clamp(COMPLEX_STAR_MIN_POINTS, 500);
         self.complex_sharpness = t
@@ -6533,6 +6630,18 @@ impl App {
         self.paste_any_at(Some(at));
     }
 
+    /// Edit > Paste at Pointer: centred on the last place the pointer was
+    /// over the drawing, or on the visible area before it has been there.
+    pub fn paste_at_last_pointer(&mut self) {
+        let at = self.paste_pointer();
+        self.paste_any_at(Some(at));
+    }
+
+    /// Where Paste at Pointer centres what it pastes.
+    pub fn paste_pointer(&self) -> Point {
+        self.pointer_page.unwrap_or_else(|| self.view_center())
+    }
+
     pub fn select_all_of(&mut self, pred: impl Fn(&Shape) -> bool) {
         let ids: Vec<ShapeId> = self
             .doc()
@@ -7240,7 +7349,7 @@ impl App {
             .doc()
             .master
             .iter()
-            .filter(|layer| layer.page_range.is_some() && !layer.applies_to(index))
+            .filter(|layer| self.doc().layer_hidden_on(layer, index))
             .map(|layer| layer.id)
             .collect();
         let restricted = !layers.is_empty();
@@ -7313,7 +7422,7 @@ impl App {
         let mut shapes = std::collections::HashSet::new();
         let index = self.page_index();
         for layer in &self.doc().master {
-            if only.is_none_or(|id| id == layer.id) && !layer.applies_to(index) {
+            if only.is_none_or(|id| id == layer.id) && !self.doc().layer_shows_on(layer, index) {
                 layers.insert(layer.id);
                 for shape in &layer.shapes {
                     collect(shape, &mut shapes);
@@ -7456,6 +7565,9 @@ impl App {
         } else {
             tool
         };
+        if tool != Tool::ColorEyedropper {
+            self.eyedropper_to_outline = false;
+        }
         if self.tool != tool {
             self.zoom_one_shot = false;
             self.end_free_transform_group();
@@ -8134,7 +8246,7 @@ impl App {
             .and_then(|step| self.doc().top_level_of(step.shape))
             .and_then(|id| self.doc().locate(id).ok())
             .and_then(|(id, _)| self.doc().master.iter().find(|layer| layer.id == id))
-            .is_none_or(|layer| layer.applies_to(self.page_index()))
+            .is_none_or(|layer| self.doc().layer_shows_on(layer, self.page_index()))
     }
 
     /// The curve `id`, just made with the outline `line` from the B-spline
@@ -8200,6 +8312,7 @@ impl App {
                 .map(|step| crate::text_editing::NewText { before, step });
             self.text_edit = Some(TextEdit {
                 created,
+                typing: None,
                 ..TextEdit::at_end(id, 0)
             });
             self.select(vec![id]);
@@ -8252,7 +8365,15 @@ impl App {
                     hit
                 })
             });
-            if let Some(sp) = span_at.or_else(|| spans.first()) {
+            // A style chosen for the caret's place, for what is typed
+            // there next (#4822).
+            let typing = self
+                .text_edit
+                .as_ref()
+                .filter(|te| te.shape == id && !te.has_selection())
+                .and_then(|te| te.typing.as_ref().filter(|(at, _)| *at == te.caret))
+                .map(|(_, s)| s.clone());
+            if let Some(sp) = typing.as_ref().or(span_at).or_else(|| spans.first()) {
                 self.text_font = sp.font_family.clone();
                 // The size as seen on the page, to the hundredth of a point.
                 let seen = sp.size_pt * self.text_scale(id);
@@ -8348,6 +8469,46 @@ impl App {
     }
 
     // ----- editing -----------------------------------------------------------
+
+    /// Edit > Delete Unselected (Ctrl+Delete, #4669): every object of the
+    /// page that is not selected and does not hold a selected object goes
+    /// in one step; locked and hidden objects, and those on locked or
+    /// hidden layers, stay.
+    pub fn delete_unselected(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        fn holds(s: &Shape, ids: &[ShapeId]) -> bool {
+            if ids.contains(&s.id) {
+                return true;
+            }
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().any(|c| holds(c, ids)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    holds(frame, ids) || contents.iter().any(|c| holds(c, ids))
+                }
+                _ => false,
+            }
+        }
+        let keep = self.selection.clone();
+        let shapes: Vec<ShapeId> = self
+            .doc()
+            .page(self.page)
+            .map(|p| {
+                p.layers
+                    .iter()
+                    .filter(|l| l.visible && !l.locked)
+                    .flat_map(|l| &l.shapes)
+                    .filter(|s| !s.locked && s.visible && !holds(s, &keep))
+                    .map(|s| s.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if shapes.is_empty() {
+            return;
+        }
+        self.run(Command::DeleteShapes { shapes });
+    }
 
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
@@ -8454,6 +8615,7 @@ impl App {
                 symbols: self.doc().symbols.clone(),
                 system: Default::default(),
                 guides: Vec::new(),
+                page_center: Some(self.page_rect().center()),
             });
             self.status = crate::i18n::trf(
                 "status.objects_copied",
@@ -8514,6 +8676,22 @@ impl App {
         // another drawing's ids may name other objects here.
         let connectors = self.pasted_connector_copies(&cb.shapes, &copies);
         let mut copies: Vec<Shape> = copies.into_iter().chain(connectors).collect();
+        // Copied from a page of another size: the same place from the
+        // page's centre, as a page of another size is laid out round its
+        // centre; kept from the corner, a copy from a small page landed
+        // off to one side of a large one (#4755).
+        if let Some(from) = cb.page_center {
+            let d = self.page_rect().center() - from;
+            if d.hypot() > 1e-9
+                && !self.editing_clip_contents()
+                && self.symmetry_edit.is_none()
+            {
+                let t = Affine::translate(d);
+                for s in &mut copies {
+                    s.transform = t * s.transform;
+                }
+            }
+        }
         self.bring_into_edited_frame(&mut copies);
         // Pasted wholly beside the page, with the desktop taking such
         // objects: onto the desktop layer (#3100).
@@ -9855,11 +10033,28 @@ impl App {
     /// File > Open: several files can be picked at once (Ctrl or Shift
     /// in the dialog), each opening in a tab of its own (#4496).
     pub fn open_dialog(&mut self) {
-        Self::open_file_dialog().pick_files(self, |app, paths| {
-            for p in paths {
-                app.open_path(p);
-            }
-        });
+        Self::open_file_dialog().pick_files(self, |app, paths| app.open_paths_in_turn(paths));
+    }
+
+    /// Open `paths` one after the other: each waits until the dialog the
+    /// one before asked is answered (#4954).
+    pub fn open_paths_in_turn(&mut self, paths: Vec<PathBuf>) {
+        self.open_queue.extend(paths);
+        self.open_next_queued();
+    }
+
+    /// Open the next file picked together when no dialog is waiting for
+    /// an answer; true when one was opened.
+    pub fn open_next_queued(&mut self) -> bool {
+        let mut opened = false;
+        while !self.closing_all && matches!(self.dialog, crate::ui::dialogs::Dialog::None) {
+            let Some(p) = self.open_queue.pop_front() else {
+                break;
+            };
+            self.open_path(p);
+            opened = true;
+        }
+        opened
     }
 
     /// File > Open's dialog. Pictures are among what it opens, each a new
@@ -10328,14 +10523,30 @@ impl App {
                     log::warn!("text: {w}");
                 }
                 let n = imported.text().chars().count();
-                let mut doc = App::localized_document(title, tracedraw_core::document::paper::A4);
+                // The file's page and margins (DOCX), else A4 with 20 mm
+                // margins; a page for each page the text fills (#4780).
+                let (size, place) = match imported.page {
+                    Some(setup) => (setup.size, setup.placement()),
+                    None => (
+                        tracedraw_core::document::paper::A4,
+                        tracedraw_io::text_import::Placement::a4(),
+                    ),
+                };
+                let mut doc = App::localized_document(title, size);
                 let mut ids = doc.ids().clone();
-                let mut shape =
-                    imported.to_shape(tracedraw_io::text_import::Placement::a4(), &mut ids);
-                shape.id = ids.shape();
-                shape.fill = Fill::Solid(Color::BLACK);
-                shape.stroke = None;
-                doc.pages[0].layers[0].shapes.push(shape);
+                let frames = crate::textflow::paginate_text(imported, place, || ids.shape());
+                for (k, frame) in frames.into_iter().enumerate() {
+                    if k > 0 {
+                        let mut page = doc.pages[0].clone();
+                        page.id = ids.page();
+                        page.name = crate::i18n::trf("doc.page_n", &[("n", &(k + 1).to_string())]);
+                        page.layers.truncate(1);
+                        page.layers[0].id = ids.layer();
+                        page.layers[0].shapes.clear();
+                        doc.pages.push(page);
+                    }
+                    doc.pages[k].layers[0].shapes.push(frame);
+                }
                 doc.set_ids(ids);
                 (doc, format!("Text: {n} character(s)"))
             })
@@ -11620,10 +11831,16 @@ impl App {
         // The file belongs to this export; the check box to the settings.
         kept.target = None;
         kept.dont_show = false;
+        // The PDF compression (Compress pictures, Target file size and
+        // their page size) is for one file: each export starts with it
+        // off until it is ticked again (#4617).
+        kept.pdf_compress = false;
+        kept.pdf_target = false;
+        kept.pdf_page = 0;
         crate::prefs::keep_format_choices(&mut self.export_by_format, &kept);
-        self.last_export = Some(kept);
+        self.last_export = Some(kept.clone());
         if self.settings.formats.remember_last {
-            self.settings.formats.remember(st);
+            self.settings.formats.remember(&kept);
             self.settings.save();
         }
     }
@@ -12140,7 +12357,14 @@ impl App {
         let library = is_symbol_library_path(&path);
         let read = Self::open_cdr(&path).map(|(doc, _)| doc);
         let carried = read.as_ref().ok().map(|d| d.cmyk_profile.clone());
-        self.import_document_with(read, library);
+        // Several pages: which, and where, asked as for a PDF (#4693).
+        let asked = match &read {
+            Ok(doc) if !library => self.ask_drawing_pages(&path, doc),
+            _ => false,
+        };
+        if !asked {
+            self.import_document_with(read, library);
+        }
         if let Some(carried) = carried {
             self.warn_import_profile(carried.as_ref());
         }
@@ -12523,7 +12747,11 @@ impl App {
     }
 
     /// Import a text document (TXT, RTF, DOCX) as a paragraph text frame
-    /// filling the page inside 20 mm margins.
+    /// filling the page inside 20 mm margins, or the document's own
+    /// margins when it gives them (DOCX). A text longer than the page
+    /// goes on over new pages after the current one, of its size, in
+    /// frames linked one to the next; a page break of the file starts a
+    /// new page (#4780). One undo step.
     pub fn import_text_file(&mut self, path: &std::path::Path) {
         let Some(layer) = self.active_layer() else {
             return;
@@ -12535,19 +12763,64 @@ impl App {
                 }
                 let page = self.page_rect();
                 let margin = 20.0_f64.min(page.width() / 4.0).min(page.height() / 4.0);
-                let place = tracedraw_io::text_import::Placement {
-                    origin_top_left: Point::new(page.x0 + margin, page.y1 - margin),
-                    size: Size::new(page.width() - 2.0 * margin, page.height() - 2.0 * margin),
+                let place = match imported.page {
+                    // The file's margins, on this page.
+                    Some(setup) => {
+                        let fits = setup.left + setup.right < page.width() - 10.0
+                            && setup.top + setup.bottom < page.height() - 10.0;
+                        let (l, t, r, b) = if fits {
+                            (setup.left, setup.top, setup.right, setup.bottom)
+                        } else {
+                            (margin, margin, margin, margin)
+                        };
+                        tracedraw_io::text_import::Placement {
+                            origin_top_left: Point::new(page.x0 + l, page.y1 - t),
+                            size: Size::new(page.width() - l - r, page.height() - t - b),
+                        }
+                    }
+                    None => tracedraw_io::text_import::Placement {
+                        origin_top_left: Point::new(page.x0 + margin, page.y1 - margin),
+                        size: Size::new(page.width() - 2.0 * margin, page.height() - 2.0 * margin),
+                    },
                 };
-                let mut ids = tracedraw_core::id::IdSource::default();
-                let shape = imported.to_shape(place, &mut ids);
-                let id = self.engine.new_shape_id();
-                let mut shape = reid(shape, id, &mut self.engine);
-                shape.fill = Fill::Solid(Color::BLACK);
-                shape.stroke = None;
-                shape.name = path.file_stem().map(|s| s.to_string_lossy().to_string());
-                self.run(Command::AddShape { layer, shape });
-                self.select(vec![id]);
+                let name = path.file_stem().map(|s| s.to_string_lossy().to_string());
+                let mut frames = {
+                    let engine = &mut self.engine;
+                    crate::textflow::paginate_text(imported, place, || engine.new_shape_id())
+                };
+                for f in &mut frames {
+                    f.name = name.clone();
+                }
+                let first = frames.remove(0);
+                let first_id = first.id;
+                let mut cmds = vec![Command::AddShape {
+                    layer,
+                    shape: first,
+                }];
+                let at = self.page_index() + 1;
+                let size = self.doc().pages.get(self.page_index()).map(|p| p.size);
+                let base = self.doc().pages.len();
+                for (k, frame) in frames.into_iter().enumerate() {
+                    cmds.push(Command::InsertPage {
+                        at: at + k,
+                        name: Some(crate::i18n::trf(
+                            "doc.page_n",
+                            &[("n", &(base + k + 1).to_string())],
+                        )),
+                        size: size.unwrap_or(tracedraw_core::document::paper::A4),
+                        layer: Some(crate::i18n::trf("docker.layer_n", &[("n", "1")])),
+                        shapes: vec![frame],
+                    });
+                }
+                let added_pages = cmds.len() > 1;
+                if let Err(e) = self.engine.run_batch("Import", &cmds) {
+                    self.status = e.to_string();
+                    return;
+                }
+                if added_pages {
+                    self.renumber_default_pages();
+                }
+                self.select(vec![first_id]);
                 self.check_missing_fonts();
             }
             Err(e) => self.status = crate::i18n::trf("status.import_failed", &[("e", &e)]),
@@ -12691,7 +12964,27 @@ impl App {
             crate::ui::dialogs::Dialog::Package(crate::ui::package_dialog::PackageState::new(self));
     }
 
+    /// File > Publish to PDF. On the desktop the Save dialog comes first,
+    /// in the folder a PDF was last written to, as File > Export does
+    /// (#4237): the name, then the PDF's settings, which are kept from
+    /// the last time, and OK writes it. In the browser and on Android the
+    /// settings come first (see `EXPORT_FILE_FIRST`).
     pub fn publish_pdf(&mut self) {
+        let st = crate::ui::publish_pdf::PublishState::new(self);
+        if !crate::ui::dialogs::EXPORT_FILE_FIRST {
+            self.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(st));
+            return;
+        }
+        crate::ui::publish_pdf::pdf_save_dialog(&st.file).save_file(self, move |app, path| {
+            let mut st = st;
+            st.file = crate::ui::publish_pdf::with_pdf_extension(path);
+            app.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(st));
+        });
+    }
+
+    /// The Publish to PDF dialog at once, its file chosen in it: the
+    /// Export dialog's PDF Settings button, which has its file.
+    pub fn publish_pdf_dialog(&mut self) {
         self.dialog = crate::ui::dialogs::Dialog::PublishPdf(Box::new(
             crate::ui::publish_pdf::PublishState::new(self),
         ));
@@ -13168,14 +13461,18 @@ impl App {
         if restricted {
             self.sync_layer_ranges(None);
         }
+        // The same part of the page at the same zoom, the view kept where
+        // it was from the page's centre (#4538: it was kept from the top
+        // left corner, so a page of another size jumped).
+        let same_place = |app: &mut Self| {
+            let r = app.page_rect();
+            let z = app.view.zoom;
+            let (lc, rc) = (left.center(), r.center());
+            app.view.origin.x += (lc.x - rc.x) as f32 * z;
+            app.view.origin.y -= (lc.y - rc.y) as f32 * z;
+        };
         if self.settings.same_view_on_every_page {
-            // The same part of the page at the same zoom: the page's top
-            // left corner where the last page's was, so a page of another
-            // size shows the same corner.
-            let r = self.page_rect();
-            let z = self.view.zoom;
-            self.view.origin.x += (left.x0 - r.x0) as f32 * z;
-            self.view.origin.y -= (left.y1 - r.y1) as f32 * z;
+            same_place(self);
             return;
         }
         match self.page_views.get(&new).copied() {
@@ -13186,6 +13483,9 @@ impl App {
                 let z = self.view.zoom;
                 self.view.origin = egui::pos2(c.x - mid.x as f32 * z, c.y + mid.y as f32 * z);
             }
+            // A page not shown yet opens at the same place from its
+            // centre as the page left, not centred in the window (#4538).
+            None if self.canvas_rect.width() > 0.0 && self.canvas_rect.height() > 0.0 => same_place(self),
             None => self.centre_page_at_zoom(),
         }
     }
@@ -15627,6 +15927,26 @@ mod tests {
         assert_eq!(app.hit_test(Point::new(50.0, 50.0)), Some(id));
         // The box corner is outside the circle.
         assert_eq!(app.hit_test(Point::new(3.0, 3.0)), None);
+    }
+
+    /// #4755: a copy pasted on a larger page keeps its place from the
+    /// page's centre, not from the corner.
+    #[test]
+    fn paste_on_a_larger_page_keeps_the_place_from_the_centre() {
+        let mut app = App::headless();
+        let small = app.page_size();
+        let c = app.page_rect().center();
+        let id = rect_shape(&mut app, Rect::new(c.x - 5.0, c.y - 5.0, c.x + 5.0, c.y + 5.0), true);
+        app.select(vec![id]);
+        app.copy();
+        app.add_page();
+        let page = app.page;
+        app.resize_pages_about_centre(&[page], Size::new(small.width * 2.0, small.height * 2.0), "Page Size");
+        app.paste();
+        let pasted = app.selection[0];
+        let b = app.doc().shape_on_page(pasted).expect("pasted").bounds();
+        let centre = app.page_rect().center();
+        assert!((b.center() - centre).hypot() < 1e-6, "{:?} vs {centre:?}", b.center());
     }
 
     #[test]

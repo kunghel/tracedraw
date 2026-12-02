@@ -25,6 +25,7 @@ pub const HIDDEN_MENU_ROWS: &[&str] = &[
     // Edit
     "menu.edit.copy_properties_from",
     "menu.edit.copy_visible_area",
+    "menu.edit.paste_at_pointer",
     "menu.edit.paste_above_selection",
     "menu.edit.paste_special",
     "menu.edit.clone",
@@ -47,6 +48,8 @@ pub const HIDDEN_MENU_ROWS: &[&str] = &[
     "menu.layout.facing_start",
     // Object
     "menu.object.insert_flare",
+    "menu.object.insert_calendar",
+    "menu.object.insert_impact",
     "menu.object.insert_serials",
     "menu.object.insert_table_shapes",
     "menu.object.insert_object",

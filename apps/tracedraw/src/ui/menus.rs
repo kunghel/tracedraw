@@ -450,6 +450,8 @@ pub const TRACEDRAW_ONLY: &[&str] = &[
     "menu.object.math_shapes",
     "menu.object.insert_formula",
     "menu.object.insert_flare",
+    "menu.object.insert_calendar",
+    "menu.object.insert_impact",
     "menu.object.insert_serials",
     "menu.object.insert_chart",
     "menu.object.insert_table_shapes",
@@ -1043,7 +1045,7 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.bitmaps.resample" => Pic::Resample,
         "menu.bitmaps.break_link" => Pic::BreakLink,
         "menu.bitmaps.update_from_link" => Pic::UpdateLink,
-        "menu.bitmaps.quick_trace" => Pic::QuickTrace,
+        "menu.bitmaps.quick_trace" | "menu.bitmaps.quick_silhouette_trace" => Pic::QuickTrace,
         "menu.window.new_window" => Pic::NewWindow,
         "menu.window.refresh_window" => Pic::RefreshWindow,
         "menu.window.close_window" => Pic::CloseWindow,
@@ -1891,6 +1893,26 @@ mod tests {
         super::PICK_ROWS.with(|c| c.set(false));
     }
 
+    /// #4847: a toolbar the user made is listed once in the toolbars'
+    /// menu (the bars' right-click menu and Window > Toolbars); it came
+    /// after each of the ten built-in bars.
+    #[test]
+    fn a_custom_toolbar_is_listed_once_in_the_toolbars_menu() {
+        let ctx = crate::theme::ui_context();
+        let mut app = crate::app::App::headless();
+        let bar = app.settings.bars.add_custom("Mine").expect("a slot");
+        let id = format!("menu.window.toolbar_{}", bar.id());
+        for _ in 0..2 {
+            super::ROWS.with(|r| r.borrow_mut().clear());
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                super::toolbars_list(&mut app, ui);
+            });
+            out.textures_delta.clear();
+            let n = super::ROWS.with(|r| r.borrow().iter().filter(|(k, _)| *k == id).count());
+            assert_eq!(n, 1, "listed once a frame");
+        }
+    }
+
     /// Window > Panels shows each panel's picture beside its name, as
     /// the panel bar's "..." list does (#3221).
     #[test]
@@ -2367,6 +2389,25 @@ mod tests {
             Dialog::PageSpacing { value } => assert!((value - 10.0 / 25.4).abs() < 1e-9),
             ref d => panic!("{d:?}"),
         }
+    }
+
+    /// Layout > Edit Across Layers switches the Objects panel's setting,
+    /// as a command a shortcut can run (#4873).
+    #[test]
+    fn layout_edit_across_layers_switches_the_objects_panel_setting() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let on = app.settings.edit_across_layers;
+        let mut ran = false;
+        run_frame(&ctx, |ui| {
+            ran = run_command(&mut app, ui.ctx(), "menu.layout.edit_across_layers")
+        });
+        assert!(ran, "a command a shortcut can run (#4873)");
+        assert_eq!(app.settings.edit_across_layers, !on);
+        run_frame(&ctx, |ui| {
+            run_command(&mut app, ui.ctx(), "menu.layout.edit_across_layers");
+        });
+        assert_eq!(app.settings.edit_across_layers, on);
     }
 
     /// Page > Facing Pages and its Start On submenu (#1972): run by key,
@@ -3847,6 +3888,11 @@ fn edit_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.edit.paste_in_view", "Ctrl+Shift+V", true) {
         app.paste_in_view();
     }
+    // Centred where the pointer last was over the drawing, so a shortcut
+    // can be given to it in Options > Shortcuts (#4717).
+    if item(ui, "menu.edit.paste_at_pointer", "", true) {
+        app.paste_at_last_pointer();
+    }
     // Pasted just in front of the topmost selected object (#3673).
     if item(ui, "menu.edit.paste_above_selection", "", true) {
         app.paste_above_selection();
@@ -3869,6 +3915,9 @@ fn edit_menu(app: &mut App, ui: &mut Ui) {
         // With the Shape tool and nodes chosen: the nodes, not the
         // object they belong to (#1982).
         app.delete_nodes_or_selection();
+    }
+    if item(ui, "menu.edit.delete_unselected", "Ctrl+Delete", has && !app.editing_text()) {
+        app.delete_unselected();
     }
     sep(ui);
     // Guidelines selected (no objects) duplicate too.
@@ -3995,6 +4044,23 @@ fn view_menu(app: &mut App, ui: &mut Ui) {
     // in Options > Customization > Commands (#3103).
     if item(ui, "menu.view.zoom_1to1", "", true) {
         app.set_zoom_percent(100.0);
+    }
+    // The Zoom bar's buttons as commands, listed for Options >
+    // Customization > Commands so each can take a key (#4727); the menu
+    // itself does not show them.
+    if invoke::active() {
+        if item(ui, "menu.view.zoom_to_selected", "", true) {
+            app.zoom_to_selection();
+        }
+        if item(ui, "menu.view.zoom_to_page", "", true) {
+            app.zoom_to_page();
+        }
+        if item(ui, "menu.view.zoom_to_page_width", "", true) {
+            app.zoom_to_page_width();
+        }
+        if item(ui, "menu.view.zoom_to_page_height", "", true) {
+            app.zoom_to_page_height();
+        }
     }
     // The key held shows the Navigator while it is down (`view_navigator`);
     // the menu row opens it until a click.
@@ -4174,6 +4240,27 @@ pub(crate) fn layout_menu(app: &mut App, ui: &mut Ui) {
             page: app.page_index() + 1,
         };
     }
+    // Master pages, at the top of the Pages panel (#4733).
+    if item(ui, "menu.layout.master_pages", "", true) {
+        app.open_docker(DockerTab::Pages);
+    }
+    // Pages chosen together, then turned, flipped, sized or deleted
+    // from the Pages panel (#4739).
+    if check(ui, "menu.layout.select_pages", "", app.page_batch.picking) {
+        let on = !app.page_batch.picking;
+        app.set_page_picking(on);
+        app.open_docker(DockerTab::Pages);
+    }
+    if item(ui, "menu.layout.select_all_pages", "", true) {
+        app.choose_all_pages();
+        app.open_docker(DockerTab::Pages);
+    }
+    // The Objects panel's Edit Across Layers, here too so it can take a
+    // shortcut of the user's (#4873).
+    if check(ui, "menu.layout.edit_across_layers", "", app.settings.edit_across_layers) {
+        let on = !app.settings.edit_across_layers;
+        crate::ui::objects_docker::set_edit_across_layers(app, on);
+    }
     sep(ui);
     sub(ui, "menu.layout.insert_page_number", |ui| {
         for (key, where_) in [
@@ -4214,6 +4301,11 @@ pub(crate) fn layout_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.layout.document_options", "", true) {
         app.dialog = Dialog::Options;
         app.options_page = crate::ui::dialogs::OptionsPage::DocumentGeneral;
+    }
+    // A field for the nudge distance, focused at once, so a shortcut of
+    // the user's, a number and Enter set it (#4659).
+    if item(ui, "menu.layout.nudge_distance", "", true) {
+        app.open_nudge_distance();
     }
     if item(ui, "menu.layout.page_size", "", true) {
         app.dialog = crate::ui::dialogs::page_size_dialog(app);
@@ -4418,6 +4510,14 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.insert_flare", "", true) {
             app.open_flare_dialog();
         }
+        // A year or a month of days as tables (#4662).
+        if item(ui, "menu.object.insert_calendar", "", true) {
+            app.open_calendar_dialog();
+        }
+        // Burst or speed lines as one curve (#4850).
+        if item(ui, "menu.object.insert_impact", "", true) {
+            app.open_impact_dialog();
+        }
         // Numbered or random codes on optional shapes (#4445).
         if item(ui, "menu.object.insert_serials", "", true) {
             app.open_serials_dialog();
@@ -4537,6 +4637,16 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         ) {
             app.frames_to_objects();
         }
+        // And Frame Type > Empty Clip Frame, so the menu turns the
+        // selected objects into frames too (#4859).
+        if item(
+            ui,
+            "context.frame_empty_clip_frame",
+            "",
+            !app.framable().is_empty(),
+        ) {
+            app.objects_to_clip_frames();
+        }
         // Walked for the list of commands (Options > Customization >
         // Commands) both rows count, so each can take a shortcut (#1148).
         let editing = app.clip_frame_edit.is_some();
@@ -4638,7 +4748,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             .iter()
             .any(|s| matches!(s.kind, ShapeKind::SymbolInstance { .. }));
         if item(ui, "menu.object.symbol_new", "", has) {
-            app.create_symbol_from_selection();
+            app.create_symbol_and_name();
         }
         // The selected object and its copies all over the drawing become
         // instances of one symbol: edit one, they all change.
@@ -5235,8 +5345,22 @@ fn effects_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.effects.merge_shapes", "", can_merge) {
         app.merge_shapes();
     }
-    // Pins stuck in the selection and dragged bend it.
-    if item(ui, "menu.effects.bend_pins", "", has && !has_bitmap) {
+    // A pattern laid along a path and bent with it, live (#4586).
+    if item(
+        ui,
+        "menu.effects.path_pattern",
+        "",
+        app.selected_path_pattern().is_some() || app.path_pattern_roles().is_some(),
+    ) {
+        if app.selected_path_pattern().is_some() {
+            app.open_docker(crate::app::DockerTab::PathPattern);
+        } else {
+            app.apply_path_pattern();
+        }
+    }
+    // Pins stuck in the selection and dragged bend it, pictures too
+    // (#4804).
+    if item(ui, "menu.effects.bend_pins", "", has) {
         app.open_pins_dialog();
     }
     sep(ui);
@@ -5532,6 +5656,11 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
     sub_if(ui, "menu.bitmaps.trace", has_bitmap, |ui| {
         if item(ui, "menu.bitmaps.quick_trace", "", has_bitmap) {
             app.quick_trace();
+        }
+        // The black shape of what a picture with transparency shows
+        // (#4720).
+        if item(ui, "menu.bitmaps.quick_silhouette_trace", "", has_bitmap) {
+            app.quick_silhouette_trace();
         }
         let last = app.last_trace.is_some();
         if item(ui, "menu.bitmaps.repeat_last_trace", "", has_bitmap && last) {
@@ -6007,6 +6136,26 @@ fn table_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.table.split_into_columns", "", in_table) {
         app.open_table_count(crate::ui::table_bar::TableCountKind::SplitCols);
     }
+    // A table in parts that move on their own, and a long table carried
+    // on over the next pages (#4691).
+    sep(ui);
+    let split = in_table && app.table_split_row().is_some();
+    if item(ui, "menu.table.split_table", "", split) {
+        app.table_split_here();
+    }
+    if item(ui, "menu.table.attach_parts", "", in_table && app.table_is_part()) {
+        app.table_attach_parts();
+    }
+    if item(ui, "menu.table.flow_pages", "", in_table) {
+        app.table_flow_to_pages();
+    }
+    sub(ui, "menu.table.templates", |ui| {
+        for t in crate::table_templates::TEMPLATES {
+            if item(ui, t.key, "", in_table) {
+                app.table_apply_template(t);
+            }
+        }
+    });
 }
 
 /// Tools > Macros: the Macro Manager, Run Macro, the editor, loading a
@@ -6166,7 +6315,15 @@ pub(crate) fn toolbar_item(app: &mut App, ui: &mut Ui, key: &str) {
     if check(ui, key, "", *visible) {
         *visible = !*visible;
     }
-    // The toolbars the user made, by their names (#3264).
+    // The toolbars the user made, by their names (#3264), once per menu:
+    // after the first bar listed in it, not after each of them (they
+    // came ten times, #4847).
+    let mark = egui::Id::new("custom_bars_listed").with(ui.layer_id());
+    let pass = ui.ctx().cumulative_pass_nr();
+    if ui.data(|d| d.get_temp::<u64>(mark)) == Some(pass) {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(mark, pass));
     let slots: Vec<u8> = app.settings.bars.custom.iter().map(|c| c.slot).collect();
     for slot in slots {
         let bar = crate::ui::bars::Bar::Custom(slot);
@@ -6349,7 +6506,7 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
                     i,
                     p.name_key().to_string(),
                     app.palette_name(i),
-                    app.visible_palettes.contains(&i),
+                    app.palette_on_screen(i),
                 )
             })
             .collect();

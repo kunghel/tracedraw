@@ -63,6 +63,8 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::VectorMosaic => crate::ui::vector_mosaic_docker::vector_mosaic(app, ui),
         DockerTab::PictureMosaic => crate::ui::picture_mosaic_docker::picture_mosaic(app, ui),
         DockerTab::ShapeGenerator => crate::ui::shape_gen_docker::shape_generator(app, ui),
+        DockerTab::PathPattern => crate::ui::path_pattern_docker::path_pattern(app, ui),
+        DockerTab::PaletteGenerator => crate::ui::palette_gen_docker::palette_generator(app, ui),
         DockerTab::MathShapes => crate::ui::math_shapes_docker::math_shapes(app, ui),
         DockerTab::SymbolScatter => crate::ui::symbol_scatter_docker::symbol_scatter(app, ui),
         DockerTab::FrameGenerator => crate::ui::frame_gen_docker::frame_generator(app, ui),
@@ -900,9 +902,34 @@ fn find_replace(app: &mut App, ui: &mut Ui) {
                 "find.properties",
                 "find.properties_desc",
             ));
+        ui.radio_value(&mut st.kind, 3, tr("find.colors"))
+            .rich_tip(crate::ui::tips::keyed("find.colors"));
     });
     if st.kind == 2 {
         find_properties(app, ui, &mut st);
+        app.find_state = st;
+        return;
+    }
+    if st.kind == 3 {
+        // Colours are found and replaced by Replace Color (one colour for
+        // another, in the drawing or the selection) and changed to another
+        // colour model by Convert Colors (#4729, #4704).
+        ui.label(egui::RichText::new(tr("find.colors_note")).weak());
+        ui.horizontal_wrapped(|ui| {
+            let on = app.has_document();
+            if ui
+                .add_enabled(on, crate::ui::btn_icons::Ib::new("menu.tools.replace_color"))
+                .clicked()
+            {
+                app.replace_color_dialog();
+            }
+            if ui
+                .add_enabled(on, crate::ui::btn_icons::Ib::new("menu.tools.convert_colors"))
+                .clicked()
+            {
+                app.convert_colors_dialog();
+            }
+        });
         app.find_state = st;
         return;
     }
@@ -3065,23 +3092,82 @@ fn sheet_number(v: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
-/// The total of column `col` over the top rows (depth 0, so a group and
-/// its objects are not counted twice): `None` unless some value is a
-/// number and every filled one is.
+/// The total of column `col`: each listed object's value counted once,
+/// a group's own value standing for its objects', and the objects of a
+/// group without one counted instead (#3928: groups of priced parts
+/// showed no total). `None` unless some value is a number and every
+/// filled one counted is.
 fn sheet_total(rows: &[SheetRow], col: &str) -> Option<f64> {
     let mut sum = 0.0;
     let mut any = false;
-    for r in rows.iter().filter(|r| r.depth == 0) {
-        let Some((_, v)) = r.data.iter().find(|(k, _)| k == col) else {
-            continue;
-        };
-        if v.trim().is_empty() {
-            continue;
+    // For each depth above the row: whether the object there was counted.
+    let mut counted: Vec<bool> = Vec::new();
+    for r in rows {
+        counted.truncate(r.depth);
+        let under_counted = counted.iter().any(|c| *c);
+        let value = r
+            .data
+            .iter()
+            .find(|(k, _)| k == col)
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty());
+        let take = !under_counted && value.is_some();
+        if take {
+            sum += sheet_number(value.unwrap_or_default())?;
+            any = true;
         }
-        sum += sheet_number(v)?;
-        any = true;
+        counted.push(take);
     }
     any.then_some(sum)
+}
+
+/// A column's total as the sheet shows it: in the column's format when
+/// it is a number's (#4506), else with two decimals.
+fn sheet_total_text(app: &App, col: &str, t: f64) -> String {
+    use tracedraw_core::data_format::DataKind;
+    match app.doc().metadata.data_format(col) {
+        Some(f) if f.kind != DataKind::Date => f.show(&t.to_string()),
+        _ => format!("{t:.2}"),
+    }
+}
+
+/// The sheet as rows of text to print (#4634): the headings, each object
+/// numbered as the sheet numbers it (the objects of its groups
+/// indented), and the totals.
+fn sheet_table(
+    rows: &[SheetRow],
+    cols: &[String],
+    total: impl Fn(&str, f64) -> String,
+) -> Vec<Vec<String>> {
+    let mut out = vec![std::iter::once("#".to_string()).chain(cols.iter().cloned()).collect()];
+    let mut n = 0;
+    for r in rows {
+        let num = if r.depth == 0 {
+            n += 1;
+            n.to_string()
+        } else {
+            format!("{}-", "  ".repeat(r.depth))
+        };
+        let mut line = vec![num];
+        for c in cols {
+            line.push(
+                r.data
+                    .iter()
+                    .find(|(k, _)| k == c)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        out.push(line);
+    }
+    let totals: Vec<String> = cols
+        .iter()
+        .map(|c| sheet_total(rows, c).map(|t| total(c, t)).unwrap_or_default())
+        .collect();
+    if totals.iter().any(|t| !t.is_empty()) {
+        out.push(std::iter::once(tr("docker.data_sheet_total")).chain(totals).collect());
+    }
+    out
 }
 
 /// The object data sheet: the fields of the selected objects (or of the
@@ -3110,6 +3196,7 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
     let mut set_widths: std::collections::HashMap<String, f32> =
         ctx.data(|d| d.get_temp(widths_id)).unwrap_or_default();
     let mut edit: Option<(ShapeId, String, String)> = None;
+    let mut print_sheet = false;
     egui::Window::new(tr("docker.data_sheet"))
         .id(egui::Id::new("object_data_sheet"))
         .open(open)
@@ -3119,6 +3206,11 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
             ui.horizontal(|ui| {
                 ui.label(tr("docker.data_sheet_levels"));
                 ui.add(egui::DragValue::new(&mut levels).range(0..=9));
+                // The sheet as a table in a drawing of its own, to print
+                // (#4634).
+                if ui.add(crate::ui::btn_icons::Ib::new("dialog.print")).clicked() {
+                    print_sheet = true;
+                }
             });
             ui.separator();
             egui::ScrollArea::both().show(ui, |ui| {
@@ -3207,16 +3299,7 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                         ui.strong(tr("docker.data_sheet_total"));
                         for c in &cols {
                             match sheet_total(&rows, c) {
-                                Some(t) => {
-                                    // In the column's format when it is a
-                                    // number's (#4506).
-                                    use tracedraw_core::data_format::DataKind;
-                                    let text = match app.doc().metadata.data_format(c) {
-                                        Some(f) if f.kind != DataKind::Date => f.show(&t.to_string()),
-                                        _ => format!("{t:.2}"),
-                                    };
-                                    ui.strong(text)
-                                }
+                                Some(t) => ui.strong(sheet_total_text(app, c, t)),
                                 None => ui.label(""),
                             };
                         }
@@ -3228,6 +3311,10 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
         d.insert_temp(levels_id, levels);
         d.insert_temp(widths_id, set_widths);
     });
+    if print_sheet {
+        let table = sheet_table(&rows, &cols, |c, t| sheet_total_text(app, c, t));
+        app.print_data_sheet(&table);
+    }
     if let Some((id, field, value)) = edit {
         if let Some(s) = app.doc().find_shape(id) {
             let mut data = s.data.clone();
@@ -3559,7 +3646,7 @@ fn symbols(app: &mut App, ui: &mut Ui) {
             .rich_disabled_tip(crate::ui::tips::keyed("docker.new_symbol"))
             .clicked()
         {
-            app.create_symbol_from_selection();
+            app.create_symbol_and_name();
         }
         // Every group copying the selected one becomes an instance where
         // it stood, labels staying text (#2343).
@@ -3820,10 +3907,27 @@ fn pages(app: &mut App, ui: &mut Ui) {
             app.page_sorter = !app.page_sorter;
         }
     });
+    // The master pages and what they are applied to (#4733).
+    crate::master_pages::master_section(app, ui);
+    // Pages chosen together and what is done to them (#4739).
+    crate::page_batch::batch_section(app, ui);
     let revision = app.engine.revision();
     for (i, (id, name, size)) in pages.iter().enumerate() {
         ui.horizontal_wrapped(|ui| {
             let active = *id == app.page;
+            // A box to choose the page with others (#4739).
+            let mut chosen = app.page_is_chosen(*id);
+            if ui
+                .checkbox(&mut chosen, "")
+                .rich_tip(tr("pages.batch_choose_tip"))
+                .changed()
+            {
+                if ui.input(|i| i.modifiers.shift) {
+                    app.choose_page_range(*id);
+                } else {
+                    app.toggle_page_choice(*id);
+                }
+            }
             // The page's miniature, so a page is found by what it shows,
             // not by its number alone (#2932).
             let (r, resp) =
@@ -3840,8 +3944,13 @@ fn pages(app: &mut App, ui: &mut Ui) {
             {
                 app.goto_page(i);
             }
+            // The page's master page letter (#4733).
+            let label = match app.master_prefix_of(*id) {
+                Some(p) => format!("{}. {name}  [{p}]", i + 1),
+                None => format!("{}. {name}", i + 1),
+            };
             if ui
-                .selectable_label(active, format!("{}. {name}", i + 1))
+                .selectable_label(active, label)
                 .rich_tip_with(|| format!("{name}\n{}", tr("docker.page_list_desc")))
                 .clicked()
             {
@@ -4734,6 +4843,25 @@ mod data_sheet_tests {
         assert_eq!(sheet_total(&rows, "Name"), None);
         assert_eq!(sheet_total(&rows, "Size"), None);
         assert_eq!(sheet_number("$1,250.50"), Some(1250.5));
+        // #3928: a group without a cost of its own totals its objects'.
+        let parts = vec![obj(
+            4,
+            &[("Name", "KIT")],
+            vec![
+                obj(5, &[("Cost", "10")], vec![]),
+                obj(6, &[("Cost", "2.5")], vec![]),
+            ],
+        )];
+        let rows2 = sheet_rows(&parts, 1);
+        assert_eq!(sheet_total(&rows2, "Cost"), Some(12.5));
+        // #4634: the sheet as rows to print, numbered, with the totals.
+        let table = sheet_table(&rows, &sheet_columns(&rows), |_, t| format!("{t:.2}"));
+        assert_eq!(table[0], ["#", "Name", "Cost", "Comments", "Size"]);
+        assert_eq!(table[1][..3], ["1", "ART", "$15.00"]);
+        assert_eq!(table[3][0], "  -");
+        let last = table.last().unwrap();
+        assert_eq!(last[2], "83.00");
+        assert_eq!(table.len(), 5);
     }
 
     /// #4504: a Name field typed in Object Data names the object, as the

@@ -119,6 +119,8 @@ mod pattern_fill_tool;
 mod sprayer_presets;
 mod fit_live;
 mod fit_path;
+mod palette_gen;
+mod path_pattern_app;
 mod focus;
 mod chart;
 mod formula;
@@ -127,6 +129,7 @@ mod symbol_copies;
 mod weave;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_folder;
+mod font_install;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_stats;
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,6 +162,8 @@ mod import_place;
 mod imposition;
 #[cfg(test)]
 mod input_method_tests;
+#[cfg(test)]
+mod small_requests_tests;
 #[cfg(test)]
 mod stress_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,6 +318,10 @@ mod spreadsheet_import;
 mod table;
 mod table_clipboard;
 mod table_external;
+mod master_pages;
+mod page_batch;
+mod table_parts;
+mod table_templates;
 mod table_tool;
 mod templates;
 mod text_editing;
@@ -1282,6 +1291,11 @@ impl eframe::App for Shell {
                 ui.ctx().request_repaint();
             }
         }
+        // Files picked together in File > Open, each once the question
+        // the one before asked is answered (#4954).
+        if !app.open_queue.is_empty() && app.open_next_queued() {
+            ui.ctx().request_repaint();
+        }
         // Files the system opened with the installed browser app (#646).
         #[cfg(target_arch = "wasm32")]
         if !app.closing_all && matches!(app.dialog, crate::ui::dialogs::Dialog::None) {
@@ -1376,6 +1390,8 @@ impl eframe::App for Shell {
         app.refresh_blends();
         // Live fits follow their paths and objects.
         app.refresh_live_fits();
+        // Patterns along paths follow their pattern objects (#4586).
+        app.refresh_path_patterns();
         // Texts set to follow their paths are fitted again (#3571).
         app.refresh_text_follow();
         // Objects of the facing page selected with the current page's go

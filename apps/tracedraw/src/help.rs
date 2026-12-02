@@ -84,6 +84,8 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         | Dialog::RenameGuide { .. } => {
             "objects/objects-and-layers#rename"
         }
+        Dialog::NameSymbol { .. } => "objects/symbols",
+        Dialog::NudgeDistance { .. } => "pages-layout/document-options#rulers",
         Dialog::DocumentProperties(_) => "pages-layout/document-properties",
         Dialog::ConfirmClose => "get-started/open-and-save#closing",
         Dialog::ConfirmResetSettings => "customize/reset-settings",
@@ -111,6 +113,8 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::Formula(_) => "objects/formulas",
         Dialog::TransformEach(_) => "objects/transforming#transform-each",
         Dialog::Flare(_) => "objects/light-flare",
+        Dialog::Calendar(_) => "objects/tables",
+        Dialog::Impact(_) => "objects/shape-generator",
         Dialog::Serials(_) => "objects/serial-numbers",
         Dialog::Chart(_) => "objects/charts",
         Dialog::Pins(_) => "effects/bend-with-pins",
@@ -274,6 +278,8 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::VectorMosaic => "effects/mosaics#vector-mosaic",
         DockerTab::PictureMosaic => "effects/mosaics#picture-mosaic",
         DockerTab::ShapeGenerator => "objects/shape-generator",
+        DockerTab::PathPattern => "effects/pattern-along-path",
+        DockerTab::PaletteGenerator => "color/palette-generator",
         DockerTab::MathShapes => "objects/math-shapes",
         DockerTab::SymbolScatter => "effects/symbol-scatter",
         DockerTab::FrameGenerator => "effects/frame-generator",

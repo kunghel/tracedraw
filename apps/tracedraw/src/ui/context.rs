@@ -8,6 +8,8 @@ use crate::ui::dialogs::Dialog;
 use crate::ui::menus::{
     body, check, item, item_label_keyed, menu_popup_style, radio, sep, sub, CLIP_EDIT_KEY,
 };
+use crate::ui::btn_icons::IconUi as _;
+use crate::ui::tips::RichTip as _;
 use egui::{Response, Ui};
 use tracedraw_core::{document::ShapeKind, Command, ShapeId};
 
@@ -127,8 +129,62 @@ pub(crate) fn menu_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
     } else if app.selection.is_empty() {
         page_menu(app, ui, close);
     } else {
+        if app.tool == Tool::ShapeBuilder {
+            builder_colors(app, ui, p, close);
+        }
         object_menu(app, ui, close);
     }
+}
+
+/// The Shape Builder's colours (#4744), at the top of its right-click
+/// menu: the fill and outline of the shapes it builds next, an eyedropper
+/// taking both from the object under the right click, and the way back
+/// to the colours of the objects they come from.
+fn builder_colors(app: &mut App, ui: &mut Ui, p: tracedraw_core::Point, close: &mut bool) {
+    use tracedraw_core::{Color, Fill, Stroke};
+    ui.horizontal(|ui| {
+        ui.label(tr("context.builder_fill"));
+        let mut c = match &app.builder.fill {
+            Some(f) => f.preview_color().unwrap_or(Color::WHITE),
+            None => Color::BLACK,
+        };
+        if crate::ui::color_picker::color_button(ui, &mut c) {
+            app.builder.fill = Some(Fill::Solid(c));
+        }
+    })
+    .response
+    .rich_tip(crate::ui::tips::keyed("context.builder_fill"));
+    ui.horizontal(|ui| {
+        ui.label(tr("context.builder_outline"));
+        let current = app.builder.outline.clone().flatten();
+        let mut c = current.as_ref().map_or(Color::BLACK, |st| st.color);
+        if crate::ui::color_picker::color_button(ui, &mut c) {
+            let mut st = current.unwrap_or_else(|| Stroke::hairline(c));
+            st.color = c;
+            app.builder.outline = Some(Some(st));
+        }
+    })
+    .response
+    .rich_tip(crate::ui::tips::keyed("context.builder_outline"));
+    if ui
+        .ibutton("context.builder_eyedropper")
+        .rich_tip(crate::ui::tips::keyed("context.builder_eyedropper"))
+        .clicked()
+    {
+        app.builder_take_colors_at(p);
+        *close = true;
+    }
+    let chosen = app.builder.fill.is_some() || app.builder.outline.is_some();
+    if ui
+        .add_enabled(chosen, crate::ui::btn_icons::Ib::new("context.builder_own_colors"))
+        .rich_tip(crate::ui::tips::keyed("context.builder_own_colors"))
+        .clicked()
+    {
+        app.builder.fill = None;
+        app.builder.outline = None;
+        *close = true;
+    }
+    ui.separator();
 }
 
 /// Opens Text > Change Case for the text under the right click: a text
@@ -375,6 +431,19 @@ fn table_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
         }
         if ci(ui, close, "menu.table.split_into_columns", "", true) {
             app.open_table_count(TableCountKind::SplitCols);
+        }
+        // A table in parts (#4691).
+        sep(ui);
+        let split = app.table_split_row().is_some();
+        if ci(ui, close, "menu.table.split_table", "", split) {
+            app.table_split_here();
+        }
+        let parts = app.table_is_part();
+        if ci(ui, close, "menu.table.attach_parts", "", parts) {
+            app.table_attach_parts();
+        }
+        if ci(ui, close, "menu.table.flow_pages", "", true) {
+            app.table_flow_to_pages();
         }
     });
 }
@@ -1050,7 +1119,7 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
         }
         "context.create_symbol" => {
             if ci(ui, close, "context.create_symbol", "", true) {
-                app.create_symbol_from_selection();
+                app.create_symbol_and_name();
             }
         }
         "menu.object.add_dimensions" => {
@@ -1092,6 +1161,24 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 ) {
                     app.edit_symbol_instance(id);
                 }
+            }
+        }
+        "menu.object.symbol_revert" => {
+            // Symbol instances back to ordinary objects, as Object >
+            // Symbol > Revert to Objects does (#4844).
+            let has_instance = app.selected_shapes().iter().any(|s| {
+                matches!(s.kind, tracedraw_core::ShapeKind::SymbolInstance { .. })
+            });
+            if has_instance
+                && ci(
+                    ui,
+                    close,
+                    "menu.object.symbol_revert",
+                    "",
+                    app.clip_frame_edit.is_none(),
+                )
+            {
+                app.revert_symbol_instances();
             }
         }
         "context.internet_links" => {
@@ -1439,6 +1526,13 @@ fn page_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
                 app.dialog = Dialog::RenamePage { name };
             }
         }
+        "pages.master_menu" => {
+            // The page's master page (#4733).
+            let page = app.page;
+            sub(ui, "pages.master_menu", |ui| {
+                crate::master_pages::master_menu_items(app, ui, page, close);
+            });
+        }
         "menu.layout.page_size" => {
             if ci(ui, close, "menu.layout.page_size", "", true) {
                 app.dialog = crate::ui::dialogs::page_size_dialog(app);
@@ -1556,6 +1650,22 @@ mod context_menu_settings_tests {
 
     fn has_row(rows: &[String], key: &str) -> bool {
         rows.iter().any(|row| row == key)
+    }
+
+    /// #4844: a symbol instance's right-click menu has Revert to
+    /// Objects beside Edit Symbol; another object's menu has neither.
+    #[test]
+    fn a_symbol_instance_menu_reverts_it_to_objects() {
+        let mut app = object_app();
+        assert!(!has_row(&drawn_rows(&mut app), "menu.object.symbol_revert"));
+        app.create_symbol_from_selection();
+        let id = app.selected_symbol_instance().expect("an instance");
+        let rows = drawn_rows(&mut app);
+        assert!(has_row(&rows, "menu.object.symbol_edit"), "{rows:?}");
+        assert!(has_row(&rows, "menu.object.symbol_revert"), "{rows:?}");
+        app.select(vec![id]);
+        app.revert_symbol_instances();
+        assert!(app.selected_symbol_instance().is_none());
     }
 
     #[test]

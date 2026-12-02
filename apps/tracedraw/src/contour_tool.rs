@@ -500,7 +500,13 @@ impl App {
                     if !placed.bounds().inflate(tol, tol).contains(p) {
                         return;
                     }
-                    if let Some((q, d)) = crate::canvas::nearest_on_path(&placed.page_path(), p) {
+                    // Only parts inside the pick radius, and nearer than
+                    // the best found on earlier objects, are looked at
+                    // (#4931); an equal distance keeps the earlier one.
+                    let limit = best.map_or(tol, |(_, bd)| bd);
+                    if let Some((q, d)) =
+                        crate::canvas::nearest_on_path_within(&placed.page_path(), p, limit)
+                    {
                         if best.is_none_or(|(_, bd)| d < bd) {
                             *best = Some((q, d));
                         }
@@ -877,6 +883,30 @@ mod tests {
                 _ => assert_eq!(children, 0, "one ring stays an object"),
             }
             assert_eq!(app.break_apart_label(), "menu.object.break_apart");
+        }
+    }
+
+    /// Break Contour Group Apart keeps the object's place in the stack:
+    /// an object that was above it stays above the object and its rings
+    /// (#4948).
+    #[test]
+    fn break_apart_keeps_the_contour_below_an_object_above_it() {
+        for steps in [1u32, 3] {
+            let mut app = App::headless();
+            let below = square(&mut app);
+            let above = square(&mut app);
+            app.select(vec![below]);
+            app.contour.direction = ContourDirection::Outside;
+            app.contour.steps = steps;
+            app.add_contour();
+            app.break_apart();
+            let (layer, top) = app.doc().locate(above).expect("above");
+            let shapes = &app.doc().layer(layer).expect("layer").shapes;
+            assert_eq!(top, shapes.len() - 1, "the object above stays on top");
+            for id in &app.selection {
+                let (_, i) = app.doc().locate(*id).expect("piece");
+                assert!(i < top, "a piece went above the other object");
+            }
         }
     }
 

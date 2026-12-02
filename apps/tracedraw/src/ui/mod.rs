@@ -63,7 +63,9 @@ pub mod export_docker;
 pub mod quick_export_docker;
 pub mod extrude_bar;
 pub mod field;
+pub mod calendar;
 pub mod flare;
+pub mod impact;
 pub mod serials;
 pub mod fill_tool_bars;
 pub mod focus_bar;
@@ -169,6 +171,8 @@ pub mod transform_docker;
 pub mod transform_each;
 pub mod transparency_docker;
 pub mod shape_gen_docker;
+pub mod path_pattern_docker;
+pub mod palette_gen_docker;
 pub mod fill_gallery;
 pub mod grid_docker;
 pub mod math_shapes_docker;
@@ -354,6 +358,9 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     let steps = app.step_merge_start();
     // The Color Eyedropper's sample of the window's pixels (#3040).
     app.screen_sample_frame(ui.ctx());
+    // Shift pressed and let go alone switches the Colour Eyedropper
+    // between Select and Apply (#4723).
+    app.eyedropper_shift_tap_frame(ui.ctx());
     // Tab and Shift+Tab stay in the window that has the focus (#1258).
     tab_focus::begin(ui.ctx());
     // The interface keeps inside the screen's safe area: clear of the
@@ -435,6 +442,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.step_preview_shown = false;
     app.doc_palette_rect = None;
     app.color_styles_rect = None;
+    app.objects_layer_rows.clear();
     app.palette_strip_rects.clear();
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
@@ -1388,7 +1396,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // A guideline or the ruler origin dragged out of the rulers
     // follows the pointer until release.
-    if app.shows_other_pages() && two_fingers.is_none() {
+    if app.shows_other_pages() && two_fingers.is_none() && !app.page_batch.picking {
         let press = ui.input(|i| {
             i.pointer
                 .primary_pressed()
@@ -1410,6 +1418,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         && !rulers::ruler_drag(app, ui)
         && !app.comments_pointer(&response)
         && !app.perspective_pointer(&response)
+        && !app.page_pick_pointer(&response, mods)
     {
         app.canvas_input(&response, mods);
     }

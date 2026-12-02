@@ -104,6 +104,88 @@ fn inks_of(colors: &[Color]) -> [bool; 4] {
     }
 }
 
+/// `found`, read back from the screen colour `rgb` (0..1), with each ink
+/// moved to an amount the colours under the pointer use (alone, or two
+/// of them overprinted, as Multiply mixes them), or to a whole percent,
+/// when the screen shows that colour the same to within two levels of
+/// 255. The screen keeps only 256 levels a channel, so a yellow of Y100
+/// read back as Y98 and cyan over yellow as C96 Y100 (#4784).
+fn snap_to_known_inks(found: Color, rgb: [f32; 3], known: &[Color]) -> Color {
+    let Color::Cmyk { c, m, y, k } = found else {
+        return found;
+    };
+    let found = [c, m, y, k];
+    let inks: Vec<[f32; 4]> = known
+        .iter()
+        .map(|c| match c {
+            Color::Spot { .. } => c.process(),
+            c => *c,
+        })
+        .filter_map(|c| match c {
+            Color::Cmyk { c, m, y, k } => Some([c, m, y, k]),
+            _ => None,
+        })
+        .take(12)
+        .collect();
+    let mut options: [Vec<f32>; 4] = Default::default();
+    for (i, o) in options.iter_mut().enumerate() {
+        let mut add = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if !o.iter().any(|w| (w - v).abs() < 1e-4) {
+                o.push(v);
+            }
+        };
+        add(found[i]);
+        if found[i] == 0.0 {
+            continue;
+        }
+        for a in &inks {
+            add(a[i]);
+            for b in &inks {
+                add(a[i] + b[i]);
+            }
+        }
+        add((found[i] * 100.0).round() / 100.0);
+        o.truncate(10);
+    }
+    let target = rgb.map(|v| (v * 255.0).round());
+    let off = |v: [f32; 4]| -> f32 {
+        let o = Color::Cmyk { c: v[0], m: v[1], y: v[2], k: v[3] }.to_rgb_f32();
+        (0..3)
+            .map(|i| ((o[i] * 255.0).round() - target[i]).abs())
+            .fold(0.0, f32::max)
+    };
+    // Each ink is "known" when it is an amount a colour under the pointer
+    // uses: the reading with the most known inks wins, then the closest.
+    let is_known = |i: usize, v: f32| {
+        v == 0.0
+            || inks.iter().any(|a| {
+                (a[i] - v).abs() < 1e-4
+                    || inks.iter().any(|b| ((a[i] + b[i]).min(1.0) - v).abs() < 1e-4)
+            })
+    };
+    let mut best = (found, 0usize, off(found));
+    for &c in &options[0] {
+        for &m in &options[1] {
+            for &y in &options[2] {
+                for &k in &options[3] {
+                    let v = [c, m, y, k];
+                    let e = off(v);
+                    if e > 2.0 {
+                        continue;
+                    }
+                    let n = (0..4).filter(|&i| is_known(i, v[i])).count();
+                    if n > best.1 || (n == best.1 && e < best.2) {
+                        best = (v, n, e);
+                    }
+                }
+            }
+        }
+    }
+    let [c, m, y, k] = best.0;
+    Color::Cmyk { c, m, y, k }
+}
+
 /// The CMYK colour made of the inks in `inks` only that the screen shows
 /// as `rgb` (0..1), each ink in whole tenths of a percent: what a
 /// gradient, a see-through or merged object of those inks shows, read
@@ -405,6 +487,42 @@ impl App {
         self.eyedropper_sampling(resample) || self.pending_palette_sample
     }
 
+    /// Shift pressed and let go with nothing else (no click, no other key
+    /// or modifier) while the Colour Eyedropper is the tool: Select
+    /// becomes Apply (once a colour was sampled) and Apply becomes Select
+    /// (#4723). Shift+click still puts the colour on the outline.
+    pub fn eyedropper_shift_tap_frame(&mut self, ctx: &egui::Context) {
+        if self.tool != crate::tools::Tool::ColorEyedropper || ctx.text_edit_focused() {
+            self.eyedropper_shift_tap = None;
+            return;
+        }
+        let (shift, other) = ctx.input(|i| {
+            let m = i.modifiers;
+            let other = m.ctrl
+                || m.alt
+                || m.command
+                || i.pointer.any_down()
+                || i.pointer.any_pressed()
+                || i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))
+                });
+            (m.shift, other)
+        });
+        match (self.eyedropper_shift_tap, shift) {
+            (None, true) => self.eyedropper_shift_tap = Some(!other),
+            (Some(clean), true) => self.eyedropper_shift_tap = Some(clean && !other),
+            (Some(true), false) if !other => {
+                self.eyedropper_shift_tap = None;
+                if self.eyedropper_apply {
+                    self.eyedropper_apply = false;
+                } else if self.eyedropper_color.is_some() {
+                    self.eyedropper_apply = true;
+                }
+            }
+            (_, false) => self.eyedropper_shift_tap = None,
+        }
+    }
+
     /// Does the Colour Eyedropper wait to sample (Select mode)?
     pub fn eyedropper_sampling(&self, resample: bool) -> bool {
         self.tool == crate::tools::Tool::ColorEyedropper
@@ -602,7 +720,9 @@ impl App {
     /// (#4672), else converted.
     fn shown_in_model(&self, c: Color, m: &'static str, p: Point) -> Color {
         if m == "CMYK" {
-            cmyk_shown_as(c.to_rgb_f32(), inks_of(&self.colors_at(p)))
+            let known = self.colors_at(p);
+            let rgb = c.to_rgb_f32();
+            snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&known)), rgb, &known)
         } else {
             c.convert_to(m)
         }
@@ -886,7 +1006,7 @@ impl App {
             let reach = crate::interaction::outline_reach(s, s.transform);
             let tol = self.object_pick_tol();
             if reach > 0.0
-                && crate::canvas::distance_to_path(&s.page_path(), p) <= reach.max(tol * 0.5)
+                && crate::canvas::path_within(&s.page_path(), p, reach.max(tol * 0.5))
             {
                 return Some(st.color);
             }
@@ -903,7 +1023,7 @@ impl App {
                 let st = s.stroke.as_ref()?;
                 let reach = crate::interaction::outline_reach(s, s.transform);
                 let tol = self.object_pick_tol();
-                (crate::canvas::distance_to_path(&s.page_path(), p) <= (tol * 1.5).max(reach + tol))
+                crate::canvas::path_within(&s.page_path(), p, (tol * 1.5).max(reach + tol))
                     .then_some(st.color)
             }
         }
@@ -1111,9 +1231,13 @@ impl App {
             self.pick_mask_color_at(p);
         } else {
             let apply = self.eyedropper_apply && self.eyedropper_color.is_some() && !resample;
+            // Started from the status bar's outline part: the colour goes
+            // to the outline, as with Shift (#4671); sampling still reads
+            // the fill first.
+            let to_outline = shift || self.eyedropper_to_outline;
             if apply {
                 if let Some(c) = self.eyedropper_color {
-                    self.apply_color_at(p, c, shift);
+                    self.apply_color_at(p, c, to_outline);
                 }
                 if self.settings.eyedropper_sample_after_apply {
                     self.eyedropper_apply = false;
@@ -1130,7 +1254,7 @@ impl App {
                 if from_selection {
                     self.keep_sampled_color(c);
                 } else {
-                    self.took_sampled_color(c, shift);
+                    self.took_sampled_color(c, to_outline);
                 }
             }
         }
@@ -1179,6 +1303,15 @@ impl App {
         self.set_tool(crate::tools::Tool::ColorEyedropper);
         self.eyedropper_apply = false;
         self.mask.picking = false;
+        self.eyedropper_to_outline = false;
+    }
+
+    /// The eyedroppers beside the status bar's fill and outline (#4671):
+    /// the Color Eyedropper, sampling; the colour then goes to the fill
+    /// of the objects clicked, or to their outline from the outline part.
+    pub fn status_eyedropper(&mut self, outline: bool) {
+        self.docker_eyedropper();
+        self.eyedropper_to_outline = outline;
     }
 
     /// Esc or the Select Color button: back to sampling.
@@ -1355,6 +1488,28 @@ mod tests {
     /// #4672: a CMYK gradient reads its own inks at its ends (yellow
     /// C0 M0 Y100 came back C3 M0 Y88), and a drop shadow cast over the
     /// object beneath darkens what is read there.
+    /// #4784: a screen colour a level or two off an ink amount the
+    /// colours there use reads back as that amount: Y100 at the end of a
+    /// red to yellow gradient, cyan and yellow overprinted as C100 Y100.
+    #[test]
+    fn cmyk_readings_snap_to_the_inks_in_use() {
+        let cmyk = |c: f32, m: f32, y: f32, k: f32| Color::Cmyk { c, m, y, k };
+        let red = cmyk(0.0, 1.0, 1.0, 0.0);
+        let yellow = cmyk(0.0, 0.0, 1.0, 0.0);
+        let cyan = cmyk(1.0, 0.0, 0.0, 0.0);
+        let near = |col: Color, d: f32| {
+            let o = col.to_rgb_f32();
+            [o[0], (o[1] - d / 255.0).max(0.0), o[2]]
+        };
+        let rgb = near(yellow, 1.0);
+        let read = snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&[red, yellow])), rgb, &[red, yellow]);
+        assert_eq!(read, yellow);
+        let both = cmyk(1.0, 0.0, 1.0, 0.0);
+        let rgb = near(both, 1.0);
+        let read = snap_to_known_inks(cmyk_shown_as(rgb, inks_of(&[cyan, yellow])), rgb, &[cyan, yellow]);
+        assert_eq!(read, both);
+    }
+
     #[test]
     fn cmyk_gradients_and_shadows_read_as_shown() {
         use tracedraw_core::style::{Fountain, FountainKind};
@@ -1752,6 +1907,49 @@ mod tests {
     /// Ctrl+click in Apply mode samples again, with either eyedropper,
     /// and changes nothing on the drawing; the colour eyedropper's
     /// Ctrl+Shift+click reads the outline first (#1302).
+    /// #4723: Shift pressed and let go alone switches Apply and Select;
+    /// Shift held through a click does not.
+    #[test]
+    fn a_shift_tap_switches_select_and_apply() {
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::ColorEyedropper;
+        app.eyedropper_color = Some(Color::rgb8(10, 20, 30));
+        app.eyedropper_apply = true;
+        let ctx = egui::Context::default();
+        let mut step = |app: &mut App, shift: bool, events: Vec<egui::Event>| {
+            let mods = egui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let mut all = vec![egui::Event::ModifiersChanged(mods)];
+            all.extend(events);
+            let input = egui::RawInput {
+                events: all,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.eyedropper_shift_tap_frame(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        step(&mut app, true, Vec::new());
+        step(&mut app, false, Vec::new());
+        assert!(!app.eyedropper_apply, "to Select");
+        step(&mut app, true, Vec::new());
+        step(&mut app, false, Vec::new());
+        assert!(app.eyedropper_apply, "back to Apply");
+        // Shift with a key pressed meanwhile: no switch.
+        step(&mut app, true, Vec::new());
+        let key = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        step(&mut app, true, vec![key]);
+        step(&mut app, false, Vec::new());
+        assert!(app.eyedropper_apply, "kept");
+    }
+
     #[test]
     fn ctrl_click_samples_again_in_apply_mode() {
         let mut app = App::headless();

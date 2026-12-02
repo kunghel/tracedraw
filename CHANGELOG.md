@@ -6,6 +6,185 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Pick: a click in a hole of a filled curve (a ring, a shape with cut-outs) picks the object that shows through the hole, as the curve is drawn, with "Treat all objects as filled" on too (#4956).
+- Guidelines: a slanted guideline dragged near an object snaps to its nodes, sides and centre, as upright and level ones do; every guideline dragged near a text's baseline snaps to the baseline (#4967).
+- Break Apart Keeping Holes: letters cut out of a shape come apart from it, each keeping its own counters, and parts nested deeper keep their own holes (#3700).
+- Print: the Preview pane button of the Print dialog shows the sheet as it will print beside the settings, updated as they change, with < and > to page through the sheets (#4837).
+- .cdr: rectangles saved as version 21 or later keep their corners, round, scalloped or chamfered and each its own size, instead of becoming curves, so they open as rectangles again with their corners still editable (#1238).
+- Text frames: the overflow marks of thousands of shown text frames are kept instead of all cleared past 4,000, and a frame already drawn is not laid out again to know whether its text overflows (#4941).
+- Text: the text cache key is made without building a string, and the cache is split in 16 parts that are read without waiting on each other; drawing 10,000 labels from 4 threads takes about a third less time (#4943).
+- Text: texts measured only for their box no longer push out the outlines the next render needs, and laid-out runs are kept by their memory size instead of a count of 64 (#4944).
+- Text: glyph outlines are read from the font once and reused, and shaping reuses the parsed font (#4946).
+- Text wrap: paragraph frames skip wrap objects that cannot reach them before their outlines are moved and flattened (#4951).
+- Text: an empty text is not laid out a second time for its box (#4952).
+- Text: the parts of one text painted in different colours share one shaping, and the merged outline of a stroked text is kept between renders (#4953).
+- Rendering: paths go to the rasterizer with their points moved to the screen as they are added, without a moved copy of each path (#4947).
+- Break Apart: the pieces of a contour group stay where the group was in the stacking order, below the objects that were above it, instead of moving to the front (#4948).
+- Grid: on a page with a background colour the grid is drawn over the page, so it no longer disappears inside the page (#4914).
+- Options > Pick Tool: a "Pick text only on its letters" box; when it is on, a click in the hole of a letter or between letters picks the object below the text (#4956).
+- Export: when each page goes to its own file, "Name files with page names" names each file after its page; pages with no name keep the numbered name (#4674).
+- Guides panel: the presets and user defined guidelines (margins, columns, a grid with rows, columns and gaps) from Document Setup, to add several guidelines at once (#4939).
+- Selection: a click near a long curve tests only the segments whose control points come within the pick distance, and stops at the first close enough; nearest points skip segments farther than the best found (#4930).
+- Contour tool: dragging a contour guide past many curves looks only at outline parts inside the pick radius and nearer than the best found so far (#4931).
+- Pick tool: the first-node marks of long curves are read from the subpath starts without listing every node (#4928).
+- Shape tool: on curves with many nodes, markers and outline pieces off the canvas are not drawn, chosen nodes are looked up in a set, the node under the pointer is found without copying the curve, and a drag of many nodes moves the curve once per pointer move (#4929).
+- Import: the check whether a single outline crosses itself sweeps its segments by their boxes instead of testing every pair, and checks outlines of up to 200,000 segments (#4926).
+- Variable-width and brush outlines: a kept outline band is handed over without copying, and its key takes about 2.5 times less time (#4927).
+- Object > Insert > Impact Lines: rays round an empty middle or parallel speed lines as one filled curve, with the number of rays, size, width, random length and width variation, tapered or even rays, rotation and colour (#4850).
+- .cdr: text fitted to a curve and stretched sideways follows the curve on the page with its letters unstretched, sitting where the file has them (#4818).
+- .cdr: a tinted grayscale lens opens as that lens, in its colour, instead of a solid object over the drawing (#4252).
+- .cdr: an empty line takes the size set for it, not the size of the letters before it; the same goes for an empty last line in any text (#4907).
+- .cdr: paragraph text frames saved by TraceDraw open in TraceDraw again as frames, still linked from frame to frame; other programs see the text lines as before (#4716, #3324).
+- .cdr import: less free memory never lets a file's pictures decode larger; only an unknown reading counts as 2 GiB free (#4899).
+- Print: booklets with 32 and 64 pages on each side of the sheet, folded into signatures of 64 and 128 pages (#4877).
+- Print Preview opened from the Print dialog goes back to it on Close, with the choices made in the preview (#4531).
+- Import: while placing, Enter centers the import on the page and Space keeps it where the file has it; the Shelf's item menu and Alt+double click place an item where it was when it went on the Shelf (#4532).
+- Export: "Export pages to separate files" writes each page of a PDF, PostScript or other multi-page format to a file of its own, numbered by page (#4875).
+- TIFF export: a Compression choice (None, LZW, ZIP; LZW at first), the export resolution recorded in the file, and Transparent background offered for TIFF too (#4802).
+- Object > Insert > Calendar: a year or a single month made of tables, with the months across, the first day of the week, the language of the names, the cell and text size, the font and the colour of Sundays (and Saturdays) (#4662).
+- Canvas: objects let go after a move draw again only the part of the page they left and the part they cover now, when nothing else changed and each paints inside its box, instead of the whole page (#4556).
+- Canvas: each frame of a live drag of small objects draws only the part they covered in the frame shown and the part they cover now, objects above them included, instead of the whole frame (#4483).
+- Canvas: the picture reaches a little past the canvas on every side, so the edge a short pan uncovers is sharp at once instead of the small backdrop (#4291).
+- Table split: no header row is repeated on the split-off part unless Table Options > Repeat header rows asks for one (#4881); a row added to the first part of a split table pushes its last row on into the next part, so the parts act as one table (#4882).
+- Table Options: the rounded corners choices are listed in the menu itself; the drop-down list closed as soon as it was clicked (#4884).
+- Bullets and numbering: in an empty bulleted paragraph the caret stands past the bullet, where the text will start, not over the bullet or number (#4887).
+- Linked text frames: typing into empty linked frames shows the text; a frame left empty by the flow had no run to type into (#4889).
+- Text property bar: a font name longer than its box shows from its start ("Arial Black", not "ial Black") (#4890).
+- Linked text frames over several pages: only the frames of the page shown are joined by a line; a link to another page is a short arrow with that page's number, instead of lines across the page (#4891).
+- Clip frame bar: a clip frame inside the contents being edited shows its Edit, Select Contents, Extract and Fit buttons, and Finish shows how many levels it goes back out of (#4864).
+- Object > Clip Frame: Create Empty Clip Frame, as in the right-click menu (#4859).
+- Properties > Character: dragging in the text fill's colour picker adds only the colour let go on to the document palette, not every shade passed over (#4869).
+- Shortcuts: an Alt combination set for a command in Options > Customization runs it while typing in a text too, instead of typing its letter over the selected characters (#4871).
+- Star tool: draws stars again after the points of a selected polygon were changed on the property bar; that set the star sharpness to 0, and the Star tool drew plain polygons from then on, also after a restart (#4857).
+- Page size: after the page size changes, the page fills the window again, centred, as a new drawing of that size opens; turning it to Portrait or Landscape still keeps the zoom (#4896).
+- Snapping: objects, text frames and nodes snap to the page margins set in Document Setup > Layout, as to the page's edges, and the alignment guides line up with them (#4894).
+- Page border: every side shows the same thickness at every zoom and place when the display is scaled (125 %, 150 %); a side fell between two pixels and looked thicker or fainter (#4883).
+- Shortcuts: Zoom to Selected, Zoom to Page, Zoom to Page Width and Zoom to Page Height, and the AI Generate button, take a key in Options > Customization > Commands (#4727).
+- Shape tool: a dragged node snaps onto the line of its own straight side, past the side's end, so the side gets longer or shorter in line (#4851).
+- Dialogs: a dialog whose height changes with its options (Export) keeps its title bar in place and grows or shrinks at the bottom, instead of jumping as it was centred again (#4879).
+- Shape Builder with an angled grid (isometric and the like): a cell's subdivisions cut the objects only while the window shows them; hidden, they made parts along lines that were not there (#4853, #4855).
+- Colour Eyedropper: Shift pressed and let go on its own switches between Select and Apply; Shift held while clicking still puts the colour on the outline (#4723).
+- File > Open: several PDF files picked together all open, each waiting until the question how to read the one before's text is answered; the second question took the first one's place, so only one PDF opened (#4954).
+- Tables: the table property bar has top, center and bottom alignment for the selected cells, beside left, center and right (#4915).
+- Properties > Outline: the built-in arrowheads' names are in the interface language (#4932).
+- Font Manager on Linux: in the Flatpak, Install for Me puts the fonts in the user's own font folder, where every program finds them, not in the app's folder under ~/.var/app (#4937).
+- Quick Silhouette Trace: the silhouette is traced as Line Art traces, smooth curves with few nodes, not the stepped outline of the pixels (#4911).
+- Palettes panel: in a narrow panel the rows of the selected bar go on a line of their own instead of over the swatch size's name (#4936).
+
+## 0.57.1 (2026-12-02)
+
+- Replace Color can change a color in fills only or in outlines only, besides both (#4704).
+- QR codes: Properties sets the error correction (Low 7 % to High 30 %, or automatic), the light margin round the code, and the frame's line width and its text size (#4637, #4511).
+- Paste: cells copied in a spreadsheet paste as a table on Windows and Linux too; the desktop paste took the spreadsheet's drawing of them (#4633).
+- Going to another page keeps the view: Same view on every page is on by default (turned on once for older preferences), and with it off a page not shown yet opens at the same place from its centre instead of centred (#4878, #4538).
+- Connectors: dragging an end with the Shape tool shows the anchors of the object under the pointer (#3860).
+- Effects list: Edit on an effect switches to the tool that edits it besides opening its panel (#4536).
+- Layout > Edit Across Layers switches the Objects panel's setting and can take a shortcut (#4873).
+- Text: the Character section's OpenType row has a numbered toggle for each stylistic set the font has (ss01 to ss20) (#4893).
+- Export: PDF compression (Compress pictures, Target file size and page size) starts off at each export instead of being kept (#4617).
+- Curves: dragging a node or handle of one curve no longer copies the whole drawing at every move of the pointer when nothing follows that curve (#4904).
+- .cdr import: the first draw of an embedded picture takes the pixels the import already decoded instead of inflating the PNG again (#4292).
+- Canvas: a test now covers a quick or outline-view move keeping the picture from before the move on screen until the moved drawing's picture is ready (#4554).
+- Objects panel: in a long layer the rows out of sight are laid out together, a collapsed layer no longer walks its objects with nothing selected, and the Properties fill winding and Summary no longer copy or rescan the selection every frame (#4521).
+- Drawing: an instance of a plain symbol off the view is left out of the bands' lists like any plain object, instead of being queued in every band (#4557).
+- Canvas: once the view rests, a page with large meshes, conical, square or point gradients or textures is drawn once more at full quality, so the picture left on screen is as sharp as an export (#4902).
+- Snapping: a long curve under the pointer gives only its pieces near the pointer, kept for the drawing's revision, instead of all its segments at every move (#4905).
+- Property bar and toolbox: a bar longer than the window shows its first item whole again; since 0.57.0 its start was cut by the width of the hidden back button (#4885).
+
+## 0.57.0 (2026-12-02)
+
+- Copy on Windows: the copy also goes as an old metafile of our own, fine-grained; programs that paste that kind got one Windows made at the screen's pixels, and curves came in as steps (#4835).
+- Master pages: Layout > Master Pages and the top of the Pages panel make A, B, C... master pages, each with a picture of it (the left and the right page side by side with facing pages). A master page goes on every page at first and is applied to the current page, to pages typed such as 1-4, 7, or from the page's right-click menu; whatever is drawn on it shows at once on all its pages, and a page added after another takes its master page (#4733).
+- Pages chosen together: tick pages in the Pages panel (Shift for a range), Layout > Select All Pages, or Layout > Select Pages to click or drag over pages in the Multipage View; the chosen pages are turned a quarter, upside down or by any angle, flipped, scaled, given one size or deleted in one undo step (#4739).
+- Tables in parts: Text > Table > Split Table makes the rows from the active cell a table of its own just below, header rows repeated on top; Attach Table Parts joins them again and Flow Table to Pages carries a long table on over the next pages, adding pages when needed. A dashed line links the parts, with "Continues on page N" (#4691).
+- Tables: rounded corners (outer, top, bottom, every cell apart or the cells together) with the radius typed, and Table Styles that give the whole table borders, a header, tinted rows and rounding in one step (#4688).
+- Font Manager: Font > Install for Me (All Programs) and Install for All Users copy the chosen fonts into the system's font folder and register them, so every program has them and they stay through updates; installing for all users asks for an administrator's permission when needed (#4650).
+- Resample > Save As: the save dialog offers JPG, PNG and PDF, the type chosen in Resample first, and a new name ending in another of them is saved as that type, without going back to Resample (#4185).
+- Save As: the type and `.cdr` version a drawing was saved as are where Save As starts for the next new drawing; they went back to the default each time (#4195).
+- Paste: one column of spreadsheet cells, copied with only a metafile of them beside, comes in as a table in its own characters; the metafile won, and letters such as Cyrillic came in as question marks (#4555).
+- Effects > Pattern Along Path: one or more objects laid along a path and bent with it, live: single or repeated copies, at their own length or stretched to fill the path, width, spacing, normal and tangential offsets (in lengths or pattern units), vertical, flip and reverse; a closed path is followed round with no seam, the pattern object stays linked so its changes reach every copy, and a warning shows where the path bends tighter than the pattern is wide. The path and pattern can be two selected objects or a path and the clipboard (#4586).
+- Grid effect: a Mosaic section with random gaps, the row shift in % of a cell, every other copy mirrored across or up and down by columns or rows, size and rotation changing from top to bottom, left to right, across the diagonal or at random, minimize gaps, and gradient or pattern fills spread over the whole mosaic; a diamond handle drags the row shift (#4624).
+- Bend with Pins: Rigid, Flexible and Distort modes, a mesh in the preview that bends with the selection, and bitmaps bend too; in the image editor the warp tool can bend a layer with pins instead of a grid (#4804).
+- Palette Generator panel: palettes of 3 to 10 colours from a base colour by eight harmony rules, locked colours kept while Generate (or Space) makes the rest again, one colour or the whole palette moved in hue, saturation and lightness, and a gallery of saved palettes with names, tags and collections; a palette goes onto the selection (lightest on the largest object, darkest on text), into the document palette, My Palettes or colour styles, to a palette file or to the clipboard as hex (#4564).
+- Merging overlapping parts with a drag: Segments only on the property bar works on the outline segments between crossings, never on areas: a click or a drag makes them new open lines with their object's outline, and Alt deletes them (#4746).
+- Drawing: each object's outline is no longer copied on its way to the screen, in every band (#4414).
+- An envelope or other warp on a group or clip frame is worked out once and kept, not again for every band of every redraw (#4799).
+- Dragging with objects shown while transforming: the drawing beneath the moved objects is kept from one frame to the next, so each frame draws only from the first moved object up (#4482).
+- Dragging: the page's object boxes and reach are worked out once for the whole drag, not for every frame (#4518).
+- Print > Layout: several pages per sheet now goes up to 108 a sheet. A list beside the grid offers 2, 4, 8, 16, 32, 64 or 108 up and picks the columns and rows that print the pages largest on the sheet, or "Most that fit at their own size"; "Repeat the pages to fill the sheet" goes on with the first page after the last until every place is taken, with nothing copied in the drawing (#4735, #4806).
+- TraceCut > Make > Box Maker: Play makes the fingers narrower than their slots for uneven material, Burn grows every outline by half the beam's width, inside corners can get dog-bone or T-bone reliefs sized to the tool, and dividers across and along the box are slotted into each other and into the walls (#4757, #4758).
+- Banner Hems and Eyelets: "Set up a banner" fills in a 1 in hem and 3/4 in eyelets 1/2 in from the finished edge at most 24 in apart; the finished size can be typed in, and an optional guides layer that does not print holds the named hem, finished and safe rectangles, the eyelet rings and dimensions, while a named centre dot (black or white) prints in each eyelet (#4811).
+- Drawing in bands: the page's layers are resolved once for all the bands of a view, not once per band (#4594).
+- Progressive zoom: each band is converted for display once and reused for the final picture, also with proofing on (#4597).
+- Merging overlapping parts with a drag: its right-click menu chooses the fill and outline colour of the shapes it builds next, takes both from the object under the click with an eyedropper, or goes back to the colours of the objects they come from (#4744).
+- Status bar: an eyedropper at the end of the fill part and of the outline part picks a colour and gives it to the fill, or the outline, of the objects clicked next (#4671).
+- Objects panel: a white object with no outline shows its thumbnail on the transparency grid, so it no longer looks empty (#4559).
+- Wireframe view: a picture shows what it holds, pale and in greys, inside its outline, instead of a grey box with a cross; the box stays for a picture that cannot be read (#4642).
+- Drawing: a picture on top that covers the whole view with no see-through pixel hides what lies beneath it, so the pictures under it are no longer drawn for each band (#4446).
+- Very large pictures, bigger than the memory kept for pictures, stay decoded a moment after use while the machine has the memory, so the bands of a close zoom and the pan right after no longer decode them again each time (#4447).
+- Uniform transparency: its value is read from one pixel, not from a mask the size of the object, with the same picture (#4519).
+- Open and drop EPS: files from an old drawing program whose pattern procedures ask for the font cache open with all their objects; they opened empty, so dropping them on the window did nothing (#4668).
+- Object > Insert > Serial Number: the first number can go in any corner of the grid (top left, top right, bottom left or bottom right) and the numbers can run along the rows or down the columns; they started at the bottom left (#4731, #4587).
+- Nudge: a list beside the Nudge field keeps the distances used most, one click each, and Layout > Nudge Distance opens a field focused at once, so a shortcut, a number and Enter set the distance (#4797, #4659).
+- Edit > Delete Unselected (Ctrl+Delete): every object of the page that is not selected goes in one step; locked and hidden objects stay (#4669).
+- Edit > Paste at Pointer is in the Edit menu, so it can be found in the command search and given a shortcut; it centres what is pasted where the pointer last was over the drawing (#4717).
+- Objects panel: the right-click menu of a layer collapses or expands all layers, and Layers Start Collapsed lists the layers of a drawing collapsed the first time they show (#4640).
+- New Symbol asks for the symbol's name (#4643).
+- Table tool: Ctrl+Q converts the table to curves also while a cell is being edited (#4689).
+- Shape tool: dragging a dividing line of the selected table resizes its rows or columns, as with the Table tool (#4686).
+- Find and Replace: a Colors choice opens Replace Color and Convert Colors, and Replace Color can change the colour only in the selected objects (#4729, #4704).
+- Image > Trace > Quick Silhouette Trace: a black curve covering exactly what a picture with transparency shows, laid just above it (#4720).
+- Size by Capital Height: a text with no capitals is measured by its small letters without ascender, as Text Height does (#4667).
+- Font list: its corner drags it wider and taller, the size kept; Show the Selected Text draws the first words of the selected text in each font instead of the names, and the preview shows the selected text (#4791).
+- Copy to other programs and Export to EMF: the contents of clip frames and the bands of fountain fills are cut to their area as shapes, so programs that paste the metafile draw their curves smooth; they drew them as steps and could leave out text inside a frame (#4309).
+- Open .cdr: cusp nodes of B-spline curves are passed through with a corner, as they were drawn; they opened smooth (#4825).
+- Color palettes: with the default palette's bar closed, Window > Color Palettes no longer ticks its palette, and choosing it (or Open as Palette Bar) shows that bar again; it gave the bar to the palette of another bar, so the same palette showed twice and the default one could not be brought back (#4827).
+- Canvas: a page render given up after it had finished drawing no longer replaces the picture shown with an older state of the drawing (#4335).
+- Facing pages in the Multipage View: the pages' placement is worked out once a frame, not again for each page (#4772).
+- Snapping to objects: the targets near the pointer are found once for each snap, the edges after the points taking them from the same list (#4773).
+- Pen tool: a hover with a segment under way is snapped once a frame, by the preview, not also by the curve being drawn (#4776).
+- Moving with snapping on: far curves are no longer walked for inner edges, and the Pick pointer no longer searches the page with nothing selected (#4520).
+- Delete Segment: only the objects near the pointer, the stroke or the box have their outlines prepared (#4413).
+- Drawing: an object with uniform transparency and no drop shadow prepares its outline once (#4777).
+- Drawing in bands: the objects out of a band's reach are passed over from a list made once for the page (#4334).
+- Tables: borders of large tables are worked out with each cell found once, not by searching every cell for every grid position (#4793).
+- Open .cdr: a file wrapped whole in a drawing (an object embedded from a file) is kept with its object, so a double click (or Open Embedded File) opens it with its own program and saving it there puts it back, as for Insert Object > Embed File; only its grey box came in (#4491).
+- Object Data sheet: a Print button lays the sheet out as a table in a drawing of its own (A4 pages, headings on each) and opens the Print dialog for it (#4634). A group without a value of its own in a number column totals its objects' values, when they are listed (#3928).
+- Paste: cells copied in a spreadsheet paste as a table also when the spreadsheet puts a drawing of them (a metafile or PDF) on the clipboard beside the cells, as it does on Windows and Linux; they came in as that drawing (#4633, #4422).
+- Print Merge: Insert Field for a QR code makes a QR code object, so Properties shows all its settings (colours, pixel and corner styles, frame, logo room) as for Object > Insert > QR Code, and every record's code keeps them; it was a plain curve (#4628).
+- Open .cdr version 15 and newer: scalloped and chamfered rectangle corners open as they were drawn; they opened round (#4752, #4255).
+- Import and open DOCX: each paragraph keeps its own alignment, indents, spacing, line spacing and tab stops, and the document's styles give fonts, sizes and colours, so a centred title no longer centres the whole text. A text longer than a page goes on over as many pages as it fills, in linked frames inside the document's own margins, and its page breaks start new pages; only the first page came in before (#4781, #4780).
+- Export to DXF: a Text as curves box writes text as the curves of its letters, for cutters and machines that read no text; text is written as DXF text as before when it is off (#4807).
+- Property bar: the box under "···" that puts the shaping commands on the bar as buttons of their own is called "Combine Shapes as separate buttons"; called "Combine Shapes", it seemed to work the wrong way round (#4810).
+- Smear, Smudge, Twirl, Attract and Repel, Roughen and Smooth reshape a clip frame's frame (a rectangle or ellipse becomes a curve first); the objects inside stay as they are. The brushes did nothing on a clip frame (#4801).
+- Snapping: the centre of a closed curve is the middle of its box, as for a rectangle; it was the centre of its area, which moved toward the side with more area on notched shapes (#4789).
+- Paste on a page of another size puts the objects in the same place from the page's centre; kept from the bottom left corner, a copy from a small page landed off to one side of a large one (#4755).
+- A colour dragged in a colour picker shows through a lens over the selection too; the lens kept the old colour until the drag ended (#4765).
+- Options > Display: Scroll the view when dragging near the edge, on at first; off, moving, sizing or drawing near the window's edge leaves the view where it is (#4479).
+- Gaussian Blur: its Values only box shows ticked while the window is small, and unticking it brings back the Before and After panes, as in the other effects; the box did nothing there (#4484).
+- Color eyedropper: on objects of CMYK colours, a reading the screen shows a level or two off an ink amount those objects use comes back as that amount, alone or as two of them overprinted: Y100 at the end of a gradient, C100 Y100 where cyan multiplies yellow (it read Y98 and C96 Y100) (#4784).
+- Bullets and numbering: a bullet wider than its indent (a large symbol, or a number of several digits) pushes the text on past it by a quarter of its size, so the two no longer overlap whatever the font and size (#4182).
+- Image > Resample opens with the method, file format, quality, target size, aspect choice and paper used last time; Reset goes back to the first settings (#4184).
+- Drop shadow, contour and block shadow drags: the quick picture shown while the page catches up is of the page as it is in all the part the drag passed over, on the paper, so a semi-transparent shadow keeps its shade (it looked twice as dark while dragged) and no old shadow stays beside the new one (#4829).
+- Text: a font, size or style chosen on the property bar with the caret alone in a text (nothing selected) goes to the characters typed next at that place; it went to the whole text, so an initial in another font could not be typed before a word (#4822).
+- Break Shadow Apart: the curves of a block shadow on an object with a contour are those the shadow draws, cast by the contour too; they came out as the shadow of the object alone and lost the contour's shape (#4828).
+- Transparency merge modes mix with the white page: a red object set to Screen is white where the page is beneath it and red over black; it stayed red all over, mixing with nothing, on screen and in pictures exported on white (#4787).
+- Objects panel: an object with effects has an "fx" mark before its eye; its tip lists the effects, and a click switches them all off or back on (with several objects selected, theirs too, in one undo step). Switched off they stay in the object's effect stack and come back as they were (#4680).
+- A toolbar you made is listed once in the toolbars' right-click menu and in Window > Toolbars; it came after each of the built-in bars, ten times (#4847).
+- Create Boundary goes round what an object's contour, block shadow or extrusion draws too, not only round the object itself (#4831).
+- Drop shadows: the feathering fades the shadow over about the width set. It spread over three and a half times that, so the shadow of a small object or of thin letters came out so pale it could hardly be seen, at any opacity (#4848).
+- Undo keeps room for a third of the computer's memory (at least 1 GB, as before): each step holds a copy of the drawing, and in a drawing of hundreds of thousands of objects only the newest step fitted, so Undo went back once and no further (#4845, #4815).
+- Objects dragged from the drawing and let go on a layer row of the Objects panel go to that layer, where they were on the page, in one undo step (#4838).
+- A symbol copy's right-click menu has Revert to Objects beside Edit Symbol (#4844).
+- An object with a contour selected with the Pick tool shows the contour's controls on the property bar, so its steps, offset and colours change without the Contour tool (#4836).
+- Windows 32-bit: the build compiles again (the docked outside-panel code passed a 64-bit window style where 32-bit Windows takes a 32-bit one), so the 32-bit setup and portable are back in the release.
+- Property bar: a bar longer than the window no longer starts with an empty gap before its first item; the gap for the back button shows only once the bar is slid, so the items stay put when the tool changes (#4759).
+
+## 0.56.0 (2026-12-01)
+
+- Open .cdr version 16 and newer: the colours of a fountain fill keep their own transparency, so a gradient that fades out to clear shows what lies beneath; it opened opaque (#3866).
+- File > Publish to PDF asks for the file name first, in the folder a file was last exported to, as File > Export does; the PDF's settings follow, so several parts of a drawing go one after another to the same folder (#4237).
+- File > Import of a .cdr or .cmx drawing of several pages asks which pages to bring and where, as for a PDF: as new pages after the current one or on the current page, one group a page. Every page's objects came in on top of each other, so only the last page showed (#4693).
 - Open .cdr version 16 and newer: Latin letters and digits inside Chinese, Japanese or Korean text take the East Asian font's size, as the program that saved the file shows them; they could come out four times bigger than the letters around them (#4740).
 - Printing straight to a Windows printer: the page is drawn to the printer through GDI in the printer's own pixels. GDI+ read each strip of the page at 96 over the resolution given to its picture file (the screen's), so on a screen at 115% only the top left 87% of each strip was spread over its place and a 100 mm square came out 114.5 mm wide and 93.6 mm tall, the page's right edge cut off (#4754, #4647, #4138, #3697).
 - Export to PDF: the estimated file size is worked out on a worker thread, so ticking Compress pictures or Target file size on a large drawing no longer holds the window until the system calls it not responding (#4748).
@@ -17,7 +196,7 @@ full, row-by-row status.
 - Drawing: a partly transparent object casts its drop shadow once (#4766); the frame background of a partly transparent paragraph text is laid down once (#4770); a lens follows its object's opacity, and at 0% leaves what lies beneath as it is (#4769); Blend If keeps the object's Gaussian blur, grain and feather (#4768); a simulated overprint at partial opacity multiplies with what lies beneath (#4767).
 - Drawing in bands: additional outlines, feather and lenses inside symbols count in the room each band takes, and pictures on half pixels round the same in a band as in the whole picture, so no part is cut off or moved at a band's edge (#4761, #4762, #4763, #4764).
 - Snapping: a moved object snaps a corner, its centre or the grabbed point onto the crossing of a slanted guideline with another guideline (#4751).
-- Shape Builder: with Use Grid on, an isometric or other angled grid from the Grid panel cuts along its own slanted lines (#4743).
+- Merging overlapping parts with a drag: with Use Grid on, an isometric or other angled grid from the Grid panel cuts along its own slanted lines (#4743).
 - Shape tool: Curve smoothness reduces the nodes of a clip frame's frame (#4732).
 - Quick Export panel (Window > Panels): exports the selection, the page or all pages to PNG, JPEG, BMP, TIFF, ICO, WebP, PDF, SVG or PSD in one click, each object on its own or together, with resolution, scale, CMYK for JPEG, TIFF and PDF, ICO sizes from 16 to 256 pixels and the last six output folders (PR #4530 by muchenkezhan).
 - Fit Objects to Path: presets keep a motif and its placement settings to use again in any drawing, in a searchable library with pictures; applying one is one undo step, and a live preset follows later edits of its path (#4304; PR #4305 by awd-studio).
@@ -30,6 +209,12 @@ full, row-by-row status.
 - Connectors: an end moved with the Shape tool and dropped anywhere on an object joins it right there, not only on one of its anchors; dropped away from the anchors it let the connector go (#3860).
 - Zoom to Selection, Zoom to Fit and the Zoom tool's box fill the window with only a thin edge round what they show; they left a wide margin (#4093).
 - Export with the options window turned off exports the selection when something is selected, as there is no Selected only box to tick; it wrote the whole page (#4256).
+- Options > Zoom, Pan, Same view on every page keeps the view where it was from the page's centre, so pages of another size show the same part at the same zoom (#4538).
+- Objects panel: while a row is dragged, the mouse wheel scrolls the list, and holding the row near the list's top or bottom edge scrolls it on, so an object can be taken far up or down a long list (#4782).
+- Merging overlapping parts with a drag: a segment under the pointer is the only thing marked; the area beside it was lit as well (#4747).
+- Merging overlapping parts with a drag: a clip frame's outline makes parts with the other selected objects; the clip frame, its frame and its contents are never cut (#4558).
+- Line ends: the open arrow is two strokes at 45 degrees as wide as the line, joined in a sharp point; it was a wide, blunt chevron (#4176).
+- Drawing: a knockout group draws a member at full opacity once (#4774); selected linked text frames draw their chain's links once (#4775); the property bar works out the box being drawn once a frame (#4771).
 
 ## 0.55.1 (2026-12-01)
 

@@ -464,7 +464,7 @@ impl App {
                     return true;
                 }
                 let half = outline_reach(leaf, leaf.transform);
-                crate::canvas::distance_to_path(&leaf.page_path(), p) <= (tol * 1.5).max(half + tol)
+                crate::canvas::path_within(&leaf.page_path(), p, (tol * 1.5).max(half + tol))
             })
     }
 
@@ -874,6 +874,12 @@ impl App {
         if crate::dimensions::is_dimension(s) {
             return self.dimension_hit(s, p, tol);
         }
+        // "Pick text only on its letters": on a letter or near its
+        // outline, so what shows through the counter of an O or between
+        // the letters is picked there instead (#4956).
+        if matches!(s.kind, ShapeKind::Text { .. }) && self.settings.text_on_letters {
+            return self.letters_hit(s, p, tol);
+        }
         if matches!(
             s.kind,
             ShapeKind::Text { .. } | ShapeKind::Table(_) | ShapeKind::Bitmap { .. }
@@ -906,17 +912,48 @@ impl App {
         // of a slanted line's box as inside, so a click in the empty half
         // of that box picked the line over the objects there (#4032). A
         // straight line closed has no inside.
+        // Inside by the shape's own fill rule, as it is drawn: a hole cut
+        // by a contour turning the same way as the outside (even-odd) is
+        // empty, so what shows through it is picked there (#4956).
+        let even_odd = s.fill_rule == tracedraw_core::shaping::FillRule::EvenOdd;
+        let within = |path: &tracedraw_core::geometry::BezPath| {
+            let w = path.winding(p);
+            if even_odd {
+                w % 2 != 0
+            } else {
+                w != 0
+            }
+        };
         let inside = || {
             if open {
-                tracedraw_core::command::close_subpaths(&path).contains(p)
+                within(&tracedraw_core::command::close_subpaths(&path))
             } else {
-                path.contains(p)
+                within(&path)
             }
         };
         if (filled || self.settings.treat_all_filled) && inside() {
             return true;
         }
-        crate::canvas::distance_to_path(&path, p) <= (tol * 1.5).max(half + tol)
+        crate::canvas::path_within(&path, p, (tol * 1.5).max(half + tol))
+    }
+
+    /// The text `s` (in page space) has a letter at `p`, or a letter's
+    /// outline within `tol`. The letters as curves are worked out once per
+    /// change of the drawing.
+    fn letters_hit(&self, s: &tracedraw_core::Shape, p: Point, tol: f64) -> bool {
+        let revision = self.engine.revision();
+        let Ok(mut cache) = self.letters_cache.try_borrow_mut() else {
+            return true;
+        };
+        if cache.0 != revision {
+            cache.0 = revision;
+            cache.1.clear();
+        }
+        let path = cache.1.entry(s.id).or_insert_with(|| letters_path(self, s));
+        if path.elements().is_empty() {
+            return true;
+        }
+        path.contains(p) || crate::canvas::distance_to_path(path, p) <= tol
     }
 
     /// A part of the group, clip frame or symbol `s` (in page space) is
@@ -973,7 +1010,7 @@ impl App {
             let path = c.page_path();
             let closed = !matches!(c.kind, ShapeKind::Path { closed: false, .. });
             (closed && !matches!(c.fill, Fill::None) && path.contains(p))
-                || crate::canvas::distance_to_path(&path, p) <= tol * 1.5
+                || crate::canvas::path_within(&path, p, tol * 1.5)
         })
     }
 
@@ -2009,7 +2046,14 @@ impl App {
     /// Whether the drag running scrolls the view when the pointer nears
     /// the window's edge (#2051): moving and sizing objects, drawing,
     /// selecting, dragging nodes and handles, connectors and text frames.
+    /// Options > Display can turn it off (#4479).
     pub(crate) fn scrolls_at_edge(&self) -> bool {
+        self.settings.auto_pan && self.drag_goes_past_edge()
+    }
+
+    /// Whether the drag running goes on with the pointer past the
+    /// window's edge: the drags of [`Self::scrolls_at_edge`].
+    pub(crate) fn drag_goes_past_edge(&self) -> bool {
         matches!(
             self.drag,
             Drag::Box { .. }
@@ -2057,6 +2101,9 @@ impl App {
     /// the edge inside the window, so its far end can be put on a part of
     /// the drawing out of view.
     fn edge_scroll(&mut self, response: &Response) {
+        if !self.settings.auto_pan {
+            return;
+        }
         let dragging = self.scrolls_at_edge() || self.dimension_dragging;
         if !dragging && !self.placing_dimension() {
             return;
@@ -2164,7 +2211,7 @@ impl App {
         let hover = response.hover_pos().or_else(|| {
             let held = response.ctx.input(|i| i.pointer.primary_down());
             let boxing = matches!(self.drag, Drag::Box { .. })
-                || self.scrolls_at_edge()
+                || self.drag_goes_past_edge()
                 || self.dimension_dragging;
             if ((self.transforming() || boxing) && held) || self.curve_drag_running(response) {
                 self.pointer_screen
@@ -3517,6 +3564,11 @@ impl App {
     }
 
     fn shape_input(&mut self, response: &Response, p: Point, mods: Modifiers) {
+        // A dividing line of the selected table resizes its rows and
+        // columns, as with the Table tool (#4686).
+        if self.shape_tool_table_drag(response, p) {
+            return;
+        }
         // On a table a click chooses the cell under the pointer, with
         // Ctrl one more or less and with Shift the block from the active
         // cell, as the Table tool chooses them (which edits the text on
@@ -4031,6 +4083,17 @@ impl App {
         self.pen_stroke.pressures(points.len())
     }
 
+    /// The Pen's preview segment follows the pointer this frame: the
+    /// canvas snaps the pointer for it (and marks the snap), so a plain
+    /// hover need not be snapped again for the curve (#4776).
+    pub fn pen_preview_follows_pointer(&self) -> bool {
+        self.tool == Tool::Pen
+            && self.settings.curves.pen_preview
+            && self.curve.as_ref().is_some_and(|c| {
+                c.smooth && !c.bspline && c.closing.is_none() && !c.dragging_handle
+            })
+    }
+
     /// Bezier/Pen: click places a node without a handle (the segment to
     /// it follows the handle of the node before and arrives straight),
     /// click-and-drag pulls out a smooth handle (C while
@@ -4044,6 +4107,18 @@ impl App {
         // selected curve: a click on a segment adds a node, a node is
         // dragged like with the Shape tool.
         if self.pen_edit_input(response, p, mods) {
+            return;
+        }
+        // A plain hover changes nothing in the curve: only a press, drag
+        // or click places or pulls a point. While the Pen's preview
+        // follows the pointer the canvas snaps it for the preview, so it
+        // is not snapped here too (#4776).
+        let pressed = response.clicked_by(PointerButton::Primary)
+            || response.double_clicked_by(PointerButton::Primary)
+            || response.drag_started_by(PointerButton::Primary)
+            || response.dragged_by(PointerButton::Primary)
+            || response.drag_stopped_by(PointerButton::Primary);
+        if !pressed && self.pen_preview_follows_pointer() {
             return;
         }
         let raw = p;
@@ -4774,6 +4849,18 @@ impl App {
                 }
                 self.end_page_drag_group();
             }
+            // Let go on a layer row of the Objects docker: the selection
+            // goes to the top of that layer, where it was on the page
+            // (#4838).
+            Drag::Move { .. } if self.objects_layer_drop_target().is_some() => {
+                self.drag_copy = false;
+                self.drop_frame = None;
+                if let Some(layer) = self.objects_layer_drop_target() {
+                    let ids = self.selection.clone();
+                    crate::ui::objects_docker::move_to_layer(self, &ids, layer);
+                }
+                self.end_page_drag_group();
+            }
             // Dropped on a page tab: the selection goes to that page, at
             // its place there (#1346).
             Drag::Move { .. } if self.page_tab_under_pointer().is_some() => {
@@ -4816,6 +4903,7 @@ impl App {
                 self.end_page_drag_group();
             }
             Drag::Move { total, .. } => {
+                let rev_before = self.engine.revision();
                 // Let go over another page of the Multipage View: the
                 // objects become that page's, in the same undo step
                 // (#2055).
@@ -4869,6 +4957,12 @@ impl App {
                 }
                 // A move that went to another page on the way: one step.
                 self.end_page_drag_group();
+                // The next picture may draw again only what the move
+                // changed (#4556).
+                let rev_after = self.engine.revision();
+                if rev_after != rev_before {
+                    self.raster.borrow_mut().move_commit = Some((rev_before, rev_after));
+                }
             }
             Drag::AlongPath { start, current } => self.finish_along_path(start, current),
             Drag::Pivot => {}
@@ -5259,6 +5353,17 @@ impl App {
     /// nothing. The keys are taken from the input; true when one ran, and
     /// the typing then waits for the next frame.
     pub(crate) fn text_command_keys(&mut self, ctx: &egui::Context) -> bool {
+        // An Alt combination given to a command in Options > Customization
+        // runs it while typing too (Alt without Ctrl types nothing on
+        // Windows and Linux): Alt+Shift+T set for Change Case typed a "T"
+        // over the chosen word (#4871).
+        let own_alt = |key: Key, mods: Modifiers| {
+            mods.alt
+                && !mods.command
+                && !crate::shortcuts::is_modifier(key)
+                && self.own_shortcut(&crate::shortcuts::format(mods, key)).is_some()
+        };
+        let is_command = |key: Key, mods: Modifiers| text_command_key(key, mods) || own_alt(key, mods);
         let presses: Vec<(Key, Modifiers)> = ctx.input(|i| {
             i.events
                 .iter()
@@ -5268,7 +5373,7 @@ impl App {
                         pressed: true,
                         modifiers,
                         ..
-                    } if text_command_key(*key, *modifiers) => Some((*key, *modifiers)),
+                    } if is_command(*key, *modifiers) => Some((*key, *modifiers)),
                     _ => None,
                 })
                 .collect()
@@ -5276,10 +5381,22 @@ impl App {
         if presses.is_empty() {
             return false;
         }
+        // The letter an Alt combination also sent is not typed.
+        let alt_letters: Vec<String> = presses
+            .iter()
+            .filter(|(k, m)| own_alt(*k, *m))
+            .map(|(k, _)| k.name().to_lowercase())
+            .collect();
         ctx.input_mut(|i| {
-            i.events.retain(|e| {
-                !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
-                    if text_command_key(*key, *modifiers))
+            i.events.retain(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => !is_command(*key, *modifiers),
+                egui::Event::Text(t) => !alt_letters.iter().any(|l| t.to_lowercase() == *l),
+                _ => true,
             })
         });
         let cmd = Modifiers::COMMAND;
@@ -5592,8 +5709,9 @@ impl App {
             }
             return;
         }
-        // An import waiting for its place: Space or Enter centres it on
-        // the page, Esc calls it off (#1936).
+        // An import waiting for its place: Enter centres it on the page,
+        // Space puts it where the file has it (#4532), Esc calls it off
+        // (#1936).
         if self.import_placement_keys(ctx) {
             return;
         }
@@ -6237,6 +6355,13 @@ impl App {
                 // must not run on into the drawing itself (#1982).
                 self.delete_selection();
             }
+        }
+        if first_pressed(Key::Delete, cmd)
+            && self.curve.is_none()
+            && self.tool != Tool::Shape
+            && !self.editing_text()
+        {
+            self.delete_unselected();
         }
         if pressed(Key::F4, Modifiers::SHIFT) {
             self.zoom_to_page();
@@ -7119,3 +7244,35 @@ pub fn marquee_touches(settings: &crate::settings::Settings, start: Point, curre
         settings.marquee_touching
     }
 }
+
+/// The letters of the text `s` (in page space) as one path: its curves as
+/// Convert To Curves makes them, in page space.
+fn letters_path(app: &App, s: &tracedraw_core::Shape) -> tracedraw_core::geometry::BezPath {
+    fn add(sh: &tracedraw_core::Shape, out: &mut tracedraw_core::geometry::BezPath) {
+        match &sh.kind {
+            ShapeKind::Group { children } => {
+                for c in children {
+                    let mut c = c.clone();
+                    c.transform_by(sh.transform);
+                    add(&c, out);
+                }
+            }
+            _ => out.extend(sh.page_path()),
+        }
+    }
+    let mut n = 0u64;
+    let mut next = || {
+        n += 1;
+        tracedraw_core::ShapeId(u64::MAX - n)
+    };
+    let mut out = tracedraw_core::geometry::BezPath::new();
+    if let Some(kind) = s.curves_kind(&app.doc().symbols, &mut next) {
+        let c = tracedraw_core::Shape {
+            kind,
+            ..s.clone()
+        };
+        add(&c, &mut out);
+    }
+    out
+}
+

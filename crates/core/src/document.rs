@@ -52,6 +52,13 @@ pub mod text_outline {
         BOUNDER.get().and_then(|f| f(req))
     }
 
+    /// The text engine's box of the outline: `Some(None)` for an empty
+    /// outline, `None` without a text engine, so an empty text is not
+    /// asked for its outline a second time (#4952).
+    pub fn measured_bounds(req: &TextRequest) -> Option<Option<crate::geometry::Rect>> {
+        BOUNDER.get().map(|f| f(req))
+    }
+
     /// One laid-out line: the characters it holds (indexes in the
     /// concatenated span text, the newline ending a paragraph left out)
     /// and where it starts (x and baseline, mm, frame top at y = 0, y up).
@@ -2847,6 +2854,10 @@ pub struct Table {
     /// with the drawing so the sheet can be opened again as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_xlsx: Option<crate::SharedBytes>,
+    /// Rounded corners: the table's outer corners, its top two or bottom
+    /// two, or every cell's box (#4688); `None` = square corners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounding: Option<crate::table::TableRounding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2897,6 +2908,7 @@ impl Table {
             margins: None,
             spacing: None,
             source_xlsx: None,
+            rounding: None,
         }
     }
 
@@ -3744,6 +3756,35 @@ pub struct QrLogo {
     pub height_px: u32,
 }
 
+/// How much of a QR code can be lost and still read (#4637): Auto takes
+/// medium, or high when room is kept for a logo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrEc {
+    #[default]
+    Auto,
+    /// About 7 % restored: the smallest code.
+    Low,
+    /// About 15 %.
+    Medium,
+    /// About 25 %.
+    Quartile,
+    /// About 30 %: the largest code.
+    High,
+}
+
+impl QrEc {
+    pub const ALL: [QrEc; 5] = [QrEc::Auto, QrEc::Low, QrEc::Medium, QrEc::Quartile, QrEc::High];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrEc::Auto => "qr.ec_auto",
+            QrEc::Low => "qr.ec_low",
+            QrEc::Medium => "qr.ec_medium",
+            QrEc::Quartile => "qr.ec_quartile",
+            QrEc::High => "qr.ec_high",
+        }
+    }
+}
+
 /// A QR code object's settings (see [`Shape::qr`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -3787,6 +3828,20 @@ pub struct QrCode {
     /// size and pattern (#4585).
     #[serde(skip_serializing_if = "is_zero_u8")]
     pub min_version: u8,
+    /// The error correction level (#4637).
+    #[serde(skip_serializing_if = "is_default")]
+    pub ec: QrEc,
+    /// The light margin (quiet zone) round the code, mm; `None`: two
+    /// pixels (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_mm: Option<f64>,
+    /// The width of the frame's line, mm; `None`: 0.6 of a pixel (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_width_mm: Option<f64>,
+    /// The size of the frame band's text, points; `None`: to fit the
+    /// band (#4637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_text_pt: Option<f64>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -3814,6 +3869,10 @@ impl Default for QrCode {
             frame: QrFrame::None,
             frame_text: String::new(),
             min_version: 0,
+            ec: QrEc::Auto,
+            margin_mm: None,
+            frame_width_mm: None,
+            frame_text_pt: None,
         }
     }
 }
@@ -4985,12 +5044,19 @@ impl Shape {
                     let r = t.cell_box(cell);
                     let fill = cell.fill.clone().unwrap_or_else(|| t.cell_fill.clone());
                     if !matches!(fill, Fill::None) {
+                        // A rounded table rounds the fills at its corners,
+                        // or of every cell (#4688).
+                        let radii = t.cell_corner_radii(cell);
+                        let corners = radii.iter().any(|v| *v > 0.0).then(|| Corners {
+                            radii,
+                            ..Corners::default()
+                        });
                         let mut bg = Shape::new(
                             placeholder,
                             ShapeKind::Rect {
                                 rect: r,
                                 radius: 0.0,
-                                corners: None,
+                                corners,
                             },
                         );
                         bg.fill = fill;
@@ -5641,8 +5707,11 @@ impl Shape {
                 } else {
                     text_layout_shift(*origin, *frame, false, para.columns_from_right())
                 };
-                match text_outline::bounds(&req) {
-                    Some(r) => shift.transform_rect_bbox(r),
+                match text_outline::measured_bounds(&req) {
+                    Some(Some(r)) => shift.transform_rect_bbox(r),
+                    // Laid out empty: the box of an empty outline, without
+                    // asking for the outline again (#4952).
+                    Some(None) => BezPath::new().bounding_box(),
                     None => self.local_path().bounding_box(),
                 }
             }
@@ -5809,6 +5878,37 @@ impl MasterScope {
             MasterScope::All => true,
             MasterScope::Odd => index.is_multiple_of(2),
             MasterScope::Even => !index.is_multiple_of(2),
+        }
+    }
+}
+
+/// A master page (#4733): a named set of master layers ("A-Master",
+/// "B-Master", ...) that shows only on the pages it is applied to. The
+/// master layers of no master page show on every page, as they always
+/// did. A master page with facing pages has a layer for the left pages
+/// and one for the right pages (their [`MasterScope`]), drawn together
+/// as a spread in the Master Pages panel. Pages keep their master page
+/// when they are moved; a page added after one takes its master page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MasterPage {
+    /// The short letter or word that names it on the pages ("A").
+    pub prefix: String,
+    /// Its name after the prefix ("Master").
+    pub name: String,
+    /// Its master layers, bottom to top as in the master layers.
+    pub layers: Vec<LayerId>,
+    /// The pages it is applied to.
+    pub pages: Vec<PageId>,
+}
+
+impl MasterPage {
+    /// "A-Master".
+    pub fn title(&self) -> String {
+        if self.name.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}-{}", self.prefix, self.name)
         }
     }
 }
@@ -6371,6 +6471,10 @@ pub struct Metadata {
     /// The drawing's language (a language tag such as "en-US"; empty: not
     /// set).
     pub language: String,
+    /// The master pages and the pages each is applied to (#4733). Left
+    /// out of the file while there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub master_pages: Vec<MasterPage>,
     pub author: String,
     pub subject: String,
     pub keywords: String,
@@ -8102,12 +8206,134 @@ impl Document {
         }
     }
 
+    /// The master page master layer `layer` belongs to, if any (#4733).
+    pub fn master_page_of(&self, layer: LayerId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.layers.contains(&layer))
+    }
+
+    /// The master page applied to `page`, if any (#4733).
+    pub fn master_page_on(&self, page: PageId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.pages.contains(&page))
+    }
+
+    /// Whether master layer `layer` shows on the page at 0-based position
+    /// `index`: its scope and page range allow it, and a layer of a master
+    /// page shows only on the pages that master page is applied to
+    /// (#4733).
+    pub fn layer_shows_on(&self, layer: &Layer, index: usize) -> bool {
+        if !layer.applies_to(index) {
+            return false;
+        }
+        if self.metadata.master_pages.is_empty() {
+            return true;
+        }
+        match self.master_page_of(layer.id) {
+            None => true,
+            Some(m) => self.pages.get(index).is_some_and(|p| m.pages.contains(&p.id)),
+        }
+    }
+
+    /// Whether master layer `layer` is one that pages can lack (a page
+    /// range or a master page) and the page at `index` lacks it: its
+    /// objects are not picked or listed there.
+    pub fn layer_hidden_on(&self, layer: &Layer, index: usize) -> bool {
+        (layer.page_range.is_some() || self.master_page_of(layer.id).is_some())
+            && !self.layer_shows_on(layer, index)
+    }
+
+    /// The objects of `page`'s own layers that differ from `before`'s, each
+    /// as it was and as it is now, when they are all that differs in what
+    /// the page draws (#4556): the same layers holding the same objects in
+    /// the same order, at the same place among as many pages, the master
+    /// layers, symbols, styles, fonts, inks and document settings as they
+    /// were (other pages are not drawn on it). `None` when
+    /// anything else changed (or nothing did) and the page must be drawn
+    /// again whole. Objects are compared whole, so a text that reflows
+    /// around a moved object counts as changed too.
+    pub fn drawn_changes_on_page<'a>(
+        &'a self,
+        before: &'a Document,
+        page: PageId,
+    ) -> Option<Vec<(&'a Shape, &'a Shape)>> {
+        if self.pages.len() != before.pages.len()
+            || self.master != before.master
+            || self.symbols != before.symbols
+            || self.object_styles != before.object_styles
+            || self.color_styles != before.color_styles
+            || self.fonts != before.fonts
+            || self.cmyk_profile != before.cmyk_profile
+            || self.inks != before.inks
+            || self.metadata != before.metadata
+        {
+            return None;
+        }
+        let at = self.page_index(page).ok()?;
+        let (now, was) = (&self.pages[at], before.pages.get(at)?);
+        if was.id != page {
+            return None;
+        }
+        let mut changed = Vec::new();
+        {
+            let Page {
+                id: _,
+                name: _,
+                size,
+                layers,
+                guides: _,
+                background,
+            } = now;
+            if *size != was.size || *background != was.background || layers.len() != was.layers.len() {
+                return None;
+            }
+            for (l, w) in layers.iter().zip(&was.layers) {
+                let Layer {
+                    id,
+                    name: _,
+                    visible,
+                    printable,
+                    locked: _,
+                    shapes,
+                    scope,
+                    page_range,
+                    in_front,
+                    desktop,
+                } = l;
+                if *id != w.id
+                    || *visible != w.visible
+                    || *printable != w.printable
+                    || *scope != w.scope
+                    || *page_range != w.page_range
+                    || *in_front != w.in_front
+                    || *desktop != w.desktop
+                    || shapes.len() != w.shapes.len()
+                {
+                    return None;
+                }
+                for (a, b) in w.shapes.iter().zip(shapes) {
+                    if a.id != b.id {
+                        return None;
+                    }
+                    if a != b {
+                        changed.push((a, b));
+                    }
+                }
+            }
+        }
+        (!changed.is_empty()).then_some(changed)
+    }
+
     pub fn layers_for_page(&self, page: PageId) -> Result<Vec<&Layer>> {
         let idx = self.page_index(page)?;
         let masters = |front: bool| {
             self.master
                 .iter()
-                .filter(move |l| l.applies_to(idx) && l.in_front == front)
+                .filter(move |l| self.layer_shows_on(l, idx) && l.in_front == front)
         };
         let mut out: Vec<&Layer> = masters(false).collect();
         out.extend(self.pages[idx].layers.iter());
@@ -9815,6 +10041,7 @@ mod tests {
                     margins: None,
                     spacing: None,
                     source_xlsx: None,
+                    rounding: None,
                 }),
             ),
         ];

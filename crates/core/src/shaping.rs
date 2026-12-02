@@ -2724,13 +2724,25 @@ fn ring_area(ring: &[[f64; 2]]) -> f64 {
 /// page space and the object's scale (1 when the outline does not scale
 /// with the object). `None`: a plain stroke draws it.
 pub fn outline_band(path: &BezPath, stroke: &crate::style::Stroke, scale: f64) -> Option<BezPath> {
+    outline_band_shared(path, stroke, scale).map(|b| (*b).clone())
+}
+
+/// [`outline_band`] as the band kept: a band already worked out is
+/// handed over without copying it (#4927: a long brush stroke drawn
+/// again copied its kept band at every draw).
+pub fn outline_band_shared(
+    path: &BezPath,
+    stroke: &crate::style::Stroke,
+    scale: f64,
+) -> Option<std::sync::Arc<BezPath>> {
     // Bands are kept: a page of brush strokes is drawn again on every
     // zoom and scroll, and working one out takes milliseconds (#829).
     let key = band_key(path, stroke, scale);
     if let Some(b) = band_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
-        return b.as_deref().cloned();
+        return b;
     }
-    let band = outline_band_uncached(path, stroke, scale).map(|b| thin_polygons(&b, BAND_THIN));
+    let band = outline_band_uncached(path, stroke, scale)
+        .map(|b| std::sync::Arc::new(thin_polygons(&b, BAND_THIN)));
     if let Ok(mut c) = band_cache().lock() {
         let size: usize = band.as_ref().map_or(1, |b| b.elements().len());
         if c.size + size > BAND_CACHE_ELEMENTS {
@@ -2738,7 +2750,7 @@ pub fn outline_band(path: &BezPath, stroke: &crate::style::Stroke, scale: f64) -
             c.size = 0;
         }
         c.size += size;
-        c.map.insert(key, band.clone().map(std::sync::Arc::new));
+        c.map.insert(key, band.clone());
     }
     band
 }
@@ -2833,19 +2845,31 @@ fn band_cache() -> &'static std::sync::Mutex<BandCache> {
 fn band_key(path: &BezPath, stroke: &crate::style::Stroke, scale: f64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The points are mixed into four numbers, a multiply and a rotate a
+    // word, the four running side by side, and those go to the hasher
+    // (#4927: on a curve of 10,000 elements hashing each number on its own
+    // was most of the cost of a band already kept).
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut lanes = [0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
+    let step = |l: u64, v: u64| (l.rotate_left(23) ^ v).wrapping_mul(K);
     for el in path.elements() {
-        let pts: &[Point] = match el {
-            PathEl::MoveTo(p) | PathEl::LineTo(p) => std::slice::from_ref(p),
-            PathEl::QuadTo(a, b) => &[*a, *b],
-            PathEl::CurveTo(a, b, c) => &[*a, *b, *c],
-            PathEl::ClosePath => &[],
+        let (tag, pts): (u64, &[Point]) = match el {
+            PathEl::MoveTo(p) => (1, std::slice::from_ref(p)),
+            PathEl::LineTo(p) => (2, std::slice::from_ref(p)),
+            PathEl::QuadTo(a, b) => (3, &[*a, *b]),
+            PathEl::CurveTo(a, b, c) => (4, &[*a, *b, *c]),
+            PathEl::ClosePath => (5, &[]),
         };
-        std::mem::discriminant(el).hash(&mut h);
+        lanes[0] = step(lanes[0], tag);
         for p in pts {
-            p.x.to_bits().hash(&mut h);
-            p.y.to_bits().hash(&mut h);
+            lanes[1] = step(lanes[1], p.x.to_bits());
+            lanes[2] = step(lanes[2], p.y.to_bits());
+            lanes[3] = step(lanes[3], p.x.to_bits() ^ p.y.to_bits().rotate_left(32));
         }
     }
+    let mix = lanes;
+    path.elements().len().hash(&mut h);
+    mix.hash(&mut h);
     format!("{stroke:?}").hash(&mut h);
     scale.to_bits().hash(&mut h);
     h.finish()
@@ -3510,11 +3534,14 @@ fn crosses_itself(contour: &BezPath) -> bool {
     false
 }
 
-/// The subpaths of a curve put together as islands: each closed part
-/// that lies inside an odd number of others is a hole and joins the
-/// smallest part around it, so a letter keeps its counter; parts inside
-/// a hole are islands again. Open parts stay on their own. The order of
-/// the islands follows their outer parts (#3700).
+/// The subpaths of a curve put together as islands. The parts nest:
+/// each closed part lies in the smallest one around it. A nest two
+/// levels deep at most (a letter and its counter) stays one island; in a
+/// deeper one the outer part stands alone and each part inside it is
+/// taken the same way: the letters cut out of a rectangle come apart
+/// from the rectangle, each keeping its counter, as the word alone
+/// does. Open parts stay on their own. The order of the islands follows
+/// the parts (#3700).
 pub fn islands_with_holes(parts: Vec<BezPath>) -> Vec<BezPath> {
     use kurbo::Shape as _;
     let closed: Vec<bool> = parts
@@ -3529,40 +3556,48 @@ pub fn islands_with_holes(parts: Vec<BezPath>) -> Vec<BezPath> {
         .map(|p| p.segments().next().map(|seg| seg.eval(0.5)))
         .collect();
     let n = parts.len();
-    // The parts around each part, the smallest first.
-    let around: Vec<Vec<usize>> = (0..n)
+    // The smallest closed part around each closed part.
+    let parent: Vec<Option<usize>> = (0..n)
         .map(|i| {
-            let Some(pt) = probe[i] else {
-                return Vec::new();
-            };
-            let mut outer: Vec<usize> = (0..n)
+            let pt = probe[i].filter(|_| closed[i])?;
+            (0..n)
                 .filter(|&j| j != i && closed[j] && areas[j] > areas[i] && parts[j].winding(pt) != 0)
-                .collect();
-            outer.sort_by(|a, b| areas[*a].partial_cmp(&areas[*b]).unwrap_or(std::cmp::Ordering::Equal));
-            outer
+                .min_by(|a, b| areas[*a].partial_cmp(&areas[*b]).unwrap_or(std::cmp::Ordering::Equal))
         })
         .collect();
-    let hole = |i: usize| closed[i] && around[i].len() % 2 == 1;
-    let mut owner: Vec<usize> = (0..n).collect();
-    for i in 0..n {
-        if hole(i) {
-            if let Some(&j) = around[i].first() {
-                owner[i] = j;
-            }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, p) in parent.iter().enumerate() {
+        if let Some(j) = p {
+            children[*j].push(i);
         }
     }
+    // How many levels lie inside each part.
+    fn height(i: usize, children: &[Vec<usize>], memo: &mut [Option<usize>]) -> usize {
+        if let Some(h) = memo[i] {
+            return h;
+        }
+        let h = children[i]
+            .iter()
+            .map(|&c| 1 + height(c, children, memo))
+            .max()
+            .unwrap_or(0);
+        memo[i] = Some(h);
+        h
+    }
+    let mut memo = vec![None; n];
     let mut out = Vec::new();
-    for i in 0..n {
-        if owner[i] != i {
-            continue;
-        }
-        let mut path = parts[i].clone();
-        for (k, part) in parts.iter().enumerate() {
-            if k != i && owner[k] == i {
-                path.extend(part.elements().iter().copied());
+    let mut stack: Vec<usize> = (0..n).filter(|&i| parent[i].is_none()).rev().collect();
+    while let Some(i) = stack.pop() {
+        if height(i, &children, &mut memo) <= 1 {
+            let mut path = parts[i].clone();
+            for &c in &children[i] {
+                path.extend(parts[c].elements().iter().copied());
             }
+            out.push(path);
+        } else {
+            out.push(parts[i].clone());
+            stack.extend(children[i].iter().rev().copied());
         }
-        out.push(path);
     }
     out
 }
@@ -3598,9 +3633,32 @@ mod tests {
                 .filter(|e| matches!(e, PathEl::MoveTo(_)))
                 .count()
         };
-        assert_eq!(subpaths(&out[0]), 2, "the O and its counter");
-        assert_eq!(subpaths(&out[1]), 1, "the dot inside the counter");
+        // Three levels: the frame alone, the inner square with the dot.
+        assert_eq!(subpaths(&out[0]), 1, "the frame");
+        assert_eq!(subpaths(&out[1]), 2, "the inner square and its hole");
         assert_eq!(subpaths(&out[2]), 1, "the part beside");
+        // A word cut out of a rectangle: the rectangle alone, the letters
+        // apart from it, an A and an O each keeping its counter, as the
+        // word alone breaks (the user's sample on #3700).
+        let parts = vec![
+            sq(0.0, 0.0, 100.0, 40.0),
+            sq(10.0, 10.0, 20.0, 30.0),
+            sq(13.0, 13.0, 17.0, 17.0),
+            sq(30.0, 10.0, 40.0, 30.0),
+            sq(50.0, 10.0, 60.0, 30.0),
+            sq(53.0, 13.0, 57.0, 27.0),
+        ];
+        let out = super::islands_with_holes(parts);
+        let counts: Vec<usize> = out.iter().map(subpaths).collect();
+        assert_eq!(counts, vec![1, 2, 1, 2], "{counts:?}");
+        // The word alone: each letter with its counter.
+        let parts = vec![
+            sq(10.0, 10.0, 20.0, 30.0),
+            sq(13.0, 13.0, 17.0, 17.0),
+            sq(30.0, 10.0, 40.0, 30.0),
+        ];
+        let counts: Vec<usize> = super::islands_with_holes(parts).iter().map(subpaths).collect();
+        assert_eq!(counts, vec![2, 1]);
     }
 
     #[test]
@@ -4341,6 +4399,46 @@ mod tests {
         // Three quarters: 1 + 4 * 0.84375 = 4.375.
         assert!(band.contains(Point::new(507.5, 4.33)));
         assert!(!band.contains(Point::new(507.5, 4.42)));
+    }
+
+    /// #4927: a band already kept for a curve of 10,000 elements is
+    /// handed over shared, and its key takes the curve in blocks; an edit
+    /// of the curve, the outline or the scale gives another band.
+    #[test]
+    fn a_kept_band_of_a_long_curve_is_shared() {
+        use super::{outline_band, outline_band_shared};
+        use crate::style::{Stroke, WidthNode};
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        for i in 0..10_000 {
+            let x = i as f64 * 0.1;
+            line.curve_to((x + 0.03, 0.2), (x + 0.07, -0.2), (x + 0.1, 0.0));
+        }
+        let mut st = Stroke::new(crate::Color::BLACK, 0.4);
+        st.widths = vec![WidthNode::symmetric(0.5, 0.2)];
+        let t = std::time::Instant::now();
+        let first = outline_band_shared(&line, &st, 1.0).expect("band");
+        let miss = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let again = outline_band_shared(&line, &st, 1.0).expect("band");
+            assert!(std::sync::Arc::ptr_eq(&first, &again));
+        }
+        let hit = t.elapsed() / 20;
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(outline_band(&line, &st, 1.0).is_some());
+        }
+        let copied = t.elapsed() / 20;
+        eprintln!("#4927 band of 10,000 elements: miss {miss:?}, kept {hit:?} shared, {copied:?} copied");
+        assert!(hit * 10 < miss, "{hit:?} vs {miss:?}");
+        let mut edited = line.clone();
+        edited.line_to((1_001.0, 1.0));
+        assert!(!std::sync::Arc::ptr_eq(&first, &outline_band_shared(&edited, &st, 1.0).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&first, &outline_band_shared(&line, &st, 2.0).unwrap()));
+        let mut wider = st.clone();
+        wider.width = 0.5;
+        assert!(!std::sync::Arc::ptr_eq(&first, &outline_band_shared(&line, &wider, 1.0).unwrap()));
     }
 
     /// Along a curve the pieces of the band meet without cracks: one

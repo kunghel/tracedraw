@@ -1892,6 +1892,7 @@ pub fn nudge_part(app: &mut App, ui: &mut Ui) {
                 app.nudge_mm = n;
             }
         }
+        nudge_presets_menu(app, ui);
     });
     let (sup, micro) = (app.settings.super_nudge_mm, app.settings.micro_nudge_mm);
     let (mut new_sup, mut new_micro) = (None, None);
@@ -1908,6 +1909,89 @@ pub fn nudge_part(app: &mut App, ui: &mut Ui) {
     }
     if let Some(v) = new_micro.filter(|v| *v > 0.0) {
         app.settings.micro_nudge_mm = v;
+    }
+}
+
+/// The list beside the Nudge field (#4797): the kept distances, one click
+/// each, and the commands that keep or drop the current one.
+fn nudge_presets_menu(app: &mut App, ui: &mut Ui) {
+    ui.menu_button("\u{23F7}", |ui| {
+        let units = app.units;
+        let mut pick = None;
+        for &mm in &app.settings.nudge_presets_mm {
+            let on = (mm - app.nudge_mm).abs() < 1e-9;
+            if ui
+                .selectable_label(on, format!("{} {}", fmt_number(units.world_from_mm(mm)), units.short()))
+                .clicked()
+            {
+                pick = Some(mm);
+                ui.close();
+            }
+        }
+        if let Some(mm) = pick {
+            app.nudge_mm = mm;
+        }
+        if !app.settings.nudge_presets_mm.is_empty() {
+            ui.separator();
+        }
+        let kept = app.nudge_preset_kept();
+        if ui
+            .add_enabled(!kept, crate::ui::btn_icons::Ib::new("toolbar.nudge_add"))
+            .rich_tip(crate::ui::tips::keyed("toolbar.nudge_add"))
+            .clicked()
+        {
+            app.keep_nudge_preset();
+            ui.close();
+        }
+        if ui
+            .add_enabled(kept, crate::ui::btn_icons::Ib::new("toolbar.nudge_remove"))
+            .rich_tip(crate::ui::tips::keyed("toolbar.nudge_remove"))
+            .clicked()
+        {
+            app.drop_nudge_preset();
+            ui.close();
+        }
+    })
+    .response
+    .rich_tip(crate::ui::tips::keyed("toolbar.nudge_presets"));
+}
+
+/// A number with only the decimals it needs, at most four.
+fn fmt_number(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" { "0".into() } else { s.to_string() }
+}
+
+impl App {
+    /// Whether the current nudge distance is in the kept list.
+    pub fn nudge_preset_kept(&self) -> bool {
+        self.settings.nudge_presets_mm.iter().any(|m| (m - self.nudge_mm).abs() < 1e-9)
+    }
+
+    /// Keep the current nudge distance in the list, smallest first.
+    pub fn keep_nudge_preset(&mut self) {
+        if self.nudge_mm > 0.0 && !self.nudge_preset_kept() {
+            let list = &mut self.settings.nudge_presets_mm;
+            list.push(self.nudge_mm);
+            list.sort_by(f64::total_cmp);
+            list.truncate(20);
+        }
+    }
+
+    /// Layout > Nudge Distance: its window, on the distance now.
+    pub fn open_nudge_distance(&mut self) {
+        let v = self.units.world_from_mm(self.nudge_mm);
+        self.dialog = crate::ui::dialogs::Dialog::NudgeDistance {
+            text: fmt_number(v),
+            focused: false,
+        };
+    }
+
+    /// Take the current nudge distance out of the list.
+    pub fn drop_nudge_preset(&mut self) {
+        let n = self.nudge_mm;
+        self.settings.nudge_presets_mm.retain(|m| (m - n).abs() >= 1e-9);
     }
 }
 
@@ -1966,7 +2050,10 @@ pub fn more_button(app: &mut App, ui: &mut Ui) {
         "object",
         &[
             (MORE_NUDGE, "toolbar.nudge_tip", true),
-            (MORE_SHAPING, "menu.object.shaping", false),
+            // Ticked, the seven commands are buttons of their own; the box
+            // said "Combine Shapes", which read as "put them together" and
+            // so seemed to work the wrong way round (#4810).
+            (MORE_SHAPING, "bars.shaping_separate", false),
         ],
         |app, ui, id| {
             if id == MORE_NUDGE {
@@ -2264,8 +2351,33 @@ pub(crate) fn drawn_box(app: &App) -> Option<GeoRect> {
     else {
         return None;
     };
-    let b = app.creation_preview(start, current, from_center)?.bounding_box();
-    (b.width().is_finite() && b.height().is_finite()).then_some(b)
+    // The bars ask up to four times a frame for the same drag: the box is
+    // worked out once for it (#4771).
+    type Key = (u64, u64, u64, u64, bool, crate::tools::Tool, u64, u64);
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(Key, Option<GeoRect>)>> = const { std::cell::Cell::new(None) };
+    }
+    let key: Key = (
+        start.x.to_bits(),
+        start.y.to_bits(),
+        current.x.to_bits(),
+        current.y.to_bits(),
+        from_center,
+        app.tool,
+        app.engine.revision(),
+        app.engine.instance(),
+    );
+    if let Some((k, b)) = LAST.with(|c| c.get()) {
+        if k == key {
+            return b;
+        }
+    }
+    let b = app
+        .creation_preview(start, current, from_center)
+        .map(|p| p.bounding_box())
+        .filter(|b| b.width().is_finite() && b.height().is_finite());
+    LAST.with(|c| c.set(Some((key, b))));
+    b
 }
 
 /// The box the property bar shows: the selection's, where the drag has
@@ -3341,7 +3453,11 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
     }
     if n != n0 || (sharp - s0).abs() > 1e-9 {
         app.polygon_points = n;
-        app.star_sharpness = sharp;
+        // A plain polygon's 0 is not a star sharpness: keeping it made
+        // the Star tool draw polygons afterwards (#4857).
+        if tracedraw_core::geometry::is_star_sharpness(sharp) {
+            app.star_sharpness = sharp;
+        }
         let cmds: Vec<Command> = selected
             .iter()
             .filter(|s| s.4.is_none())

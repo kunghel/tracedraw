@@ -13,6 +13,11 @@ fn yes() -> bool {
     true
 }
 
+/// TIFF exports start LZW-compressed (#4802).
+fn lzw() -> usize {
+    1
+}
+
 /// Options > Global > Printing: what the Print dialog starts with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +79,8 @@ pub struct PrintPrefs {
     /// The printer's colour profile file and the intent by name (#3374).
     pub output_profile: Option<String>,
     pub output_intent: String,
+    /// The Print dialog shows its preview beside the settings (#4837).
+    pub inline_preview: bool,
 }
 
 impl Default for PrintPrefs {
@@ -115,6 +122,7 @@ impl Default for PrintPrefs {
             keep_size: st.keep_size,
             output_profile: None,
             output_intent: st.output_intent.name().to_string(),
+            inline_preview: false,
         }
     }
 }
@@ -237,6 +245,9 @@ pub struct FormatPrefs {
     pub export_quality: u8,
     /// WebP without loss.
     pub export_webp_lossless: bool,
+    /// TIFF: the compression, an index (0 none, 1 LZW, 2 ZIP; #4802).
+    #[serde(default = "lzw")]
+    pub export_tiff_compression: usize,
     /// PNG, WebP and GIF.
     pub export_transparent: bool,
     /// PDF: 0 plain, 1 X-1a, 2 X-3, 3 X-4.
@@ -314,6 +325,7 @@ impl Default for FormatPrefs {
             export_dpi: st.dpi,
             export_quality: st.quality,
             export_webp_lossless: st.webp_lossless,
+            export_tiff_compression: st.tiff_compression,
             export_transparent: st.transparent,
             pdf_standard: st.pdf_standard,
             output_condition: st.output_condition,
@@ -375,6 +387,9 @@ pub struct LayoutPreset {
     pub cols: u32,
     pub rows: u32,
     pub page_order: usize,
+    /// The pages run again until the sheet is full (#4806).
+    #[serde(default)]
+    pub repeat_sequence: bool,
     /// The sheet by name: "fit" (fitted to the pages), "custom", or a
     /// paper size's name ("A4"); `sheet_size` is the Custom size.
     pub sheet: String,
@@ -617,6 +632,7 @@ impl LayoutPreset {
             cols: st.cols,
             rows: st.rows,
             page_order: st.page_order,
+            repeat_sequence: st.repeat_sequence,
             sheet,
             sheet_size: st.custom_sheet,
             landscape: st.landscape,
@@ -660,6 +676,7 @@ impl LayoutPreset {
         st.cols = self.cols.clamp(1, 99);
         st.rows = self.rows.clamp(1, 99);
         st.page_order = self.page_order.min(3);
+        st.repeat_sequence = self.repeat_sequence;
         let size_ok = |s: tracedraw_core::geometry::Size| {
             s.width.is_finite()
                 && s.height.is_finite()
@@ -693,7 +710,7 @@ impl LayoutPreset {
         }
         st.booklet_binding = self.booklet_binding.min(1);
         st.signature_sheets = self.signature_sheets.clamp(1, 32);
-        st.booklet_up = self.booklet_up.min(3);
+        st.booklet_up = self.booklet_up.min(5);
         st.creep = num(self.creep, 0.0, 20.0, 0.0);
         st.booklet_gap = num(self.booklet_gap, 0.0, 100.0, 0.0);
         st.booklet_top = self.booklet_top;
@@ -769,6 +786,9 @@ pub struct ExportPreset {
     pub bleed_mm: f64,
     pub output_condition: String,
     pub webp_lossless: bool,
+    /// TIFF: the compression (#4802).
+    #[serde(default = "lzw")]
+    pub tiff_compression: usize,
     /// The bitmap size's unit and the scale (#617).
     pub size_unit: usize,
     pub scale: f64,
@@ -831,6 +851,7 @@ impl ExportPreset {
             bleed_mm: st.bleed_mm,
             output_condition: st.output_condition.clone(),
             webp_lossless: st.webp_lossless,
+            tiff_compression: st.tiff_compression,
             size_unit: st.size_unit,
             scale: st.scale,
             color_mode: st.color_mode,
@@ -877,6 +898,7 @@ impl ExportPreset {
             st.output_condition = self.output_condition.chars().take(64).collect();
         }
         st.webp_lossless = self.webp_lossless;
+        st.tiff_compression = self.tiff_compression.min(crate::export::TIFF_COMPRESSIONS - 1);
         if self.svg_text < crate::ui::dialogs::SVG_TEXT_KEYS.len() {
             st.svg_text = self.svg_text;
         }
@@ -1051,6 +1073,7 @@ impl FormatPrefs {
             quality: self.export_quality.clamp(1, 100),
             transparent: self.export_transparent,
             webp_lossless: self.export_webp_lossless,
+            tiff_compression: self.export_tiff_compression.min(crate::export::TIFF_COMPRESSIONS - 1),
             pdf_standard: if self.pdf_standard < PDF_STANDARDS.len() {
                 self.pdf_standard
             } else {
@@ -1121,6 +1144,7 @@ impl FormatPrefs {
         self.export_dpi = st.dpi;
         self.export_quality = st.quality;
         self.export_webp_lossless = st.webp_lossless;
+        self.export_tiff_compression = st.tiff_compression;
         self.export_transparent = st.transparent;
         self.pdf_standard = st.pdf_standard;
         self.output_condition = st.output_condition.clone();

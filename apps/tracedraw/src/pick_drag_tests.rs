@@ -14148,6 +14148,19 @@ fn the_export_dialog_starts_with_the_last_exports_choices() {
     app.keep_export_choices(&next);
     assert_eq!(app.settings.formats.export_quality, 100);
     assert_eq!(app.settings.formats.state().format, 3);
+    // The PDF compression is for one file: the next export starts with it
+    // off, Remember on or off (#4617).
+    let mut pdf = next.clone();
+    pdf.pdf_compress = true;
+    pdf.pdf_target = true;
+    pdf.pdf_page = 1;
+    for remember in [false, true] {
+        app.settings.formats.remember_last = remember;
+        app.keep_export_choices(&pdf);
+        let again = ctrl_e(&ctx, &mut app);
+        assert!(!again.pdf_compress && !again.pdf_target && again.pdf_page == 0, "{remember}");
+    }
+    assert!(!app.settings.formats.pdf_compress);
     // Export for Web keeps nothing.
     let mut web = crate::ui::dialogs::ExportState::web();
     web.quality = 10;
@@ -27019,7 +27032,8 @@ fn an_imported_picture_waits_with_a_tag_and_comes_in_on_the_click() {
 }
 
 /// A drag gives the box the import is fitted in, its proportions kept;
-/// Space centres it on the page; Esc and a right click call it off.
+/// Enter centres it on the page, Space puts it where the file has it
+/// (#4532); Esc and a right click call it off.
 #[test]
 fn an_import_is_sized_by_a_drag_centred_by_space_or_called_off() {
     let (ctx, mut app, _id) = setup();
@@ -27040,22 +27054,35 @@ fn an_import_is_sized_by_a_drag_centred_by_space_or_called_off() {
         "{b:?}"
     );
 
-    // Space: in the middle of the page.
+    // Enter: in the middle of the page.
     app.import_picked(&svg);
-    let space = Event::Key {
-        key: egui::Key::Space,
+    let press = |k: egui::Key| Event::Key {
+        key: k,
         physical_key: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,
     };
-    frame(&ctx, &mut app, vec![space], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![press(egui::Key::Enter)], Modifiers::NONE);
     frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     assert!(app.import_placing.is_none());
     assert_eq!(shape_count(&app), n + 2);
     let b = app.selection_bounds().expect("selected");
     let c = app.page_rect().center();
     assert!((b.center() - c).hypot() < 0.2, "{b:?} {c:?}");
+
+    // Space: where the file has it, as an import that does not wait.
+    app.import_path_as_in_file(&svg);
+    let as_in_file = app.selection_bounds().expect("selected");
+    assert!((as_in_file.center() - c).hypot() > 1.0, "{as_in_file:?}");
+    app.undo();
+    app.import_picked(&svg);
+    frame(&ctx, &mut app, vec![press(egui::Key::Space)], Modifiers::NONE);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert!(app.import_placing.is_none());
+    assert_eq!(shape_count(&app), n + 3);
+    let b = app.selection_bounds().expect("selected");
+    assert!((b.center() - as_in_file.center()).hypot() < 0.2, "{b:?} {as_in_file:?}");
 
     // Esc: nothing comes in.
     app.import_picked(&svg);
@@ -27066,7 +27093,7 @@ fn an_import_is_sized_by_a_drag_centred_by_space_or_called_off() {
         Modifiers::NONE,
     );
     assert!(app.import_placing.is_none());
-    assert_eq!(shape_count(&app), n + 2);
+    assert_eq!(shape_count(&app), n + 3);
 
     // A right click: nothing comes in and no menu opens.
     app.import_picked(&svg);
@@ -27091,7 +27118,7 @@ fn an_import_is_sized_by_a_drag_centred_by_space_or_called_off() {
     );
     assert!(app.import_placing.is_none());
     assert!(app.context_menu.is_none());
-    assert_eq!(shape_count(&app), n + 2);
+    assert_eq!(shape_count(&app), n + 3);
 }
 
 /// The drawing's right-click menu has Import (#1931).
@@ -33217,4 +33244,135 @@ fn break_apart_keeping_holes_converts_a_text_first() {
         .filter_map(|s| app.doc().find_shape(*s))
         .all(|s| matches!(s.kind, ShapeKind::Path { .. })));
     assert_eq!(app.engine.undo_label(), Some("Break Apart"));
+}
+
+/// An Alt combination set for Change Case in Options > Customization
+/// runs it while a word of the typed text is selected, instead of typing
+/// its letter over the word (#4871).
+#[test]
+fn an_own_alt_shortcut_runs_while_typing_and_types_nothing() {
+    let (ctx, mut app, _rect) = setup();
+    tracedraw_text::install();
+    app.settings
+        .shortcuts
+        .push(("menu.text.change_case".to_string(), "Alt+Shift+T".to_string()));
+    app.start_text(Point::new(20.0, 100.0), None);
+    app.text_insert("hello world");
+    let id = app.text_edit.as_ref().expect("editing").shape;
+    if let Some(te) = app.text_edit.as_mut() {
+        te.anchor = 6;
+        te.caret = 11;
+    }
+    let mods = Modifiers::ALT | Modifiers::SHIFT;
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::T, mods), egui::Event::Text("T".into())],
+        mods,
+    );
+    let text = match &app.doc().find_shape(id).expect("text").kind {
+        ShapeKind::Text { spans, .. } => tracedraw_core::spans_text(spans),
+        _ => String::new(),
+    };
+    assert_eq!(text, "hello world", "nothing typed");
+    assert!(
+        app.pending_command.as_deref() == Some("menu.text.change_case")
+            || matches!(app.dialog, crate::ui::dialogs::Dialog::ChangeCase(_)),
+        "{:?} {:?}",
+        app.pending_command,
+        app.dialog
+    );
+}
+
+/// "Pick text only on its letters": a click in the counter of an O picks
+/// the object under the text seen through it; off, the text is picked
+/// anywhere in its box as before (#4956).
+#[test]
+fn text_on_letters_picks_through_the_hole_of_an_o() {
+    const SELAWIK: &[u8] = include_bytes!("../assets/fonts/Selawik-Regular.ttf");
+    tracedraw_text::install();
+    let _ = tracedraw_text::fonts().add_fonts(vec![SELAWIK.to_vec()]);
+    let mut app = App::headless();
+    let text = app
+        .new_shape(ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("O", "Selawik", 144.0)],
+            origin: Point::new(40.0, 100.0),
+            frame: None,
+            align: tracedraw_core::TextAlign::Left,
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("text");
+    let b = app.doc().find_shape(text).expect("text").bounds();
+    let c = b.center();
+    let dot = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(c.x - 1.0, c.y - 1.0, c.x + 1.0, c.y + 1.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("dot");
+    app.run(tracedraw_core::Command::SetFill {
+        shapes: vec![dot],
+        fill: tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK),
+    });
+    // The dot below the text.
+    app.run(tracedraw_core::Command::OrderRelative {
+        shapes: vec![dot],
+        reference: text,
+        in_front: false,
+    });
+    assert_eq!(app.hit_test(c), Some(text), "off: anywhere in the box");
+    app.settings.text_on_letters = true;
+    assert_eq!(app.hit_test(c), Some(dot), "on: through the counter");
+    // On the left stroke of the O the text is still picked.
+    let stroke = Point::new(b.x0 + b.width() * 0.06, c.y);
+    assert_eq!(app.hit_test(stroke), Some(text));
+}
+
+/// A filled curve with a hole (an inner contour turning the same way as
+/// the outer one, even-odd) lets what shows through the hole be picked
+/// there, with "Treat all objects as filled" on (#4956).
+#[test]
+fn a_hole_in_a_filled_curve_picks_the_object_below() {
+    use tracedraw_core::geometry::BezPath;
+    let mut app = App::headless();
+    assert!(app.settings.treat_all_filled);
+    let mut path = BezPath::new();
+    for (a, b) in [(0.0, 100.0), (30.0, 70.0)] {
+        path.move_to(Point::new(a, a));
+        path.line_to(Point::new(b, a));
+        path.line_to(Point::new(b, b));
+        path.line_to(Point::new(a, b));
+        path.close_path();
+    }
+    let ring = app
+        .new_shape(ShapeKind::Path { path, closed: true })
+        .expect("ring");
+    let dot = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(48.0, 48.0, 52.0, 52.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("dot");
+    for id in [ring, dot] {
+        app.run(tracedraw_core::Command::SetFill {
+            shapes: vec![id],
+            fill: tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK),
+        });
+    }
+    app.run(tracedraw_core::Command::OrderRelative {
+        shapes: vec![dot],
+        reference: ring,
+        in_front: false,
+    });
+    assert_eq!(app.hit_test(Point::new(50.0, 50.0)), Some(dot), "the hole");
+    assert_eq!(app.hit_test(Point::new(15.0, 50.0)), Some(ring), "the ring");
+    // Wound the other way (non-zero), the same contours fill the hole.
+    app.run(tracedraw_core::Command::SetFillRule {
+        shapes: vec![ring],
+        rule: tracedraw_core::shaping::FillRule::NonZero,
+    });
+    assert_eq!(app.hit_test(Point::new(50.0, 50.0)), Some(ring));
 }

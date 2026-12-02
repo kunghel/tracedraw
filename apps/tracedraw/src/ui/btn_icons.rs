@@ -168,6 +168,8 @@ pub fn source(key: &str) -> Option<Src> {
 fn exact(key: &str) -> Option<Src> {
     Some(match key {
         "sprayer.replace" => Src::B(B::Swap),
+        "menu.tools.replace_color" => Src::B(B::Swap),
+        "menu.tools.convert_colors" => Src::B(B::Palette),
         "sprayer.use_selected" => Src::B(B::Check),
         "sprayer.close_library" => Src::B(B::Cross),
         "guides.lock" => Src::Pic(Pic::Lock(true)),
@@ -190,6 +192,11 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.triadic" => Src::B(B::Harmony(4)),
         "harmony.tetradic" => Src::B(B::Harmony(5)),
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
+        "palgen.generate" => Src::B(B::Dice),
+        "path_pattern.unlink" => Src::B(B::Plug),
+        "palgen.to_document" | "palgen.as_styles" => Src::B(B::Palette),
+        "palgen.add_palette" => Src::B(B::PaletteAdd),
+        "palgen.lock" => Src::Pic(Pic::Lock(true)),
         "pixel.sel.shadows" => Src::B(B::Tone(0)),
         "pixel.sel.midtones" => Src::B(B::Tone(1)),
         "pixel.sel.highlights" => Src::B(B::Tone(2)),
@@ -205,6 +212,7 @@ fn exact(key: &str) -> Option<Src> {
         "merge.view_all" => Src::B(B::Eye),
         "preflight.show_settings" => Src::Action(Action::Options),
         "table.edit_in_spreadsheet" => Src::B(B::Data),
+        "table.templates" => Src::Glyph(Glyph::TableNew),
         "export_docker.export" => Src::Action(Action::Export),
         "quick_export.export" => Src::Action(Action::Export),
         "dimension.options" => Src::Action(Action::Options),
@@ -315,7 +323,10 @@ fn exact(key: &str) -> Option<Src> {
         "knife.split" => Src::B(B::Split),
         "knife.gap" => Src::B(B::Gap),
         "toolbar.sample_screen" => Src::B(B::Screen),
-        "toolbar.select_color" | "toolbar.apply_color" => Src::Tool(Tool::ColorEyedropper),
+        "toolbar.select_color" | "toolbar.apply_color" | "context.builder_eyedropper" => {
+            Src::Tool(Tool::ColorEyedropper)
+        }
+        "context.builder_own_colors" => Src::B(B::Reset),
         "toolbar.select_attrs" | "toolbar.apply_attrs" => Src::Tool(Tool::AttributesEyedropper),
         "toolbar.attr_properties" | "docker.layer_properties" => {
             Src::Glyph(Glyph::Properties)
@@ -351,6 +362,7 @@ fn exact(key: &str) -> Option<Src> {
         "toolbar.delete_color_point" => Src::Pic(Pic::DeleteNode),
         "toolbar.mesh_shuffle" | "docker.scatter_shuffle" => Src::B(B::Shuffle),
         "toolbar.action_reseed" | "layer_fx.reseed" | "layer_fx.new_grain" | "shapegen.new_seed"
+        | "impact.shuffle"
         | "merge.random_draw" => {
             Src::B(B::Dice)
         }
@@ -395,7 +407,10 @@ fn exact(key: &str) -> Option<Src> {
         "docker.iso_reset" => Src::B(B::Reset),
         "docker.font_axes_reset" => Src::Glyph(Glyph::FontManager),
         "docker.select_layer_objects" => Src::Glyph(Glyph::SelectAll),
-        "docker.delete_layer" => Src::B(B::Layer),
+        "docker.delete_layer"
+        | "docker.collapse_layers"
+        | "docker.expand_layers"
+        | "docker.layers_start_collapsed" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
         "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
@@ -466,6 +481,8 @@ fn exact(key: &str) -> Option<Src> {
             Src::Glyph(Glyph::FontManager)
         }
         "font_manager.uninstall" => Src::B(B::Uninstall),
+        "font_manager.install_user" => Src::B(B::Install),
+        "font_manager.install_all_users" => Src::B(B::Screen),
         "font_manager.add_folder" => Src::B(B::FolderPlus),
         "font_manager.remove_folder" => Src::B(B::Folder),
         "font_manager.new_collection" | "font_manager.add_to_collection" => Src::B(B::Bookmark),
@@ -545,6 +562,8 @@ fn exact(key: &str) -> Option<Src> {
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),
+        "print.up_most" => Src::B(B::Cells),
+        "border_grommet.banner" => Src::B(B::Wand),
         "menu.tools.tracecut" => Src::Glyph(Glyph::TraceCut),
         // Merge.
         "merge.place_inside" => Src::Glyph(Glyph::ClipInside),
@@ -579,7 +598,7 @@ fn exact(key: &str) -> Option<Src> {
         "shapes.all" | "shapes.mine" => Src::Tool(Tool::CommonShapes),
         "shapes.mine_remove" | "shelf.remove" => Src::B(B::Minus),
         "shapes.mine_rename" => Src::B(B::Rename),
-        "shelf.place" | "writing.insert" => Src::B(B::MoveTo),
+        "shelf.place" | "shelf.place_original" | "writing.insert" => Src::B(B::MoveTo),
         "pdf_import.size_as_file" => Src::Pic(Pic::SizeBox),
         "newdoc.preset_custom" => Src::B(B::Custom),
         "coords.create" => Src::B(B::Plus),
@@ -602,9 +621,25 @@ fn exact(key: &str) -> Option<Src> {
         "menu.object.add_common_shape" => Src::Tool(Tool::CommonShapes),
         "menu.text.straighten_text" => Src::Pic(Pic::StraightenText),
         "menu.layout.switch_orientation" => Src::Glyph(Glyph::PageOrientation),
-        "menu.layout.duplicate_page" => Src::Glyph(Glyph::PageDuplicate),
+        "menu.layout.duplicate_page" | "pages.master_duplicate" => Src::Glyph(Glyph::PageDuplicate),
+        "pages.master_new" => Src::B(B::PagePlus),
+        "menu.layout.select_pages" => Src::B(B::Target),
+        "menu.layout.select_all_pages" => Src::B(B::Page),
+        "pages.batch_clear" => Src::B(B::SelectNone),
+        "pages.batch_rotate_left" => Src::B(B::CounterClockwise),
+        "pages.batch_rotate_right" | "pages.batch_rotate" => Src::B(B::Clockwise),
+        "pages.batch_rotate_half" => Src::B(B::Refresh),
+        "pages.batch_flip_h" => Src::B(B::Swap),
+        "pages.batch_flip_v" => Src::B(B::FlipArc),
+        "pages.batch_delete" => Src::Glyph(Glyph::PageDelete),
+        "pages.batch_scale_apply" => Src::B(B::Grow),
+        "pages.batch_size_apply" => Src::Glyph(Glyph::PageSize),
+        "pages.master_delete" => Src::Glyph(Glyph::PageDelete),
+        "pages.master_edit" => Src::B(B::Pencil),
+        "pages.master_apply_current" => Src::B(B::Page),
+        "pages.master_apply" => Src::B(B::Check),
         "menu.layout.delete_page" => Src::Glyph(Glyph::PageDelete),
-        "menu.file.print_preview" => Src::Glyph(Glyph::PrintPreview),
+        "menu.file.print_preview" | "print.inline_preview" => Src::Glyph(Glyph::PrintPreview),
         _ => return Option::None,
     })
 }

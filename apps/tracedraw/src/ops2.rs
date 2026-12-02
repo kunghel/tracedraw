@@ -428,8 +428,23 @@ impl App {
         if cmds.is_empty() {
             return;
         }
+        let old = self.page_size();
         if let Err(e) = self.engine.run_batch(label, &cmds) {
             self.status = e.to_string();
+            return;
+        }
+        // The page in use with its new size fills the window, centred,
+        // as a new drawing of that size opens (#4896). A page only turned
+        // (Portrait, Landscape) keeps the zoom (#3434).
+        let turned =
+            (old.width - size.height).abs() < 1e-6 && (old.height - size.width).abs() < 1e-6;
+        if pages.contains(&self.page) && !turned {
+            if self.multipage && self.canvas_rect.is_positive() {
+                let page = self.page_rect();
+                self.view.fit(page, self.canvas_rect);
+            } else {
+                self.fit_pending = true;
+            }
         }
     }
 
@@ -563,12 +578,12 @@ impl App {
             let i = pages
                 .iter()
                 .position(|(_, p)| *p == active)
-                .filter(|i| master_layer.applies_to(*i) && self.page_numbers.field().numbers_in(*i, count))
+                .filter(|i| self.doc().layer_shows_on(master_layer, *i) && self.page_numbers.field().numbers_in(*i, count))
                 .or_else(|| {
                     let first = self.page_numbers.first_page.max(1) - 1;
                     (first..pages.len())
                         .chain(0..first)
-                        .find(|i| master_layer.applies_to(*i))
+                        .find(|i| self.doc().layer_shows_on(master_layer, *i))
                 })
                 .unwrap_or(0);
             let size = pages
@@ -1039,6 +1054,8 @@ impl App {
 
     fn flatten_effects_with(&mut self, group_steps: bool) {
         let shapes = self.selected_shapes();
+        let selected: std::collections::HashSet<tracedraw_core::ShapeId> =
+            shapes.iter().map(|s| s.id).collect();
         let mut cmds = Vec::new();
         let mut new_sel = Vec::new();
         let mut grouped = Vec::new();
@@ -1163,16 +1180,35 @@ impl App {
                 continue;
             };
             let layer = layer.id;
+            // The nearest object above it that stays where it is: the
+            // pieces go back right behind it, in the object's place in the
+            // stack, instead of on top of the layer (#4948).
+            let above = self.doc().locate(s.id).ok().and_then(|(l, i)| {
+                let shapes = &self.doc().layer(l).ok()?.shapes;
+                shapes[i + 1..]
+                    .iter()
+                    .map(|o| o.id)
+                    .find(|id| !selected.contains(id))
+            });
             let parts = tracedraw_core::live::break_apart(&s, || self.engine.new_shape_id());
             cmds.push(Command::DeleteShapes { shapes: vec![s.id] });
             let mut steps = Vec::new();
+            let mut added = Vec::new();
             for p in parts {
                 if p.id == s.id {
                     new_sel.push(p.id);
                 } else {
                     steps.push(p.id);
                 }
+                added.push(p.id);
                 cmds.push(Command::AddShape { layer, shape: p });
+            }
+            if let Some(reference) = above {
+                cmds.push(Command::OrderRelative {
+                    shapes: added,
+                    reference,
+                    in_front: false,
+                });
             }
             // The steps (contour rings, blend steps, extrusion faces) come
             // out as one group beside the object, so they move together
@@ -3545,6 +3581,62 @@ impl App {
         self.last_trace = Some((preset, settings));
     }
 
+    /// Image > Trace > Quick Silhouette Trace (#4720): for each selected
+    /// picture with see-through pixels, one black curve covering exactly
+    /// what shows (its holes open), laid just above the picture and
+    /// selected, so an outline or a contour can go round it. One undo
+    /// step; pictures without transparency are left alone and the status
+    /// line says so.
+    pub fn quick_silhouette_trace(&mut self) {
+        let mut cmds = Vec::new();
+        let mut made = Vec::new();
+        for s in self.selected_shapes() {
+            let ShapeKind::Bitmap { rect, png, .. } = &s.kind else {
+                continue;
+            };
+            let Some(blocky) = tracedraw_core::alpha_outline::opaque_outline(png, *rect) else {
+                continue;
+            };
+            // Traced as Line Art traces a black shape on white, smooth
+            // and with few nodes (#4911): the pixel outline stepped
+            // along every edge. That outline stays when the trace gives
+            // nothing.
+            let path = smooth_silhouette(png, *rect).unwrap_or(blocky);
+            let id = self.engine.new_shape_id();
+            let mut curve = Shape::new(id, ShapeKind::Path { path, closed: true });
+            curve.transform = s.transform;
+            curve.fill = Fill::Solid(tracedraw_core::Color::BLACK);
+            curve.stroke = None;
+            curve.name = Some(tr("trace.silhouette_name"));
+            match self.doc().shape(s.id).map(|(l, _)| l.id) {
+                Ok(layer) => {
+                    cmds.push(Command::AddShape { layer, shape: curve });
+                    cmds.push(Command::OrderRelative {
+                        shapes: vec![id],
+                        reference: s.id,
+                        in_front: true,
+                    });
+                }
+                Err(_) => {
+                    let Some(layer) = self.active_layer() else {
+                        continue;
+                    };
+                    cmds.push(Command::AddShape { layer, shape: curve });
+                }
+            }
+            made.push(id);
+        }
+        if made.is_empty() {
+            self.status = tr("trace.silhouette_none");
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Quick Silhouette Trace", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.select(made);
+    }
+
     /// The Trace dialog on `preset` (Centerline and Outline Trace).
     pub fn open_trace(&mut self, preset: crate::trace::Preset) {
         self.dialog = crate::ui::dialogs::Dialog::Trace(crate::ui::dialogs::TraceState::new(
@@ -4853,6 +4945,38 @@ impl App {
             });
             return;
         }
+        // While editing with the caret alone in a text that has
+        // characters, what the bar changed is kept for the characters
+        // typed next there, the rest of the text as it is (#4822).
+        if let Some(te) = self.text_edit.as_ref().filter(|te| !te.has_selection()) {
+            let caret = te.caret;
+            let scale = self.text_scale(te.shape);
+            let has_chars = self
+                .edit_spans()
+                .is_some_and(|sp| sp.iter().any(|s| s.char_count() > 0));
+            if has_chars {
+                let base = te
+                    .typing
+                    .as_ref()
+                    .filter(|(at, _)| *at == caret)
+                    .map(|(_, s)| s.clone())
+                    .or_else(|| self.text_span_at_caret());
+                if let Some(mut style) = base {
+                    style.font_family = self.text_font.clone();
+                    if ((style.size_pt * scale) - self.text_size_pt).abs() > 0.005 {
+                        style.size_pt = self.text_size_pt / scale;
+                    }
+                    style.bold = self.text_bold;
+                    style.italic = self.text_italic;
+                    style.underline = self.text_underline.into();
+                    style.strikethrough = self.text_strikethrough.into();
+                    if let Some(te) = self.text_edit.as_mut() {
+                        te.typing = Some((caret, style));
+                    }
+                    return;
+                }
+            }
+        }
         let selected = self.selected_shapes();
         // The fields the bar shows were read from one text object (the
         // first selected); only those changed since go to every selected
@@ -5023,6 +5147,15 @@ impl App {
             return;
         };
         let id = crate::settings::palette_id(p);
+        // The default bar closed: its palette is not on screen, so the
+        // tick shows it again rather than giving the bar to the next
+        // palette (#4827: the default palette closed, a tick on it put
+        // the other palette in its place).
+        if self.visible_palettes.first() == Some(&i) && !self.settings.palette.show_palette {
+            self.settings.palette.show_palette = true;
+            self.settings.save();
+            return;
+        }
         if self.visible_palettes.first() == Some(&i) {
             let Some(k) = self
                 .settings
@@ -5053,12 +5186,19 @@ impl App {
     /// the default palette is docked (at the bottom while that floats),
     /// with its swatch size. A palette shown already is not opened twice.
     pub fn open_palette_bar(&mut self, id: &str) {
-        let shown = self.settings.palette_bars.iter().any(|b| b.palette == id)
-            || self
-                .visible_palettes
-                .first()
-                .and_then(|i| self.palettes.get(*i))
-                .is_some_and(|p| crate::settings::palette_id(p) == id);
+        let in_default_bar = self
+            .visible_palettes
+            .first()
+            .and_then(|i| self.palettes.get(*i))
+            .is_some_and(|p| crate::settings::palette_id(p) == id);
+        // The default bar's palette while that bar is closed: the bar
+        // opens again (#4827).
+        if in_default_bar && !self.settings.palette.show_palette {
+            self.settings.palette.show_palette = true;
+            self.settings.save();
+            return;
+        }
+        let shown = self.settings.palette_bars.iter().any(|b| b.palette == id) || in_default_bar;
         if shown || id.is_empty() {
             return;
         }
@@ -5077,6 +5217,18 @@ impl App {
                 ..Default::default()
             });
         self.rebuild_palette();
+    }
+
+    /// Whether palette `i` shows in a bar: in a palette bar of its own,
+    /// or in the default bar while that bar is open (#4827: the default
+    /// bar closed, its palette was still ticked in Window > Color
+    /// Palettes and could not be opened as a bar).
+    pub fn palette_on_screen(&self, i: usize) -> bool {
+        match self.visible_palettes.iter().position(|k| *k == i) {
+            Some(0) => self.settings.palette.show_palette,
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// The palette with `id`, its index in [`Self::palettes`]; a palette
@@ -5572,6 +5724,7 @@ impl App {
             &[Command::ReplaceColors {
                 pairs: pairs.clone(),
                 shapes,
+                parts: Default::default(),
             }],
         ) {
             self.status = e.to_string();
@@ -6455,6 +6608,20 @@ impl App {
             ],
         ));
         self.selection.clear();
+    }
+
+    /// New Symbol from a menu or panel: the symbol is made, then a small
+    /// window asks for its name, the number it got chosen to type over
+    /// (#4643).
+    pub fn create_symbol_and_name(&mut self) {
+        let before = self.doc().symbols.len();
+        self.create_symbol_from_selection();
+        let symbols = &self.doc().symbols;
+        if symbols.len() > before {
+            let index = symbols.len() - 1;
+            let name = symbols[index].name.clone();
+            self.dialog = crate::ui::dialogs::Dialog::NameSymbol { index, name };
+        }
     }
 
     /// Symbols docker: rename symbol `index` (double-click its name).
@@ -7583,7 +7750,10 @@ mod tests {
         app.insert_page(true);
         let second = app.page;
         let size = Size::new(old.width + 100.0, old.height - 40.0);
+        app.fit_pending = false;
         app.resize_pages_about_centre(&[first, second], size, "Page Size");
+        // The page in use is fitted to the window again (#4896).
+        assert!(app.fit_pending);
         assert_eq!(app.doc().page(first).expect("page").size, size);
         assert_eq!(app.doc().page(second).expect("page").size, size);
         app.select(vec![id]);
@@ -11249,3 +11419,49 @@ mod text_dialog_tests {
     }
 }
 
+/// The outline of what the picture `png` (placed in `rect`, local space,
+/// y up) shows, traced as Line Art traces a black shape on white: smooth
+/// curves with few nodes (#4911). `None` when it cannot be read or the
+/// trace gives nothing.
+fn smooth_silhouette(png: &[u8], rect: tracedraw_core::geometry::Rect) -> Option<BezPath> {
+    let img = crate::bitmap_fx::decode(png)?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // The coverage, at most 1600 pixels a side (the trace runs while the
+    // window waits), smoothed when made smaller and cut at half, a
+    // pixel's margin all round so a shape touching the edge is closed.
+    const MOST: u32 = 1600;
+    let k = (f64::from(w.max(h)) / f64::from(MOST)).max(1.0);
+    let (tw, th) = (
+        ((f64::from(w) / k).round() as u32).max(1),
+        ((f64::from(h) / k).round() as u32).max(1),
+    );
+    let alpha = image::GrayImage::from_fn(w, h, |x, y| image::Luma([img.get_pixel(x, y)[3]]));
+    let alpha = if (tw, th) == (w, h) {
+        alpha
+    } else {
+        image::imageops::resize(&alpha, tw, th, image::imageops::FilterType::Triangle)
+    };
+    let mut mask = image::RgbaImage::from_pixel(tw + 2, th + 2, image::Rgba([255, 255, 255, 255]));
+    for (x, y, a) in alpha.enumerate_pixels() {
+        if a[0] >= 128 {
+            mask.put_pixel(x + 1, y + 1, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    let mut settings = crate::trace::Preset::LineArt.settings();
+    settings.detail = 75.0;
+    settings.background = Some([255, 255, 255]);
+    let traced = crate::trace::trace(&mask, &settings);
+    let (sx, sy) = (rect.width() / f64::from(tw), rect.height() / f64::from(th));
+    let to_rect = Affine::new([sx, 0.0, 0.0, -sy, rect.x0 - sx, rect.y1 + sy]);
+    let mut path = BezPath::new();
+    for t in traced {
+        let [r, g, b] = t.color.to_rgb8();
+        if u32::from(r) + u32::from(g) + u32::from(b) < 3 * 128 {
+            path.extend(to_rect * t.path);
+        }
+    }
+    (!path.elements().is_empty()).then_some(path)
+}

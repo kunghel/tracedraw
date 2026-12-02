@@ -139,7 +139,12 @@ fn prepare_paste_content(
     {
         return Ok(PreparedPaste::Internal);
     }
-    if content.files.is_empty() {
+    // Cells a spreadsheet copied come with a metafile of them: the cells
+    // make a table, not the metafile's drawing (#4633: the desktop paste
+    // read here took the metafile, so spreadsheet cells never pasted as
+    // a table on Windows).
+    let cells = pasted_cells(&content);
+    if content.files.is_empty() && !cells {
         if let Some(bytes) = content.vector.take() {
             if let Some(shapes) = parse_vector_shapes(&bytes) {
                 return Ok(PreparedPaste::Vector(shapes));
@@ -194,6 +199,18 @@ fn read_native_image() -> Result<Option<image::RgbaImage>, String> {
             })
             .transpose()
     }
+}
+
+/// Whether the clipboard's text is cells a spreadsheet copied (with the
+/// vector picture it puts beside them, one row or column counts too), so
+/// the paste makes a table of them, not the picture (#4633, #4555).
+fn pasted_cells(content: &ClipboardContent) -> bool {
+    let had_vector = content.vector.is_some();
+    content.text.as_deref().is_some_and(|t| {
+        crate::table_clipboard::looks_tabular(t)
+            || t.contains('\t')
+            || (had_vector && crate::table_clipboard::spreadsheet_cells(t))
+    })
 }
 
 /// What the system clipboard currently offers.
@@ -1022,6 +1039,16 @@ impl App {
         let picture = alone.is_some();
         if let Some(alone) = alone {
             items.push(Item::Metafile(tracedraw_io::emf::page_to_emf(&alone, 0)));
+            // An old metafile of our own, fine-grained: the one Windows
+            // would make from the enhanced one is at the screen's pixels,
+            // and programs that paste it drew curves as steps (#4835).
+            if let Some(page) = alone.pages.first() {
+                items.push(Item::OldMetafile(
+                    tracedraw_io::emf::page_to_wmf(&alone, 0),
+                    page.size.width,
+                    page.size.height,
+                ));
+            }
             items.push(Item::Named(
                 "Portable Document Format",
                 tracedraw_io::pdf::document_to_pdf(&alone),
@@ -1692,7 +1719,13 @@ impl App {
         // Vector data a drawing program copied with a picture of it:
         // objects, not the picture; the picture when the data cannot be
         // read (#2514).
-        if content.files.is_empty() {
+        // Cells a spreadsheet copied come with a metafile or PDF of them
+        // too: the cells make a table, not that picture of them (#4633).
+        // One column of cells has no tab: with the metafile beside it, its
+        // lines each ended make cells too, in their own characters (#4555:
+        // Cyrillic cells came in as the metafile's question marks).
+        let cells = pasted_cells(&content);
+        if content.files.is_empty() && !cells {
             if let Some(bytes) = content.vector.take() {
                 if self.paste_vector(&bytes) {
                     return;
@@ -1769,7 +1802,7 @@ impl App {
         // With the picture, one row or one column of cells counts too
         // (cells, each line ended): a spreadsheet offers both, a picture
         // copied with a caption does not end its lines so (#4422).
-        let with_picture = content.image.is_some();
+        let with_picture = content.image.is_some() || content.vector.is_some();
         let cells = content.text.as_deref().is_some_and(|t| {
             crate::table_clipboard::looks_tabular(t)
                 || (with_picture && crate::table_clipboard::spreadsheet_cells(t))
@@ -3228,6 +3261,39 @@ mod tests {
         assert_eq!(shape_count(&app), 1);
         assert!(!is_bitmap(&app));
         assert_ne!(app.status, tr("status.pasting"));
+    }
+
+    /// #4633: cells a spreadsheet copied, with the metafile of them it
+    /// puts beside them, paste as a table on the desktop too; the paste
+    /// read there took the metafile's drawing.
+    #[test]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    fn spreadsheet_cells_with_their_metafile_paste_as_a_table_on_the_desktop() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="10" y="10" width="30" height="20"/></svg>"#;
+        for text in ["Name\tQty\r\nPen\t3\r\n", "Pen\r\nInk\r\nPaper\r\n"] {
+            let mut app = App::headless();
+            let send = pending_paste(&mut app, None);
+            let prepared = prepare_paste_content(
+                ClipboardContent {
+                    text: Some(text.into()),
+                    vector: Some(svg.to_vec()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                || Ok(None),
+            );
+            assert!(matches!(prepared, Ok(PreparedPaste::External { .. })), "{text:?}");
+            send.send(prepared).unwrap_or_else(|_| panic!("receiver"));
+            app.poll_clipboard_paste();
+            let kinds: Vec<bool> = app
+                .doc()
+                .all_layers()
+                .flat_map(|l| l.shapes.iter())
+                .map(|s| matches!(s.kind, ShapeKind::Table { .. }))
+                .collect();
+            assert_eq!(kinds, vec![true], "{text:?}: one table");
+        }
     }
 
     #[test]

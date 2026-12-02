@@ -418,51 +418,75 @@ fn size_controls(app: &mut App, ui: &mut Ui) {
                 crate::ui::palette_bars::set_swatch(app, b, new);
             }
         }
-        ui.horizontal(|ui| {
-            let label = match size {
-                Some(s) => match crate::settings::swatch_step_of(s) {
-                    Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
-                    None => trf("palette.size_custom", &[("n", &s.to_string())]),
-                },
-                None => String::from("-"),
-            };
-            ui.label(egui::RichText::new(label).color(Tokens::text_dim()));
-            // The rows of a bar of its own (the document palette's row
-            // under the drawing has one).
-            if let Some(b) = bar.filter(|b| *b != Row::Document) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let prefs = crate::ui::palette::strip_prefs(app, b);
-                    let floating = prefs.dock == Dock::Floating;
-                    let now = if floating {
-                        crate::ui::palette::lines_of(app, b) as u8
+        let label = match size {
+            Some(s) => match crate::settings::swatch_step_of(s) {
+                Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
+                None => trf("palette.size_custom", &[("n", &s.to_string())]),
+            },
+            None => String::from("-"),
+        };
+        // The rows of a bar of its own (the document palette's row under
+        // the drawing has one).
+        let rows_bar = bar.filter(|b| *b != Row::Document);
+        // In a narrow panel the rows go on a line of their own: on one
+        // line the size's name and "Rows of the selected bar" were drawn
+        // over each other (#4936).
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let width_of = |ui: &Ui, t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        let gap = ui.spacing().item_spacing.x;
+        let needed = width_of(ui, &label)
+            + width_of(ui, &tr("palette.rows_of_selected_bar"))
+            + 84.0
+            + 4.0 * gap
+            + 16.0;
+        let one_line = needed <= ui.available_width();
+        let rows_row = |app: &mut App, ui: &mut Ui, b: Row| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let prefs = crate::ui::palette::strip_prefs(app, b);
+                let floating = prefs.dock == Dock::Floating;
+                let now = if floating {
+                    crate::ui::palette::lines_of(app, b) as u8
+                } else {
+                    prefs.rows
+                };
+                let text = |n: u8| {
+                    if n == crate::settings::ROWS_FIT {
+                        tr("palette.rows_fit")
                     } else {
-                        prefs.rows
-                    };
-                    let text = |n: u8| {
-                        if n == crate::settings::ROWS_FIT {
-                            tr("palette.rows_fit")
-                        } else {
-                            tr(&format!("palette.rows_{n}"))
-                        }
-                    };
-                    crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
-                        .selected_text(text(now))
-                        .width(84.0)
-                        .show_ui(ui, |ui| {
-                            for n in (1..=crate::settings::MAX_ROWS)
-                                .chain(std::iter::once(crate::settings::ROWS_FIT))
-                            {
-                                if ui.selectable_label(now == n, text(n)).clicked() {
-                                    crate::ui::palette_bars::set_rows(app, b, n);
-                                }
+                        tr(&format!("palette.rows_{n}"))
+                    }
+                };
+                crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
+                    .selected_text(text(now))
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        for n in (1..=crate::settings::MAX_ROWS)
+                            .chain(std::iter::once(crate::settings::ROWS_FIT))
+                        {
+                            if ui.selectable_label(now == n, text(n)).clicked() {
+                                crate::ui::palette_bars::set_rows(app, b, n);
                             }
-                        })
-                        .response
-                        .rich_tip(tr("palette.rows_tip"));
-                    ui.label(tr("palette.rows_of_selected_bar"));
-                });
+                        }
+                    })
+                    .response
+                    .rich_tip(tr("palette.rows_tip"));
+                ui.add(egui::Label::new(tr("palette.rows_of_selected_bar")).truncate());
+            });
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::text_dim())).truncate());
+            if let (Some(b), true) = (rows_bar, one_line) {
+                rows_row(app, ui, b);
             }
         });
+        if let (Some(b), false) = (rows_bar, one_line) {
+            ui.horizontal(|ui| rows_row(app, ui, b));
+        }
     });
 }
 
@@ -580,7 +604,7 @@ fn palette_row(app: &mut App, ui: &mut Ui, i: usize) {
             Stroke::new(2.0, Tokens::ACCENT),
         );
     }
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     // The eye.
     let eye = Rect::from_min_size(rect.min + vec2(2.0, 4.0), vec2(22.0, 20.0));
     let eye_resp = ui
@@ -807,7 +831,7 @@ fn row_menu(app: &mut App, ui: &mut Ui, i: usize) {
     };
     let id = crate::settings::palette_id(p);
     let builtin = p.builtin;
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     let renamed = app.settings.palette_names.contains_key(&id);
     let locked = app.palette_locked(i);
     let lock_key = if locked {
@@ -1365,6 +1389,35 @@ mod tests {
         );
         click(&ctx, &mut app, main_button, &clock);
         assert_eq!(app.visible_palettes, vec![0]);
+    }
+
+    /// #4827: with the default palette's bar closed, its palette is not
+    /// on screen: it is not ticked, a tick shows its bar again (it gave
+    /// the bar to the palette of the next bar, which then showed twice
+    /// over), and Open as Palette Bar opens it.
+    #[test]
+    fn the_default_palette_with_its_bar_closed_shows_again() {
+        let mut app = App::headless();
+        let cmyk = app.visible_palettes[0];
+        assert_eq!(app.palettes[cmyk].key, "palette.default_cmyk");
+        let rgb = app
+            .palettes
+            .iter()
+            .position(|p| p.key == "palette.default_rgb")
+            .expect("rgb");
+        app.toggle_palette(rgb);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
+        app.settings.palette.show_palette = false;
+        assert!(!app.palette_on_screen(cmyk));
+        assert!(app.palette_on_screen(rgb));
+        app.toggle_palette(cmyk);
+        assert!(app.settings.palette.show_palette, "its bar opens again");
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb], "RGB keeps its own bar");
+        app.settings.palette.show_palette = false;
+        let id = crate::settings::palette_id(&app.palettes[cmyk]);
+        app.open_palette_bar(&id);
+        assert!(app.settings.palette.show_palette);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
     }
 
     #[test]
