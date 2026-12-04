@@ -57,6 +57,22 @@ pub const DEFAULT_WIDTH: f32 = 64.0;
 /// The pixels of a drag on a field's arrows or label for one step.
 pub const DRAG_PX_PER_STEP: f32 = 4.0;
 
+thread_local! {
+    // Set each frame from the settings on the thread that draws.
+    static DRAG_ON_BOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Options > General > "Drag on number boxes to change them" (#4984): a
+/// drag on a box that is not being typed into slides its value as a
+/// drag on its arrows does; a click still puts the cursor in it.
+pub fn set_drag_on_box(on: bool) {
+    DRAG_ON_BOX.with(|d| d.set(on));
+}
+
+fn drag_on_box() -> bool {
+    DRAG_ON_BOX.with(std::cell::Cell::get)
+}
+
 /// How far right of a label drawn on its own (a bar's picture, a dialog's
 /// row label) a field may start and still be the field it names.
 const LABEL_REACH: f32 = 240.0;
@@ -376,6 +392,26 @@ impl<N: Numeric> NumField<'_, N> {
         if self.focus {
             resp.request_focus();
         }
+        // With the option on, a box not being typed into slides its value
+        // when dragged; a click without a drag types into it, its text
+        // selected (#4984). Laid over the box, this takes the press first.
+        let mut box_resp = None;
+        if drag_on_box() && !resp.has_focus() && !self.focus {
+            let over = ui.interact(resp.rect, id.with("box_drag"), egui::Sense::click_and_drag());
+            if over.hovered() || over.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if over.clicked() {
+                resp.request_focus();
+                let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(buf.chars().count()),
+                )));
+                state.store(ui.ctx(), id);
+            }
+            box_resp = Some(over);
+        }
         // The arrows: up over down, each half the box's height. They take
         // clicks and drags but no focus: Tab from the box goes to the next
         // box, not to the arrows beside it (#1537).
@@ -437,7 +473,7 @@ impl<N: Numeric> NumField<'_, N> {
         // next frame (#1303). A finger sliding the bar the field is on
         // steps nothing (#1997).
         let drag_id = id.with("drag");
-        let drags = [Some(&spin_resp), label_resp.as_ref()];
+        let drags = [Some(&spin_resp), label_resp.as_ref(), box_resp.as_ref()];
         // A label drawn apart just left of the box (#3044).
         let apart = take_label_drag(ui, resp.rect).filter(|d| *d != egui::Vec2::ZERO);
         let dragging = (drags.iter().flatten().any(|r| r.dragged())
@@ -522,14 +558,18 @@ impl<N: Numeric> NumField<'_, N> {
             // rounded back to the value held, so the arrows of Cut into
             // Grid's rows and columns (step 0.1) did nothing and a drag
             // on them jumped (#4043, #4044).
-            let base = if N::INTEGRAL {
+            // A field shown with no decimals is a whole number too: the
+            // Columns box of Import as Contact Sheet (step 0.1, 0
+            // decimals) stepped 4 to 4.1, read back as 4 (#5063).
+            let whole = N::INTEGRAL || self.max_decimals == Some(0);
+            let base = if whole {
                 self.step.max(1.0)
             } else {
                 self.step
             };
             let fine = self.fine_step.unwrap_or(self.step / 10.0);
             let span = self.range.map(|(lo, hi)| (hi - lo).abs());
-            let step = if by_wheel && !N::INTEGRAL {
+            let step = if by_wheel && !whole {
                 wheel_step(self.step, fine, span, mods)
             } else if mods.command {
                 fine
@@ -542,7 +582,7 @@ impl<N: Numeric> NumField<'_, N> {
             if let Some((lo, hi)) = self.range {
                 v = v.clamp(lo.min(hi), hi.max(lo));
             }
-            if N::INTEGRAL {
+            if whole {
                 v = v.round();
             }
             // A value typed and not applied yet goes; the step counts
@@ -1661,6 +1701,70 @@ mod tests {
         assert_eq!(n, 3);
     }
 
+    /// A decimal field shown with no decimals steps whole units with its
+    /// arrows, whatever step it was given: the Columns box of Import as
+    /// Contact Sheet (step 0.1) stepped 4 to 4.1, shown and read back as
+    /// 4, so its arrows did nothing (#5063).
+    #[test]
+    fn the_arrows_of_a_field_with_no_decimals_step_whole_units() {
+        let ctx = crate::theme::ui_context();
+        let mut v = 4.0f64;
+        let origin = egui::pos2(100.0, 100.0);
+        let run = |v: &mut f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("columns_field"))
+                        .fixed_pos(origin)
+                        .show(ui.ctx(), |ui| {
+                            rect = ui
+                                .add(
+                                    NumField::new(v)
+                                        .range(1.0..=50.0)
+                                        .speed(0.1)
+                                        .max_decimals(0),
+                                )
+                                .rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        run(&mut v, Vec::new());
+        let b = run(&mut v, Vec::new());
+        let spin_x = b.right() + SPIN_W / 2.0;
+        let click = |v: &mut f64, at: egui::Pos2| {
+            run(v, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                run(
+                    v,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            run(v, Vec::new());
+        };
+        click(&mut v, egui::pos2(spin_x, b.top() + b.height() * 0.25));
+        assert_eq!(v, 5.0);
+        click(&mut v, egui::pos2(spin_x, b.top() + b.height() * 0.25));
+        assert_eq!(v, 6.0);
+        click(&mut v, egui::pos2(spin_x, b.top() + b.height() * 0.75));
+        assert_eq!(v, 5.0);
+    }
+
     /// The plain wheel steps the whole units of a decimal field over a
     /// wide range and Ctrl its decimals (#2705); a narrow range (an
     /// opacity from 0 to 1), a step a unit cannot be made of, or a step
@@ -1758,6 +1862,85 @@ mod tests {
         assert!(v < after - 1.0, "{v}");
         drag(&mut v, label, -400.0);
         assert_eq!(v, 0.0, "clamped to the range");
+    }
+
+    /// With "Drag on number boxes" on, a drag on the box itself slides
+    /// the value and a click types into it; off, the drag only selects
+    /// text, as before (#4984).
+    #[test]
+    fn a_drag_on_the_box_slides_the_value_when_asked() {
+        let ctx = crate::theme::ui_context();
+        let origin = egui::pos2(100.0, 100.0);
+        let focused = std::cell::Cell::new(false);
+        let run = |v: &mut f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("fields"))
+                        .fixed_pos(origin)
+                        .show(ui.ctx(), |ui| {
+                            let r = ui.add(NumField::new(v).range(0.0..=20.0));
+                            focused.set(r.has_focus());
+                            rect = r.rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let drag = |v: &mut f64, from: egui::Pos2, dx: f32| {
+            run(v, vec![egui::Event::PointerMoved(from)]);
+            run(v, vec![press(from, true)]);
+            for i in 1..=4 {
+                let p = from + egui::vec2(dx * i as f32 / 4.0, 0.0);
+                run(v, vec![egui::Event::PointerMoved(p)]);
+            }
+            run(v, vec![press(from + egui::vec2(dx, 0.0), false)]);
+            run(v, Vec::new());
+        };
+        let mut v = 10.0f64;
+        run(&mut v, Vec::new());
+        let b = run(&mut v, Vec::new());
+        let at = b.center();
+        set_drag_on_box(false);
+        drag(&mut v, at, 20.0);
+        assert_eq!(v, 10.0, "off: the box keeps its value");
+        // Leave the box and take the focus away.
+        run(&mut v, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let away = egui::pos2(500.0, 350.0);
+        run(&mut v, vec![egui::Event::PointerMoved(away), press(away, true)]);
+        run(&mut v, vec![press(away, false)]);
+        run(&mut v, Vec::new());
+        assert!(!focused.get());
+        set_drag_on_box(true);
+        drag(&mut v, at, 20.0);
+        assert!(v > 11.0 && v <= 15.0, "on: the drag slid it to {v}");
+        assert!(!focused.get(), "a drag does not type into the box");
+        run(&mut v, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        run(&mut v, vec![press(at, false)]);
+        run(&mut v, Vec::new());
+        assert!(focused.get(), "a click types into the box");
+        set_drag_on_box(false);
     }
 
     /// A label drawn apart from its field, as a dialog's row label or a

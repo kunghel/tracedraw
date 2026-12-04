@@ -250,32 +250,85 @@ pub fn starting_printer(remembered: Option<&str>, printers: &[Printer]) -> Optio
 /// The program and arguments that open `printer`'s own settings (the
 /// Print dialog's Properties button): on Windows the printer's printing
 /// preferences, on macOS the system's Printers & Scanners settings, on
-/// Linux and other CUPS systems the printer's own settings window (its
-/// driver's options) when the desktop has the printer settings tool,
-/// else the printer's page of the CUPS web interface in the browser.
+/// Linux and other CUPS systems the settings window of the printer's
+/// driver or desktop (see [`DesktopTool`]) when one is installed, else
+/// the printer's page of the CUPS web interface in the browser.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn properties_command(printer: &str) -> (String, Vec<String>) {
-    properties_command_with(printer, settings_tool_installed())
+    let mut driver = std::fs::read(format!("/etc/cups/ppd/{printer}.ppd")).unwrap_or_default();
+    // The PPD files are readable by the print system only on many
+    // distributions (root:lp, 0640), so the driver was never seen and a
+    // TurboPrint printer still opened the CUPS page (#4969): CUPS also
+    // tells the printer's make and model and its device to anyone.
+    if !cfg!(any(target_os = "windows", target_os = "macos")) {
+        if let Ok(out) = std::process::Command::new("lpoptions")
+            .args(["-p", printer])
+            .env("LC_ALL", "C")
+            .output()
+        {
+            driver.push(b'\n');
+            driver.extend_from_slice(&out.stdout);
+        }
+    }
+    properties_command_with(printer, &driver, &on_path)
 }
 
 /// The desktop's printer settings tool, which opens one printer's
 /// properties with the options of its driver.
 const SETTINGS_TOOL: &str = "system-config-printer";
 
-/// Whether [`SETTINGS_TOOL`] is on the PATH (never on Windows or macOS).
-fn settings_tool_installed() -> bool {
+/// A settings window for printers on Linux, tried in this order: the
+/// printer driver's own (TurboPrint printers, #4969), the printer
+/// settings tool, the KDE one and the GNOME one. The browser with the
+/// CUPS page is the last resort: the user wanted the driver's window.
+struct DesktopTool {
+    program: &'static str,
+    /// Words one of which the printer's PPD file or its CUPS attributes
+    /// hold when the tool is the driver's own (its name, its backend's
+    /// device address); empty for a tool for every printer.
+    driver: &'static [&'static [u8]],
+    /// Whether the printer's name follows the arguments.
+    names_printer: bool,
+    args: &'static [&'static str],
+}
+
+const DESKTOP_TOOLS: [DesktopTool; 4] = [
+    DesktopTool {
+        program: "turboprint",
+        driver: &[b"TurboPrint", b"turboprint", b"tpu:/"],
+        names_printer: false,
+        args: &[],
+    },
+    DesktopTool {
+        program: SETTINGS_TOOL,
+        driver: &[],
+        names_printer: true,
+        args: &["--configure-printer"],
+    },
+    DesktopTool { program: "configure-printer", driver: &[], names_printer: true, args: &[] },
+    DesktopTool { program: "gnome-control-center", driver: &[], names_printer: false, args: &["printers"] },
+];
+
+/// Whether `program` is on the PATH (never looked for on Windows or
+/// macOS).
+fn on_path(program: &str) -> bool {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         return false;
     }
     std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|d| d.join(SETTINGS_TOOL).is_file())
+        std::env::split_paths(&paths).any(|d| d.join(program).is_file())
     })
 }
 
-/// [`properties_command`], told whether the settings tool is installed.
-fn properties_command_with(printer: &str, settings_tool: bool) -> (String, Vec<String>) {
+/// [`properties_command`], given the printer's PPD file `driver` (empty
+/// when none) and told which programs are installed.
+fn properties_command_with(
+    printer: &str,
+    driver: &[u8],
+    installed: &dyn Fn(&str) -> bool,
+) -> (String, Vec<String>) {
     if cfg!(target_os = "windows") {
-        (
+        return (
             "rundll32.exe".into(),
             vec![
                 "printui.dll,PrintUIEntry".into(),
@@ -283,28 +336,39 @@ fn properties_command_with(printer: &str, settings_tool: bool) -> (String, Vec<S
                 "/n".into(),
                 printer.into(),
             ],
-        )
-    } else if cfg!(target_os = "macos") {
-        (
+        );
+    }
+    if cfg!(target_os = "macos") {
+        return (
             "open".into(),
             vec!["x-apple.systempreferences:com.apple.Print-Scan-Settings.extension".into()],
-        )
-    } else if settings_tool {
-        (
-            SETTINGS_TOOL.into(),
-            vec!["--configure-printer".into(), printer.into()],
-        )
-    } else {
-        let mut url = String::from("http://localhost:631/printers/");
-        for b in printer.bytes() {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                url.push(b as char);
-            } else {
-                url.push_str(&format!("%{b:02X}"));
-            }
-        }
-        ("xdg-open".into(), vec![url])
+        );
     }
+    let for_printer = |t: &DesktopTool| {
+        t.driver.is_empty()
+            || t.driver
+                .iter()
+                .any(|word| driver.windows(word.len()).any(|w| w == *word))
+    };
+    if let Some(t) = DESKTOP_TOOLS
+        .iter()
+        .find(|t| for_printer(t) && installed(t.program))
+    {
+        let mut args: Vec<String> = t.args.iter().map(|a| a.to_string()).collect();
+        if t.names_printer {
+            args.push(printer.into());
+        }
+        return (t.program.into(), args);
+    }
+    let mut url = String::from("http://localhost:631/printers/");
+    for b in printer.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    ("xdg-open".into(), vec![url])
 }
 
 /// Open `printer`'s settings ([`properties_command`]); Err says why not.
@@ -324,16 +388,20 @@ pub fn open_properties(printer: &str) -> Result<(), String> {
     // printer it does not know by that name, a tool that cannot start on
     // this desktop) leaves the printer's page of CUPS in the browser instead
     // of nothing (#3849).
-    if program == SETTINGS_TOOL {
+    if DESKTOP_TOOLS.iter().any(|t| t.program == program) {
         let printer = printer.to_string();
+        let program = program.clone();
         let start = web_time::Instant::now();
         std::thread::spawn(move || {
             let status = child.wait();
             // A window the user looked at stays open for more than a
             // moment; a tool that ends within it showed nothing.
-            let quick = start.elapsed() < std::time::Duration::from_secs(3);
+            // (Only the printer settings tool: the others may hand the
+            // window to one already open and end at once.)
+            let quick = program == SETTINGS_TOOL
+                && start.elapsed() < std::time::Duration::from_secs(3);
             if status.is_ok_and(|status| !status.success()) || quick {
-                let (program, args) = properties_command_with(&printer, false);
+                let (program, args) = properties_command_with(&printer, b"", &|_| false);
                 if let Err(e) = std::process::Command::new(&program).args(&args).spawn() {
                     log::warn!("{program}: {e}");
                 }
@@ -503,8 +571,31 @@ try {{ Add-Type -Namespace TraceDrawPrint -Name Dib -ReferencedAssemblies System
 [DllImport("gdi32.dll")] public static extern int SetStretchBltMode(IntPtr hdc, int mode);
 [DllImport("gdi32.dll")] public static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr pt);
 [DllImport("gdi32.dll")] public static extern int StretchDIBits(IntPtr hdc, int xDest, int yDest, int wDest, int hDest, int xSrc, int ySrc, int wSrc, int hSrc, IntPtr bits, byte[] info, uint usage, uint rop);
-public static int Draw(IntPtr hdc, string path, int x, int y, int w, int h, bool smooth) {{
-    using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(path)) {{
+public static int Draw(IntPtr hdc, string path, int x, int y, int w, int h, bool smooth, int cw, int ch) {{
+    using (System.Drawing.Bitmap whole = new System.Drawing.Bitmap(path)) {{
+        // Only the part inside the printable area (cw x ch from its
+        // corner, when the driver tells it) goes to the printer: a strip
+        // starting left of or above that corner was squeezed into it by
+        // some drivers, a 100 mm square printing 96 mm (#4647).
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        if (cw > 0 && ch > 0) {{
+            x0 = Math.Max(x0, 0); y0 = Math.Max(y0, 0);
+            x1 = Math.Min(x1, cw); y1 = Math.Min(y1, ch);
+        }}
+        if (x1 <= x0 || y1 <= y0 || w <= 0 || h <= 0) {{ return 1; }}
+        int sx0 = (int)Math.Floor((double)(x0 - x) * whole.Width / w);
+        int sy0 = (int)Math.Floor((double)(y0 - y) * whole.Height / h);
+        int sx1 = (int)Math.Ceiling((double)(x1 - x) * whole.Width / w);
+        int sy1 = (int)Math.Ceiling((double)(y1 - y) * whole.Height / h);
+        sx1 = Math.Min(Math.Max(sx1, sx0 + 1), whole.Width); sy1 = Math.Min(Math.Max(sy1, sy0 + 1), whole.Height);
+        System.Drawing.Rectangle part = new System.Drawing.Rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        // The destination the source part covers, in printer pixels.
+        int dx = x + (int)Math.Round((double)sx0 * w / whole.Width);
+        int dy = y + (int)Math.Round((double)sy0 * h / whole.Height);
+        int dw = x + (int)Math.Round((double)sx1 * w / whole.Width) - dx;
+        int dh = y + (int)Math.Round((double)sy1 * h / whole.Height) - dy;
+        x = dx; y = dy; w = dw; h = dh;
+        using (System.Drawing.Bitmap bmp = whole.Clone(part, System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {{
         System.Drawing.Rectangle r = new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height);
         System.Drawing.Imaging.BitmapData d = bmp.LockBits(r, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
         try {{
@@ -518,6 +609,7 @@ public static int Draw(IntPtr hdc, string path, int x, int y, int w, int h, bool
             if (smooth) {{ SetBrushOrgEx(hdc, 0, 0, IntPtr.Zero); }}
             return StretchDIBits(hdc, x, y, w, h, 0, 0, bmp.Width, bmp.Height, d.Scan0, info, 0, 0x00CC0020);
         }} finally {{ bmp.UnlockBits(d); }}
+        }}
     }}
 }}' }} catch {{ }}
 $sheets = New-Object System.Collections.ArrayList
@@ -559,7 +651,7 @@ $doc.add_PrintPage({{
     # scaled back to the paper.
     $paper = $e.PageSettings.Bounds
     $lx = $g.DpiX; $ly = $g.DpiY
-    $pw = 0; $ph = 0
+    $pw = 0; $ph = 0; $cw = 0; $ch = 0
     $ox = $e.PageSettings.HardMarginX * $lx / 100.0; $oy = $e.PageSettings.HardMarginY * $ly / 100.0
     try {{
         $hdc = $g.GetHdc()
@@ -570,11 +662,14 @@ $doc.add_PrintPage({{
             $dy = [TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, 90)
             $px = [TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, 112)
             $py = [TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, 113)
+            # HORZRES and VERTRES: the printable area, from its corner.
+            $cw = [TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, 8)
+            $ch = [TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, 10)
         }} finally {{ $g.ReleaseHdc($hdc) }}
         if ($dx -gt 0 -and $dy -gt 0) {{ $lx = $dx; $ly = $dy; $ox = $px; $oy = $py }}
     }} catch {{ }}
     $kx = $lx / 25.4; $ky = $ly / 25.4
-    [Console]::Out.WriteLine('page ' + $pw + ' x ' + $ph + ' px at ' + $lx + ' x ' + $ly + ' dpi (graphics ' + $g.DpiX + ' x ' + $g.DpiY + '), paper ' + $paper.Width + ' x ' + $paper.Height + ', offset ' + $ox + ' x ' + $oy)
+    [Console]::Out.WriteLine('page ' + $pw + ' x ' + $ph + ' px at ' + $lx + ' x ' + $ly + ' dpi (graphics ' + $g.DpiX + ' x ' + $g.DpiY + '), paper ' + $paper.Width + ' x ' + $paper.Height + ', offset ' + $ox + ' x ' + $oy + ', printable ' + $cw + ' x ' + $ch)
     if ($pw -gt 0 -and $paper.Width -gt 0) {{
         $fx = ($pw / $lx) / ($paper.Width / 100.0)
         if ([Math]::Abs($fx - 1) -ge 0.02) {{ $kx = $pw / ($paper.Width * 0.254) }}
@@ -601,7 +696,7 @@ $doc.add_PrintPage({{
         try {{
             $drawn = $true
             foreach ($p in $places) {{
-                if ([TraceDrawPrint.Dib]::Draw($hdc, $p[0], $p[1], $p[2], $p[3], $p[4], $smooth) -eq 0) {{ $drawn = $false; break }}
+                if ([TraceDrawPrint.Dib]::Draw($hdc, $p[0], $p[1], $p[2], $p[3], $p[4], $smooth, $cw, $ch) -eq 0) {{ $drawn = $false; break }}
             }}
         }} finally {{ $g.ReleaseHdc($hdc) }}
     }} catch {{ $drawn = $false }}
@@ -1554,6 +1649,40 @@ mod tests {
         assert!(unit < draw);
     }
 
+    /// #4647: a strip starting in the unprintable margin (left of and
+    /// above the printable corner) was squeezed into the printable area by
+    /// a laser printer's driver: the page went out at its size (4961 x
+    /// 7016 px at 600 dpi, offset 100 px) and a 100 mm square printed
+    /// 96 mm, 4761 / 4961 of it. Only the part of a strip inside the
+    /// printable area (HORZRES x VERTRES) goes to the printer, at its
+    /// place.
+    #[test]
+    fn windows_strips_are_cut_to_the_printable_area() {
+        let sheets = [(210.0, 297.0, vec![tile("a.png", 0.0, 0.0, 210.0, 148.0)])];
+        let s = windows_print_script("P", &sheets, 600.0, 1, false, "");
+        for cap in [8, 10] {
+            assert!(
+                s.contains(&format!("[TraceDrawPrint.Gdi]::GetDeviceCaps($hdc, {cap})")),
+                "{cap}: {s}"
+            );
+        }
+        assert!(
+            s.contains("x0 = Math.Max(x0, 0); y0 = Math.Max(y0, 0);"),
+            "{s}"
+        );
+        assert!(s.contains("x1 = Math.Min(x1, cw); y1 = Math.Min(y1, ch);"), "{s}");
+        assert!(s.contains("whole.Clone(part,"), "{s}");
+        assert!(
+            s.contains("[TraceDrawPrint.Dib]::Draw($hdc, $p[0], $p[1], $p[2], $p[3], $p[4], $smooth, $cw, $ch)"),
+            "{s}"
+        );
+        // The C# source sits in a single-quoted PowerShell string.
+        let start = s.find("-MemberDefinition '\n[DllImport(\"gdi32.dll\")] public static extern int SetStretchBltMode").expect("dib");
+        let body = &s[start + 19..];
+        let end = body.find("' }").expect("end");
+        assert!(!body[..end].contains('\''), "{}", &body[..end]);
+    }
+
     /// #4754: the strips go to the printer through GDI's StretchDIBits on
     /// the printer's own device context, in its pixels; GDI+ took a
     /// picture's source rectangle at 96 over the resolution the file was
@@ -1686,14 +1815,36 @@ mod tests {
     fn properties_open_the_printers_own_settings() {
         if !cfg!(any(target_os = "windows", target_os = "macos")) {
             assert_eq!(
-                properties_command_with("Office HP/2", true),
+                properties_command_with("Office HP/2", b"", &|p| p == "system-config-printer"),
                 (
                     "system-config-printer".to_string(),
                     vec!["--configure-printer".to_string(), "Office HP/2".to_string()]
                 )
             );
+            // #4969: a TurboPrint printer opens TurboPrint's own window,
+            // and other desktops their own printer settings.
+            let all = |_: &str| true;
+            let ppd = b"*PPD-Adobe: \"4.3\"\n*Manufacturer: \"TurboPrint\"\n";
+            assert_eq!(properties_command_with("Epson", ppd, &all).0, "turboprint");
+            // The PPD file unreadable: what `lpoptions -p` tells of the
+            // printer (its model, its TurboPrint device) is enough.
+            let cups = b"\ndevice-uri=tpu://Epson/USB printer-make-and-model='Epson XP-950 TurboPrint' printer-type=8564756";
+            assert_eq!(properties_command_with("Epson", cups, &all).0, "turboprint");
+            let uri_only = b"\ndevice-uri=tpu://Epson/USB printer-make-and-model='Epson XP-950'";
+            assert_eq!(properties_command_with("Epson", uri_only, &all).0, "turboprint");
+            let other = b"\ndevice-uri=usb://HP/LaserJet printer-make-and-model='HP LaserJet'";
+            assert_eq!(properties_command_with("HP", other, &all).0, "system-config-printer");
+            assert_eq!(properties_command_with("Epson", b"", &all).0, "system-config-printer");
+            assert_eq!(
+                properties_command_with("Epson", b"", &|p| p == "configure-printer"),
+                ("configure-printer".to_string(), vec!["Epson".to_string()])
+            );
+            assert_eq!(
+                properties_command_with("Epson", b"", &|p| p == "gnome-control-center"),
+                ("gnome-control-center".to_string(), vec!["printers".to_string()])
+            );
         }
-        let (program, args) = properties_command_with("Office HP/2", false);
+        let (program, args) = properties_command_with("Office HP/2", b"", &|_| false);
         if cfg!(target_os = "windows") {
             assert_eq!(program, "rundll32.exe");
             assert_eq!(

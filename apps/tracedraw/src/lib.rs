@@ -77,6 +77,7 @@ mod drawing_scale;
 mod drop_files;
 mod draw_inside;
 mod outline_presets;
+mod canvas_fx;
 mod rotate_lines;
 mod grid_axis;
 mod grid_geom;
@@ -318,6 +319,7 @@ mod spreadsheet_import;
 mod table;
 mod table_clipboard;
 mod table_external;
+mod table_graphics;
 mod master_pages;
 mod page_batch;
 mod table_parts;
@@ -358,8 +360,12 @@ mod trace_job;
 mod trace_preview;
 mod trace_progress;
 mod trace_shapes;
+mod trace_smooth;
 mod trace_strokes;
 mod trace_text;
+mod curves_to_text;
+#[cfg(test)]
+mod tiny_text_strips_tests;
 mod tracecut;
 mod tracecut_cut;
 mod tracecut_make;
@@ -853,6 +859,12 @@ impl Shell {
         system_prefs::watch(&cc.egui_ctx);
         #[cfg(target_arch = "wasm32")]
         theme::install_fonts(&cc.egui_ctx);
+        // Old Type 1 fonts converted once and kept, not at every start
+        // (#4025).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = settings::config_dir() {
+            tracedraw_text::type1::set_cache_dir(dir.join("font-cache"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let wait = !tracedraw_text::fonts_loaded() && tracedraw_text::load_in_background();
         #[cfg(not(target_arch = "wasm32"))]

@@ -2880,6 +2880,10 @@ pub struct TableCell {
     /// Where the text sits in the cell from top to bottom (#3859).
     #[serde(default, skip_serializing_if = "crate::table::is_top")]
     pub valign: VerticalAlign,
+    /// A picture or drawing in the cell (#4919), behind its text, placed
+    /// in the cell's margins by the cell's alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<Box<crate::table::CellGraphic>>,
 }
 
 fn one_u32() -> u32 {
@@ -4770,7 +4774,15 @@ impl Shape {
                     right: n.right * scale,
                 })
                 .collect();
-            crate::shaping::variable_band_within(&page, st.width * scale, &nodes, 0.005, st.cap)
+            crate::shaping::variable_band_joined(
+                &page,
+                st.width * scale,
+                &nodes,
+                0.005,
+                st.cap,
+                st.join,
+                st.miter_ratio(),
+            )
         };
         let band = crate::fit::fit_path(&band, 0.01);
         // The contours come outer first, then its holes, which wind the
@@ -5062,6 +5074,12 @@ impl Shape {
                         bg.fill = fill;
                         bg.stroke = None;
                         out.push(bg);
+                    }
+                    if let Some(g) = cell.graphic.as_deref() {
+                        if let Some(mut s) = g.placed(t.cell_inner(cell), cell.align, cell.valign) {
+                            s.id = placeholder;
+                            out.push(s);
+                        }
                     }
                     if !cell.text.is_empty() {
                         let inner = t.cell_inner(cell);
@@ -9101,17 +9119,29 @@ const SHALLOW_JSON_DEPTH: usize = 96;
 const DEEP_STACK: usize = 512 * 1024 * 1024;
 
 /// `f` run on a thread of its own with a [`DEEP_STACK`], its result (or
-/// its panic) passed back.
+/// its panic) passed back. Where the address space has no room for that
+/// stack (a 32-bit build), a smaller one, and failing that the caller's
+/// thread: a drawing deep enough to need more fails to read rather than
+/// the program stopping (#5081).
 pub fn on_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("deep-drawing".into())
-            .stack_size(DEEP_STACK)
-            .spawn_scoped(scope, f)
-            .expect("a thread to read a deeply nested drawing")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    let slot = std::sync::Mutex::new(Some(f));
+    let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for stack in [DEEP_STACK, DEEP_STACK / 8] {
+        let run = std::thread::scope(|scope| {
+            let started = std::thread::Builder::new()
+                .name("deep-drawing".into())
+                .stack_size(stack)
+                .spawn_scoped(scope, || take().map(|f| f()));
+            started.ok().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
+        if let Some(Some(out)) = run {
+            return out;
+        }
+    }
+    match take() {
+        Some(f) => f(),
+        None => unreachable!("the task runs once"),
+    }
 }
 
 /// The JSON of a `.tdraw` text as a value, with the reader's nesting

@@ -148,10 +148,13 @@ fn menu_row_at(
     label_x: f32,
 ) -> (egui::Response, egui::layers::ShapeIdx) {
     // Fixed width like a native menu; longer translations widen their row.
+    // Arabic labels: their words from right to left (#5151).
+    let seen = tracedraw_text::seen_word_order(label);
+    let shown = seen.as_deref().unwrap_or(label);
     let needed = ui.fonts_mut(|f| {
         let l = f
             .layout_no_wrap(
-                label.to_string(),
+                shown.to_string(),
                 egui::FontId::proportional(FONT),
                 crate::theme::Tokens::text(),
             )
@@ -209,7 +212,7 @@ fn menu_row_at(
     } else {
         crate::theme::Tokens::menu_text_off()
     };
-    if let Some((at, _)) = access {
+    if let Some((at, _)) = access.filter(|_| seen.is_none()) {
         access::underline(
             painter,
             egui::pos2(rect.left() + label_x, rect.center().y),
@@ -241,7 +244,7 @@ fn menu_row_at(
     painter.text(
         egui::pos2(rect.left() + label_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        label,
+        shown,
         egui::FontId::proportional(FONT),
         color,
     );
@@ -335,6 +338,13 @@ pub(crate) fn item_tip(
     tip: Option<&str>,
 ) -> bool {
     item_text_tip(ui, &tr(key), shortcut, enabled, menu_icon(key), key, tip)
+}
+
+/// A menu item that says what it is for in a hover tip, greyed or not:
+/// the description kept under `key_desc`.
+pub(crate) fn item_described(ui: &mut Ui, key: &str, shortcut: &str, enabled: bool) -> bool {
+    let tip = tr(&format!("{key}_desc"));
+    item_row(ui, &tr(key), shortcut, enabled, menu_icon(key), key, Some(&tip), true)
 }
 
 /// A menu item with a ready label (a style name, a file).
@@ -536,26 +546,15 @@ pub const CENTERLINE_TRACES: [(&str, crate::trace::Preset); 2] = [
     ),
 ];
 
-/// The Outline presets.
-pub const OUTLINE_TRACES: [(&str, crate::trace::Preset); 7] = [
+/// The Outline presets the menus list: one for each kind of picture
+/// (black and white, flat colours, a photo). The Trace Bitmap dialog
+/// lists the others too, and Quick Trace picks by itself.
+pub const OUTLINE_TRACES: [(&str, crate::trace::Preset); 3] = [
     ("menu.bitmaps.trace_line_art", crate::trace::Preset::LineArt),
     ("menu.bitmaps.trace_logo", crate::trace::Preset::Logo),
     (
-        "menu.bitmaps.trace_detailed_logo",
-        crate::trace::Preset::DetailedLogo,
-    ),
-    ("menu.bitmaps.trace_clipart", crate::trace::Preset::Clipart),
-    (
-        "menu.bitmaps.trace_low_quality",
-        crate::trace::Preset::LowQualityImage,
-    ),
-    (
         "menu.bitmaps.trace_high_quality",
         crate::trace::Preset::HighQualityImage,
-    ),
-    (
-        "menu.bitmaps.trace_optimized",
-        crate::trace::Preset::Optimized,
     ),
 ];
 
@@ -724,6 +723,21 @@ fn item_text_tip(
     id: &str,
     tip: Option<&str>,
 ) -> bool {
+    item_row(ui, label, shortcut, enabled, icon, id, tip, false)
+}
+
+/// A menu row; its `tip` shows while it is greyed, or `always`.
+#[allow(clippy::too_many_arguments)]
+fn item_row(
+    ui: &mut Ui,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    icon: Option<crate::ui::icons::Action>,
+    id: &str,
+    tip: Option<&str>,
+    always: bool,
+) -> bool {
     if invoke::active() {
         return invoke::hit(id, shortcut, enabled);
     }
@@ -734,6 +748,7 @@ fn item_text_tip(
     let (r, _) = menu_row(ui, label, &shortcut, enabled, Mark::None);
     row_properties(ui, &r, id, enabled);
     let r = match tip {
+        Some(t) if always => r.rich_tip_always(t),
         Some(t) if !enabled => r.rich_tip(t),
         _ => r,
     };
@@ -1045,7 +1060,16 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.bitmaps.resample" => Pic::Resample,
         "menu.bitmaps.break_link" => Pic::BreakLink,
         "menu.bitmaps.update_from_link" => Pic::UpdateLink,
-        "menu.bitmaps.quick_trace" | "menu.bitmaps.quick_silhouette_trace" => Pic::QuickTrace,
+        // Each trace shows the kind of result it gives (#5085).
+        "menu.bitmaps.quick_trace" | "menu.bitmaps.trace_optimized" => Pic::QuickTrace,
+        "menu.bitmaps.quick_silhouette_trace" => Pic::TraceSilhouette,
+        "menu.bitmaps.trace_line_art" => Pic::TraceLineArt,
+        "menu.bitmaps.trace_logo"
+        | "menu.bitmaps.trace_detailed_logo"
+        | "menu.bitmaps.trace_clipart" => Pic::TraceLogo,
+        "menu.bitmaps.trace_low_quality" | "menu.bitmaps.trace_high_quality" => Pic::TracePhoto,
+        "menu.bitmaps.trace_technical" => Pic::TraceTechnical,
+        "menu.bitmaps.trace_line_drawing" => Pic::TraceSketch,
         "menu.window.new_window" => Pic::NewWindow,
         "menu.window.refresh_window" => Pic::RefreshWindow,
         "menu.window.close_window" => Pic::CloseWindow,
@@ -1383,12 +1407,44 @@ pub(crate) mod access {
         });
     }
 
+    thread_local! {
+        /// The letter the next row drawn takes, kept for it (#5090).
+        static NEXT: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The next row drawn takes `c` as its access key when its label has
+    /// that letter, a word's first letter before any other: the keys
+    /// people type from habit (Alt+E, N for Clone) stay where they were,
+    /// whatever rows are added above (#5090). Keep the letter from the
+    /// rows above with [`reserve`] first.
+    pub fn next_row_key(c: char) {
+        NEXT.with(|n| n.set(Some(c.to_ascii_lowercase())));
+    }
+
+    /// The char index of `c` in `label`: at a word's start if it is
+    /// there, else anywhere.
+    fn index_of(label: &str, c: char) -> Option<usize> {
+        let chars: Vec<char> = label.chars().collect();
+        let is = |i: usize| chars[i].to_lowercase().next() == Some(c);
+        let word_start = |i: usize| i == 0 || !chars[i - 1].is_alphanumeric();
+        (0..chars.len())
+            .find(|&i| word_start(i) && is(i))
+            .or_else(|| (0..chars.len()).find(|&i| is(i)))
+    }
+
     /// The access key of a row of the menu body being drawn (none outside
     /// a body).
     pub fn pick(label: &str) -> Option<(usize, char)> {
+        let wanted = NEXT.with(|n| n.take());
         TAKEN.with(|t| {
             let mut t = t.borrow_mut();
             let taken = t.last_mut()?;
+            if let Some(c) = wanted {
+                if let Some(i) = index_of(label, c) {
+                    taken.push(c);
+                    return Some((i, c));
+                }
+            }
             let picked = choose(label, taken)?;
             taken.push(picked.1);
             Some(picked)
@@ -1450,21 +1506,36 @@ pub(crate) mod access {
         color: egui::Color32,
     ) -> egui::WidgetText {
         let mut job = egui::text::LayoutJob::default();
-        for (i, ch) in label.chars().enumerate() {
-            job.append(
-                &ch.to_string(),
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(size),
-                    color,
-                    underline: if Some(i) == at {
-                        egui::Stroke::new(1.0, color)
-                    } else {
-                        egui::Stroke::NONE
-                    },
-                    ..Default::default()
-                },
-            );
+        let format = |underline: bool| egui::TextFormat {
+            font_id: egui::FontId::proportional(size),
+            color,
+            underline: if underline {
+                egui::Stroke::new(1.0, color)
+            } else {
+                egui::Stroke::NONE
+            },
+            ..Default::default()
+        };
+        // An Arabic title: its words from right to left and its letters
+        // in one piece, so that they join (#5151); a letter laid out on
+        // its own stood apart from the next.
+        if let Some(seen) = tracedraw_text::seen_word_order(label) {
+            job.append(&seen, 0.0, format(false));
+            return job.into();
+        }
+        let chars: Vec<char> = label.chars().collect();
+        let at = at.filter(|&i| i < chars.len());
+        let (before, rest) = chars.split_at(at.unwrap_or(chars.len()));
+        let before: String = before.iter().collect();
+        if !before.is_empty() {
+            job.append(&before, 0.0, format(false));
+        }
+        if let Some((key, after)) = rest.split_first() {
+            job.append(&key.to_string(), 0.0, format(true));
+            let after: String = after.iter().collect();
+            if !after.is_empty() {
+                job.append(&after, 0.0, format(false));
+            }
         }
         job.into()
     }
@@ -1973,6 +2044,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// Every trace entry of the menus and of the dialog's list has a
+    /// description for its tip, and the entries of the menus each have a
+    /// picture of their own (#5085).
+    #[test]
+    fn every_trace_entry_has_its_own_picture_and_a_description() {
+        let mut keys = vec![
+            "menu.bitmaps.quick_trace",
+            "menu.bitmaps.quick_silhouette_trace",
+        ];
+        keys.extend(OUTLINE_TRACES.iter().map(|(k, _)| *k));
+        keys.extend(CENTERLINE_TRACES.iter().map(|(k, _)| *k));
+        let mut seen = Vec::new();
+        for key in &keys {
+            let pic = menu_pic(key).unwrap_or_else(|| panic!("{key} has no picture"));
+            assert!(!seen.contains(&pic), "{key} shares its picture");
+            seen.push(pic);
+        }
+        for preset in crate::trace::Preset::ALL {
+            keys.push(preset.key());
+        }
+        for key in keys {
+            assert!(menu_pic(key).is_some(), "{key} has no picture");
+            let desc = format!("{key}_desc");
+            assert_ne!(tr(&desc), desc, "{key} has no description");
+        }
+        // One preset for each kind of picture; the dialog lists the rest.
+        assert_eq!(OUTLINE_TRACES.len() + CENTERLINE_TRACES.len(), 5);
+        for (_, preset) in OUTLINE_TRACES {
+            assert!(!preset.settings().centerline);
+        }
+        for (_, preset) in CENTERLINE_TRACES {
+            assert!(preset.settings().centerline);
+        }
+    }
 
     /// Text > Convert says what the selected text turns into (#4570), in
     /// every language, and the two names differ.
@@ -3695,6 +3801,10 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.file.import", "Ctrl+I", doc) {
         app.import();
     }
+    // Many files at once in a grid on the page, with their names (#4977).
+    if item(ui, "menu.file.import_contact_sheet", "", doc) {
+        app.open_contact_sheet_dialog();
+    }
     // The pages of other drawings added, and each page saved as a
     // drawing of its own (#3358).
     if item(ui, "menu.file.combine_files", "", doc) {
@@ -3797,6 +3907,8 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
 pub const CLIP_EDIT_KEY: &str = "Ctrl+Shift+F3";
 
 fn edit_menu(app: &mut App, ui: &mut Ui) {
+    // N stays Clone's key, as it always was (#5090): no row above takes it.
+    access::reserve(&['n']);
     let has = !app.selection.is_empty();
     // A selection command (#2002) or the drawing's last step.
     let undo_label = app.undo_label();
@@ -3924,6 +4036,7 @@ fn edit_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.edit.duplicate", "Ctrl+D", has || guides_picked) {
         app.duplicate();
     }
+    access::next_row_key('n');
     if item(ui, "menu.edit.clone", "", app.can_clone()) {
         app.clone_selection();
     }
@@ -4627,6 +4740,10 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.clip_frame_copy_from", "", has) {
             app.start_copy_clip_contents();
         }
+        // Pictures in a grid of clip frames cut to a shape (#4903).
+        if item(ui, "menu.object.photo_collage", "", app.can_collage()) {
+            app.open_collage_dialog();
+        }
         // The right-click menu's Frame Type > No Frame, here so it can
         // take a shortcut (#4132): empty clip frames become their objects.
         if item(
@@ -4997,6 +5114,8 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             app.dialog = Dialog::FillWithCopies {
                 gap_x: app.units.from_mm(2.0),
                 gap_y: app.units.from_mm(2.0),
+                stagger: false,
+                margin: 0.0,
             };
         }
         sep(ui);
@@ -5654,12 +5773,12 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
     // Image > Trace: the automatic trace, the last trace again or its
     // settings, and the Centerline and Outline presets.
     sub_if(ui, "menu.bitmaps.trace", has_bitmap, |ui| {
-        if item(ui, "menu.bitmaps.quick_trace", "", has_bitmap) {
+        if item_described(ui, "menu.bitmaps.quick_trace", "", has_bitmap) {
             app.quick_trace();
         }
         // The black shape of what a picture with transparency shows
         // (#4720).
-        if item(ui, "menu.bitmaps.quick_silhouette_trace", "", has_bitmap) {
+        if item_described(ui, "menu.bitmaps.quick_silhouette_trace", "", has_bitmap) {
             app.quick_silhouette_trace();
         }
         let last = app.last_trace.is_some();
@@ -5677,14 +5796,14 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
         sep(ui);
         sub_if(ui, "menu.bitmaps.centerline_trace", has_bitmap, |ui| {
             for (key, preset) in CENTERLINE_TRACES {
-                if item(ui, key, "", has_bitmap) {
+                if item_described(ui, key, "", has_bitmap) {
                     app.open_trace(preset);
                 }
             }
         });
         sub_if(ui, "menu.bitmaps.outline_trace", has_bitmap, |ui| {
             for (key, preset) in OUTLINE_TRACES {
-                if item(ui, key, "", has_bitmap) {
+                if item_described(ui, key, "", has_bitmap) {
                     app.open_trace(preset);
                 }
             }
@@ -5833,6 +5952,10 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
     let joinable = !app.joinable_text_lines().is_empty();
     if item(ui, "menu.text.join_lines", "", joinable) {
         app.join_text_lines();
+    }
+    // Lettering drawn as curves read back as text in its font (#4712).
+    if item(ui, "menu.text.curves_to_text", "", app.curves_to_text_ready()) {
+        app.curves_to_text();
     }
     if check(ui, "menu.text.show_non_printing", "", app.show_non_printing) {
         app.show_non_printing = !app.show_non_printing;
@@ -6146,6 +6269,25 @@ fn table_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.table.attach_parts", "", in_table && app.table_is_part()) {
         app.table_attach_parts();
     }
+    // Pictures and drawings in cells (#4919).
+    if item(ui, "menu.table.put_into_cell", "", app.can_put_into_cell()) {
+        app.table_put_into_cell();
+    }
+    let graphics = app.table_has_graphics();
+    sub(ui, "menu.table.graphic_fit", |ui| {
+        for (key, fit) in [
+            ("menu.table.graphic_fit_fit", tracedraw_core::table::CellFit::Fit),
+            ("menu.table.graphic_fit_stretch", tracedraw_core::table::CellFit::Stretch),
+            ("menu.table.graphic_fit_original", tracedraw_core::table::CellFit::Original),
+        ] {
+            if item(ui, key, "", graphics) {
+                app.table_set_graphic_fit(fit);
+            }
+        }
+    });
+    if item(ui, "menu.table.take_graphics_out", "", graphics) {
+        app.table_take_graphics_out();
+    }
     if item(ui, "menu.table.flow_pages", "", in_table) {
         app.table_flow_to_pages();
     }
@@ -6447,9 +6589,16 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
             ),
             ("menu.window.workspace_touch", crate::app::Workspace::Touch),
         ] {
-            if check(ui, key, "", app.workspace == ws) {
-                app.set_workspace(ws);
+            if check(ui, key, "", app.workspace == ws && !app.custom_workspace_on) {
+                app.pick_workspace(ws);
             }
+        }
+        // The user's own layout, kept apart from the built-in ones.
+        if check(ui, "menu.window.workspace_custom", "", app.custom_workspace_on) {
+            app.pick_custom_workspace();
+        }
+        if item(ui, "menu.window.workspace_save_custom", "", true) {
+            app.save_custom_workspace();
         }
         sep(ui);
         // The everyday commands and tools only, or all of them (#4569).

@@ -1233,6 +1233,8 @@ pub struct App {
     /// The trace of the selected bitmaps running off the interface
     /// thread, shown in its progress window (`trace_job.rs`).
     pub trace_job: Option<crate::trace_job::TraceJob>,
+    /// Text > Curves to Text reading off the interface thread.
+    pub(crate) curves_job: Option<crate::curves_to_text::CurvesJob>,
     /// The Workflow window's steps, wires and results, kept while it is
     /// closed (`ui/workflow.rs`).
     pub workflow: Box<crate::ui::workflow::WorkflowState>,
@@ -1482,6 +1484,10 @@ pub struct App {
     /// The Shape Generator tool's preview, kept between the frames of a
     /// drag.
     pub shape_gen_tool_cache: std::cell::RefCell<Option<crate::shape_gen_tool::ToolPreview>>,
+    /// Pattern fills made in this session without becoming the default
+    /// fill (the Shape Generator's Make Pattern Fill, #4901), newest
+    /// last: the pattern lists offer them after the default fill.
+    pub made_patterns: Vec<tracedraw_core::Fill>,
     /// Speech Balloon tool (#2179): the style, the tail's width (percent
     /// of the body's smaller side) and bend for new balloons, and the
     /// balloon whose tail tip is being dragged.
@@ -1510,6 +1516,10 @@ pub struct App {
     pub last_calendar: crate::ui::calendar::Calendar,
     /// Object > Insert > Impact Lines' settings (#4850).
     pub last_impact: crate::ui::impact::Impact,
+    /// File > Import as Contact Sheet's settings (#4977).
+    pub last_contact_sheet: crate::ui::contact_sheet::ContactSheet,
+    /// Object > Clip Frame > Photo Collage's settings (#4903).
+    pub last_collage: crate::ui::collage::Collage,
     /// The Serial Numbers settings used last.
     pub last_serials: crate::ui::serials::Serials,
     /// The settings of the chart inserted last.
@@ -1922,6 +1932,9 @@ pub struct App {
     pub print_preview: Option<crate::ui::print_preview::PrintPreview>,
     /// The Print dialog's own preview, while it shows (#4837).
     pub print_inline: Option<crate::ui::print_preview::InlinePreview>,
+    /// The poster's tiles shown on the page, set in the Print dialog:
+    /// the tiling and the print scale (#4562).
+    pub print_tiles: Option<(crate::imposition::Tiling, f64)>,
     /// The printer list being read off the interface's thread for the
     /// Print dialog, and the last list read (#614).
     pub printer_fetch: Option<std::sync::mpsc::Receiver<Vec<crate::printers::Printer>>>,
@@ -2267,7 +2280,20 @@ pub struct App {
     /// of the drawing (Zoom To Fit #4020, a dimension style #4026), each
     /// after the number of commands recorded before it.
     pub recorded_lines: Vec<(usize, String)>,
+    /// The characters of a linked text's frames before the frame being
+    /// edited, as they were before the edit's flow: the caret set next
+    /// counts from the chain's start, so it follows its characters into
+    /// the frame they flowed to (#5139).
+    pub(crate) text_flow_prefix: Option<usize>,
+    /// The pages of a PDF opened as pictures still being made pictures,
+    /// a few each frame, with a window saying how far it got (#5126).
+    pub(crate) page_pictures: Option<crate::ui::pdf_import_dialog::PagePictures>,
     pub workspace: Workspace,
+    /// Window > Workspace > Custom: the layout kept and whether it is the
+    /// one in use (kept here as well as in the settings, which Options
+    /// replaces with its own copy on OK).
+    pub custom_workspace: Option<crate::workspace_file::WorkspaceFile>,
+    pub custom_workspace_on: bool,
     pub palettes: Vec<crate::palette::Palette>,
     pub visible_palettes: Vec<usize>,
     /// The palettes locked in the Palette Manager (indices into
@@ -2422,6 +2448,10 @@ pub struct App {
     /// are, for objects dragged from the drawing and let go on one
     /// (#4838).
     pub objects_layer_rows: Vec<(tracedraw_core::LayerId, egui::Rect)>,
+    /// Where the Objects docker's list is this frame: objects dragged
+    /// from the drawing over it are bound for a layer row, so the view
+    /// does not scroll at the window's edge meanwhile (#4838).
+    pub objects_docker_rect: Option<egui::Rect>,
     /// The styles picked in the Color Styles docker (#778).
     pub color_styles_sel: Vec<usize>,
     /// Where the bars of the user's own palettes were last drawn, by
@@ -3616,6 +3646,7 @@ impl App {
             last_trace: None,
             trace_live: Default::default(),
             trace_job: None,
+            curves_job: None,
             workflow: Default::default(),
             alt_code: String::new(),
             alt_composed: None,
@@ -3719,6 +3750,7 @@ impl App {
             shape_gen: Default::default(),
             shape_gen_growth: None,
             shape_gen_tool_cache: Default::default(),
+            made_patterns: Vec::new(),
             balloon_style: Default::default(),
             balloon_width: 30.0,
             balloon_bend: 0.0,
@@ -3734,6 +3766,8 @@ impl App {
             last_flare: Default::default(),
             last_calendar: Default::default(),
             last_impact: Default::default(),
+            last_contact_sheet: Default::default(),
+            last_collage: Default::default(),
             last_serials: Default::default(),
             last_chart: None,
             blend_steps: 20,
@@ -3904,6 +3938,7 @@ impl App {
             preview_session: None,
             print_preview: None,
             print_inline: None,
+            print_tiles: None,
             printer_fetch: None,
             print_job: None,
             print_progress: Default::default(),
@@ -3983,6 +4018,7 @@ impl App {
             doc_palette_rect: None,
             color_styles_rect: None,
             objects_layer_rows: Vec::new(),
+            objects_docker_rect: None,
             color_styles_sel: Vec::new(),
             palette_drop_rects: Vec::new(),
             palette_strip_rects: Vec::new(),
@@ -4056,7 +4092,11 @@ impl App {
             text_hyphenation: false,
             recording: None,
             recorded_lines: Vec::new(),
+            text_flow_prefix: None,
+            page_pictures: None,
             workspace: Workspace::Default,
+            custom_workspace: None,
+            custom_workspace_on: false,
             palettes: crate::palette::builtin_palettes(),
             visible_palettes: vec![0],
             locked_palettes: Vec::new(),
@@ -4605,6 +4645,8 @@ impl App {
         crate::i18n::set_language(crate::i18n::startup_language_here(&s.language));
         self.workspace = Workspace::from_id(&s.workspace);
         self.set_workspace(self.workspace);
+        self.custom_workspace = s.custom_workspace.clone();
+        self.custom_workspace_on = s.custom_workspace_on && self.custom_workspace.is_some();
         // The bars as they were left, over the workspace's own.
         if let Some(shown) = s.shown_bars {
             self.set_shown_bars(shown);
@@ -4803,6 +4845,8 @@ impl App {
     pub fn sync_settings(&mut self) {
         self.store_user_palettes();
         self.settings.workspace = self.workspace.id().into();
+        self.settings.custom_workspace = self.custom_workspace.clone();
+        self.settings.custom_workspace_on = self.custom_workspace_on;
         self.settings.snap.grid = self.snap.grid;
         self.settings.snap.guides = self.snap.guides;
         self.settings.snap.objects = self.snap.objects;
@@ -8751,9 +8795,16 @@ impl App {
 
     /// How far objects of box `all` move to land in the clip frame whose
     /// contents are edited (see [`App::bring_into_edited_frame`]): `None`
-    /// when no frame is edited or they reach into it already.
+    /// when no frame is edited or they reach into it already. Options >
+    /// Clip Frames > Auto-center has the say: with Never they stay where
+    /// they were copied, with Always they are centred (#5058).
     fn edited_frame_shift(&self, all: Rect) -> Option<kurbo::Vec2> {
+        use crate::settings::AutoCenter;
         if !self.editing_clip_contents() {
+            return None;
+        }
+        let auto = self.settings.clip_frame.auto_center;
+        if auto == AutoCenter::Never {
             return None;
         }
         let frame = self
@@ -8762,7 +8813,10 @@ impl App {
             .and_then(|(frame, _)| self.doc().find_shape(*frame))
             .map(|f| f.bounds())?;
         let finite = |r: Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
-        if !finite(frame) || !finite(all) || all.intersect(frame).area() > 0.0 {
+        if !finite(frame) || !finite(all) {
+            return None;
+        }
+        if auto == AutoCenter::WhenOutside && all.intersect(frame).area() > 0.0 {
             return None;
         }
         Some(frame.center() - all.center())
@@ -8910,9 +8964,16 @@ impl App {
             return;
         }
         // A copy of an object of a merged group stays in that group, just
-        // over its original, and merges with the others (#4348).
+        // over its original, and merges with the others (#4348). So does
+        // a copy of an object inside the group in focus: put on the
+        // layer, it was outside the focus, faded and out of reach until
+        // focus mode was left (#5105).
+        let focus = self.focus_target();
+        let in_focus = |orig: ShapeId| {
+            focus.is_some_and(|f| f != orig && self.doc().ancestors(orig).contains(&f))
+        };
         for (orig, copy) in &pairs {
-            if self.merge_group_of(*orig).is_some() {
+            if self.merge_group_of(*orig).is_some() || in_focus(*orig) {
                 cmds.push(Command::PlaceBeside {
                     shapes: vec![*copy],
                     reference: *orig,
@@ -10261,7 +10322,9 @@ impl App {
         }
         // A drawing read already off the interface's thread (#2849).
         let opened_read: Option<crate::opening::OpenRead> = match self.opened_read.take() {
-            Some((p, read)) if p == path && matches!(ext.as_str(), "tdraw" | "cdr" | "cmx") => {
+            Some((p, read))
+                if p == path && matches!(ext.as_str(), "tdraw" | "cdr" | "cmx" | "pdf" | "ai") =>
+            {
                 Some(read)
             }
             _ => None,
@@ -10307,6 +10370,8 @@ impl App {
         // file was read again and again, the two windows taking turns
         // (#4525).
         if ext != "tdraw"
+            && ext != "pdf"
+            && ext != "ai"
             && opened_read.is_none()
             && self.save_on_worker
             && self.open_noticed.as_ref() != Some(&path)
@@ -10595,16 +10660,45 @@ impl App {
             if as_picture.is_some() {
                 options.text_as_curves = true;
             }
-            let parsed = crate::files::read(&path)
-                .map_err(|e| ImportError::Failed(e.to_string()))
-                .and_then(|bytes| {
-                    tracedraw_io::pdf_import::parse_with_options(
-                        &bytes,
-                        &mut tracedraw_core::id::IdSource::default(),
-                        password,
+            // A large PDF is read off the interface's thread, with the
+            // window that shows how far it got; the open goes on here
+            // once it is read (#5126).
+            if opened_read.is_none() {
+                if let Some(size) = crate::opening::wants_background(&path) {
+                    if let Some(old) = &self.opening {
+                        if old.path != path {
+                            self.opening_next.push((path, password.to_string()));
+                        }
+                        return;
+                    }
+                    // The answers given stand when the open goes on.
+                    self.pdf_text_chosen = true;
+                    self.pdf_open_picture = as_picture;
+                    self.opening = Some(crate::opening::Opening::start_pdf(
+                        path,
+                        password.to_string(),
+                        size,
                         options,
-                    )
-                });
+                    ));
+                    return;
+                }
+            }
+            let parsed = match opened_read {
+                Some(Ok(crate::opening::OpenedFile::Pdf(Some(pdf)))) => Ok(*pdf),
+                Some(Ok(crate::opening::OpenedFile::Pdf(None))) => Err(ImportError::NeedsPassword),
+                Some(Ok(_)) => Err(ImportError::Failed("the opened file is not a PDF".into())),
+                Some(Err(e)) => Err(ImportError::Failed(e)),
+                None => crate::files::read(&path)
+                    .map_err(|e| ImportError::Failed(e.to_string()))
+                    .and_then(|bytes| {
+                        tracedraw_io::pdf_import::parse_with_options(
+                            &bytes,
+                            &mut tracedraw_core::id::IdSource::default(),
+                            password,
+                            options,
+                        )
+                    }),
+            };
             if matches!(parsed, Err(ImportError::NeedsPassword)) {
                 // The answer stands for the password's retry.
                 self.pdf_text_chosen = true;
@@ -10732,7 +10826,7 @@ impl App {
                     Ok((doc, msg))
                 }
                 Some(Ok(crate::opening::OpenedFile::Damaged { message, .. })) => Err(message),
-                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..) | crate::opening::OpenedFile::Pdf(..))) => {
                     Err("the opened file is not a CMX file".into())
                 }
                 Some(Err(e)) => Err(e),
@@ -10767,7 +10861,7 @@ impl App {
                 Some(Ok(crate::opening::OpenedFile::Damaged { message, why })) => {
                     Err((message, Some(why)))
                 }
-                Some(Ok(crate::opening::OpenedFile::Tdraw(..))) => {
+                Some(Ok(crate::opening::OpenedFile::Tdraw(..) | crate::opening::OpenedFile::Pdf(..))) => {
                     Err(("the opened file is not a .cdr file".into(), None))
                 }
                 Some(Err(e)) => Err((e, None)),
@@ -10793,9 +10887,11 @@ impl App {
                     tdraw_version = Some(known);
                     Ok((d, crate::i18n::tr("status.opened")))
                 }
-                Ok(crate::opening::OpenedFile::Cdr(..) | crate::opening::OpenedFile::Damaged { .. }) => {
-                    Err("the opened file is not a drawing of TraceDraw's own".into())
-                }
+                Ok(
+                    crate::opening::OpenedFile::Cdr(..)
+                    | crate::opening::OpenedFile::Damaged { .. }
+                    | crate::opening::OpenedFile::Pdf(..),
+                ) => Err("the opened file is not a drawing of TraceDraw's own".into()),
                 Err(e) => Err(e),
             }
         } else {
@@ -10979,6 +11075,8 @@ impl App {
     }
 
     fn save_to_with(&mut self, path: PathBuf, progress: bool) {
+        // Script > Record keeps the save (#5134).
+        self.note_recorded_line(&crate::scripting::save_script_line(&path, false));
         // A save still being written ends first: two never write at once.
         self.wait_for_saving();
         // Time counted for the active task goes into the file too.
@@ -11973,6 +12071,7 @@ impl App {
         // to last, else the default one. Reading them can take seconds, so
         // it happens off the interface's thread; the list read last shows
         // meanwhile (#614).
+        st.show_tiles = self.print_tiles.is_some();
         st.printers = self.printers_seen.clone();
         if self.printer_last.is_some() {
             st.printer = self.printer_last.clone();
@@ -13454,7 +13553,10 @@ impl App {
         if new != self.page {
             self.page_views.insert(self.page, self.view);
         }
-        let left = self.page_rect();
+        // With facing pages the spread is what stays in place (#5121):
+        // kept from the page's own centre, the spread moved a page width
+        // on screen at each turn to the next spread.
+        let left = self.shown_spread_rect(self.page).unwrap_or_else(|| self.page_rect());
         self.page = new;
         self.selection.clear();
         self.selected_layers.clear();
@@ -13465,7 +13567,7 @@ impl App {
         // it was from the page's centre (#4538: it was kept from the top
         // left corner, so a page of another size jumped).
         let same_place = |app: &mut Self| {
-            let r = app.page_rect();
+            let r = app.shown_spread_rect(app.page).unwrap_or_else(|| app.page_rect());
             let z = app.view.zoom;
             let (lc, rc) = (left.center(), r.center());
             app.view.origin.x += (lc.x - rc.x) as f32 * z;

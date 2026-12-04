@@ -201,6 +201,37 @@ fn is_paste_key(key: egui::Key, mods: Modifiers) -> bool {
     key == Key::Paste || (mods.command && key == Key::V) || (mods.shift && key == Key::Insert)
 }
 
+/// The presses of the align and distribute keys (L, R, T, B, E, C, P,
+/// plain or with Shift, and Shift+A) that come after a press or release
+/// of a pointer button among `events` (see D#5149), with their releases.
+fn align_keys_after_click(events: &[egui::Event]) -> Vec<egui::Event> {
+    use egui::{Event, Key};
+    const KEYS: [Key; 8] = [Key::L, Key::R, Key::T, Key::B, Key::E, Key::C, Key::P, Key::A];
+    let mut clicked = false;
+    let mut late: Vec<egui::Event> = Vec::new();
+    for e in events {
+        match e {
+            Event::PointerButton { .. } => clicked = true,
+            Event::Key {
+                key, modifiers, ..
+            } if KEYS.contains(key)
+                && (modifiers.is_none() || *modifiers == egui::Modifiers::SHIFT) =>
+            {
+                // A release goes with its press, so the key is not left
+                // held in the next frame.
+                let pressed_late = matches!(e, Event::Key { pressed: true, .. }) && clicked;
+                let released_late = matches!(e, Event::Key { pressed: false, .. })
+                    && late.iter().any(|l| matches!(l, Event::Key { key: k, .. } if k == key));
+                if pressed_late || released_late {
+                    late.push(e.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    late
+}
+
 /// Whether a paste shortcut went up without a paste event or a press
 /// before it. The windowing layer turns the shortcut into a paste event
 /// only while the system clipboard holds text and drops the key press
@@ -1769,6 +1800,11 @@ impl App {
         self.doc_palette_rect.is_some_and(|r| r.contains(p))
             || self.palette_strip_rects.iter().any(|(_, r)| r.contains(p))
             || self.page_tab_at(p).is_some()
+            // The Objects docker: the drag goes to one of its layer rows
+            // and the drawing stays put; it scrolled away under the
+            // docker while the row was aimed at (#4838).
+            || (matches!(self.drag, Drag::Move { .. })
+                && self.objects_docker_rect.is_some_and(|r| r.contains(p)))
     }
 
     /// The modifier keys as the Pick tool reads them. With the Windows
@@ -2763,8 +2799,9 @@ impl App {
                     }
                     // The selection takes the mask; an unselected object
                     // pressed outside it is picked and takes it (#1661).
-                    // In the Uniform way a drag lays no gradient.
-                    if self.transparency_uniform_mode {
+                    // In the Uniform way a drag lays no gradient, unless
+                    // the tool does both ways (#4809).
+                    if self.transparency_uniform_mode && !self.settings.one_transparency_tool {
                         return;
                     }
                     if let Some(shape) = self.transparency_drag_target(p) {
@@ -2802,6 +2839,14 @@ impl App {
                             // object (the selection it is in) evenly
                             // transparent by the bar's amount.
                             if self.transparency_uniform_mode {
+                                self.tool_uniform_transparency();
+                            } else if self.settings.one_transparency_tool
+                                && !self.has_transparency(id)
+                            {
+                                // The tool doing both ways: a click on an
+                                // object without transparency makes it
+                                // evenly transparent; one that has a mask
+                                // keeps it (#4809).
                                 self.tool_uniform_transparency();
                             }
                         }
@@ -3143,6 +3188,20 @@ impl App {
             } else {
                 self.pick_at(p)
             };
+            // A plain click on a live fill, away from the group's lines,
+            // chooses that fill as an object of its own would be: its
+            // group selected, the fill marked, a colour going to it alone
+            // (#5064; before, only Ctrl+click did, #4300).
+            if !mods.shift
+                && !mods.ctrl
+                && hit.is_some_and(|id| self.has_live_paint(id))
+                && self.pick_live_fill(p)
+            {
+                if hit.is_some_and(|id| self.selection == [id]) {
+                    return;
+                }
+                self.live_fill_pick = None;
+            }
             match hit {
                 Some(id) if mods.shift => {
                     if let Some(i) = self.selection.iter().position(|s| *s == id) {
@@ -4697,7 +4756,16 @@ impl App {
     /// covers it, or on no object); an unselected object pressed outside
     /// the selected ones is picked alone; with nothing selected, the
     /// object under the press (#1661).
-    fn transparency_drag_target(&mut self, p: Point) -> Option<ShapeId> {
+    /// Whether `id` has a transparency mask (uniform or a gradient).
+    pub(crate) fn has_transparency(&self, id: ShapeId) -> bool {
+        self.doc().find_shape(id).is_some_and(|s| {
+            s.effects
+                .iter()
+                .any(|e| matches!(e, tracedraw_core::live::Effect::Transparency { .. }))
+        })
+    }
+
+        fn transparency_drag_target(&mut self, p: Point) -> Option<ShapeId> {
         let on_selected = self.selection.iter().copied().find(|id| {
             self.doc()
                 .shape_on_page(*id)
@@ -5641,6 +5709,21 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // An align or distribute key pressed right after a click, both
+        // in this frame: the click (Shift+click adding an object) is
+        // handled with the drawing, after the keys, so the key would
+        // align what was selected before it, one object to the page.
+        // It waits for the next frame, when the click has selected
+        // (D#5149: two objects selected quickly and C pressed at once
+        // sent one to the page's centre).
+        if self.text_edit.is_none() && !dialog_open && self.curve.is_none() {
+            let late = ctx.input(|i| align_keys_after_click(&i.events));
+            if !late.is_empty() {
+                ctx.input_mut(|i| i.events.retain(|e| !late.contains(e)));
+                self.deferred_keys.extend(late);
+                ctx.request_repaint();
+            }
+        }
         // Q held with no modifier while the drawing has the keyboard (no
         // text being typed, no dialog): snapping is off until it is let
         // go, for one move or node drag placed freely without turning
@@ -6164,9 +6247,15 @@ impl App {
         if pressed(Key::D, cmd) && !(segments && self.duplicate_segments()) {
             self.duplicate();
         }
-        // Ctrl+Space: the Pick tool, whatever tool is active.
-        if pressed(Key::Space, cmd) && self.tool != Tool::Pick {
-            self.set_tool(Tool::Pick);
+        // Ctrl+Space: the Pick tool, whatever tool is active; on the
+        // Pick tool, back to the tool used before it, as Space does
+        // (D#5059).
+        if pressed(Key::Space, cmd) {
+            if self.tool != Tool::Pick {
+                self.set_tool(Tool::Pick);
+            } else if self.previous_tool != Tool::Pick {
+                self.choose_tool(self.previous_tool);
+            }
         }
         // Order: Ctrl+Home/End to the front/back of the page, Shift+PgUp/PgDn
         // within the layer, Ctrl+PgUp/PgDn one step.

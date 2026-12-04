@@ -1599,10 +1599,35 @@ fn display_order(glyphs: &[Glyph]) -> Option<Vec<usize>> {
 /// whose text fields lay characters out in typed order (d#2122). `None`
 /// when the text holds no right-to-left letter.
 pub fn seen_order(text: &str) -> Option<String> {
+    seen_units(text, false)
+}
+
+/// One line of `text` as it is seen, for a toolkit that shapes each run
+/// of right-to-left letters itself (from right to left) but places the
+/// runs from left to right (#5151): the words run from right to left as
+/// in [`seen_order`], while the letters of each word stay in typed order
+/// for the shaper to turn. Interface texts in Arabic showed their words
+/// left to right. `None` when the text holds no right-to-left letter.
+pub fn seen_word_order(text: &str) -> Option<String> {
+    seen_units(text, true)
+}
+
+/// [`seen_order`] and [`seen_word_order`]: the text's pieces in the order
+/// they are seen; a piece is one character, or with `keep_words` a whole
+/// run of right-to-left letters, left in typed order.
+fn seen_units(text: &str, keep_words: bool) -> Option<String> {
     let runs = bidi_runs(text, false)?;
-    let mut chars: Vec<(char, u8)> = Vec::new();
+    // Each piece: its text, its level, whether it is a run of
+    // right-to-left letters kept whole.
+    let mut units: Vec<(String, u8, bool)> = Vec::new();
     for (range, level) in runs {
-        chars.extend(text[range].chars().map(|c| (c, level)));
+        for c in text[range].chars() {
+            let word = keep_words && right_to_left(c);
+            match units.last_mut() {
+                Some((t, l, true)) if word && *l == level => t.push(c),
+                _ => units.push((c.to_string(), level, word)),
+            }
+        }
     }
     let base = if text.chars().find_map(strong_direction) == Some(true) {
         1
@@ -1610,29 +1635,29 @@ pub fn seen_order(text: &str) -> Option<String> {
         0
     };
     // Spaces at the end take the paragraph's level, as on a line.
-    for (c, l) in chars.iter_mut().rev() {
-        if !c.is_whitespace() {
+    for (t, l, _) in units.iter_mut().rev() {
+        if !t.chars().all(char::is_whitespace) {
             break;
         }
         *l = base;
     }
-    let top = chars.iter().map(|&(_, l)| l).max().unwrap_or(0);
-    let lowest_odd = chars
+    let top = units.iter().map(|u| u.1).max().unwrap_or(0);
+    let lowest_odd = units
         .iter()
-        .map(|&(_, l)| l)
+        .map(|u| u.1)
         .filter(|l| l % 2 == 1)
         .min()
         .unwrap_or(top + 1);
     let mut level = top;
     while level >= lowest_odd && level > 0 {
         let mut i = 0;
-        while i < chars.len() {
-            if chars[i].1 >= level {
+        while i < units.len() {
+            if units[i].1 >= level {
                 let start = i;
-                while i < chars.len() && chars[i].1 >= level {
+                while i < units.len() && units[i].1 >= level {
                     i += 1;
                 }
-                chars[start..i].reverse();
+                units[start..i].reverse();
             } else {
                 i += 1;
             }
@@ -1640,9 +1665,15 @@ pub fn seen_order(text: &str) -> Option<String> {
         level -= 1;
     }
     Some(
-        chars
+        units
             .into_iter()
-            .map(|(c, l)| if l % 2 == 1 { mirror_bracket(c) } else { c })
+            .map(|(t, l, word)| {
+                if l % 2 == 1 && !word {
+                    t.chars().map(mirror_bracket).collect()
+                } else {
+                    t
+                }
+            })
             .collect(),
     )
 }
@@ -1742,14 +1773,15 @@ fn continues_syllable(prev: char, c: char) -> bool {
 }
 
 /// Two spans whose letters shape the same way: only their colours,
-/// outlines, backgrounds, lines or paragraph differ, so they can be
-/// shaped as one run (#911).
+/// outlines, backgrounds, lines, paragraph or tracking differ, so they
+/// can be shaped as one run (#911). The tracking only widens each
+/// letter's advance, set per letter after shaping, so a letter given its
+/// own spacing keeps the kerning with the letter before it (#2171).
 fn shapes_alike(a: &TextSpan, b: &TextSpan) -> bool {
     a.font_family == b.font_family
         && a.size_pt == b.size_pt
         && a.bold == b.bold
         && a.italic == b.italic
-        && a.tracking_pct == b.tracking_pct
         && a.baseline_shift_pt == b.baseline_shift_pt
         && a.offset_x_pct == b.offset_x_pct
         && a.width_pct == b.width_pct
@@ -5579,6 +5611,15 @@ impl FontSystem {
                                 joined.iter().find(|(r, _)| r.contains(&g.char_idx))
                             {
                                 g.span = *sj;
+                                // The run was shaped with this span's
+                                // tracking; the letter takes its own
+                                // span's (#2171).
+                                if let Some(own) = spans.get(*sj) {
+                                    let d = own.tracking_pct - span.tracking_pct;
+                                    if d != 0.0 {
+                                        g.advance += d / 100.0 * span.size_pt * size_scale * PT_MM;
+                                    }
+                                }
                             }
                         }
                     }
@@ -6154,6 +6195,27 @@ impl FontSystem {
         // The kashida of each span's face (#3827), shaped when a line
         // first stretches a join in it; `None` when the face has none.
         let mut tatweels: HashMap<usize, Option<Glyph>> = HashMap::new();
+        // Artistic text has no frame: justified lines spread to its widest
+        // line, every line but the last of the text (all with forced
+        // justification). They were set flush left, as if not justified
+        // (#5062).
+        let artistic_width = if artistic {
+            lines
+                .iter()
+                .map(|l| {
+                    let (_, ps) = style_of(l.para);
+                    let kept = l
+                        .glyphs
+                        .iter()
+                        .rposition(|g| !matches!(g.ch, ' ' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
+                        .map_or(0, |i| i + 1);
+                    let trimmed = &l.glyphs[..kept];
+                    l.x0 + line_width(trimmed, ps, l.x0, tab_step) - trimmed.last().map_or(0.0, |g| g.spacing)
+                })
+                .fold(0.0, f64::max)
+        } else {
+            0.0
+        };
         for (li, line) in lines.iter().enumerate() {
             let m = line.metrics;
             let (align, ps) = style_of(line.para);
@@ -6296,8 +6358,15 @@ impl FontSystem {
                 TextAlign::Justify | TextAlign::ForceJustify => {
                     // Forced justification spreads the last line too.
                     // So is a line ended by a line break (Shift+Enter).
-                    let last = (line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK))
-                        && align == TextAlign::Justify;
+                    // Artistic text: its lines are each a paragraph, and
+                    // only the text's last line is left as it is.
+                    let ends = if artistic {
+                        li + 1 == lines.len()
+                    } else {
+                        line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK)
+                    };
+                    let last = ends && align == TextAlign::Justify;
+                    let avail = if artistic { artistic_width - x0 } else { avail };
                     // A paragraph running right to left (set so, or by
                     // its first strong letter) ends at the right: its
                     // last line is set from the right edge (#3216).
@@ -7807,6 +7876,32 @@ mod tests {
         for c in ['a', '\u{0915}', '\u{D7FF}', '\u{F900}', '\u{1F600}'] {
             assert!(searched_in_every_face(c), "{c:?}");
         }
+    }
+
+    /// #5151: interface texts in Arabic for a toolkit that shapes each
+    /// word itself: the words run from right to left, each word's letters
+    /// stay in typed order, and Latin, digits and brackets as in
+    /// [`seen_order`].
+    #[test]
+    fn arabic_words_are_seen_right_to_left_and_kept_whole() {
+        // "إعدادات رقم الصفحة..." (Page number settings...).
+        let a = "\u{625}\u{639}\u{62F}\u{627}\u{62F}\u{627}\u{62A}";
+        let b = "\u{631}\u{642}\u{645}";
+        let c = "\u{627}\u{644}\u{635}\u{641}\u{62D}\u{629}";
+        let text = format!("{a} {b} {c}...");
+        assert_eq!(
+            seen_word_order(&text).as_deref(),
+            Some(format!("...{c} {b} {a}").as_str())
+        );
+        assert_eq!(
+            seen_word_order(&format!("{a} 2026 PDF")).as_deref(),
+            Some(format!("PDF 2026 {a}").as_str())
+        );
+        assert_eq!(
+            seen_word_order(&format!("{a} ({b})")).as_deref(),
+            Some(format!("({b}) {a}").as_str())
+        );
+        assert_eq!(seen_word_order("Page number settings"), None);
     }
 
     /// d#2122: a Hebrew file name of two words reads right to left, the
@@ -9931,6 +10026,43 @@ mod tests {
         }
     }
 
+    /// #5062: justified artistic text (no frame) spreads its lines to the
+    /// widest one, all but the text's last line; forced justification
+    /// spreads that one too. They were set flush left.
+    #[test]
+    fn justified_artistic_text_spreads_to_its_widest_line() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let s = span("aa bb cc\naaaa bbbb cccc dddd\nee ff gg hh\nii jj");
+        let para = ParagraphStyle::default();
+        let lay = |align| {
+            f.layout(&TextRequest {
+                spans: std::slice::from_ref(&s),
+                frame: None,
+                align,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let right = |l: &LineBox| l.edges.last().copied().unwrap_or(0.0);
+        let left = |l: &LineBox| l.edges.first().copied().unwrap_or(0.0);
+        let plain = lay(TextAlign::Left);
+        let widest = plain.lines.iter().map(|l| right(l) - left(l)).fold(0.0, f64::max);
+        let full = lay(TextAlign::Justify);
+        assert_eq!(full.lines.len(), 4);
+        for l in &full.lines[..3] {
+            assert!((left(l) - left(&plain.lines[0])).abs() < 1e-6);
+            assert!((right(l) - left(l) - widest).abs() < 0.05, "{} of {widest}", right(l) - left(l));
+        }
+        let last = &full.lines[3];
+        assert!(right(last) - left(last) < widest - 1.0);
+        let forced = lay(TextAlign::ForceJustify);
+        let last = &forced.lines[3];
+        assert!((right(last) - left(last) - widest).abs() < 0.05);
+    }
+
     #[test]
     fn forced_justification_spreads_the_last_line_too() {
         if !has_fonts() {
@@ -11278,6 +11410,32 @@ mod tests {
         // Two spans alike but for all caps are shaped apart.
         let plain = TextSpan::new("ab", "Selawik", 30.0);
         assert!(!shapes_alike(&plain, &caps));
+    }
+
+    /// #2171: a letter given tracking of its own (the letter spacing keys
+    /// at the caret) is shaped with its neighbours, so it keeps the
+    /// kerning with the letter before it and stays in place; only the
+    /// letters after it move, by the tracking.
+    #[test]
+    fn a_letter_with_its_own_tracking_keeps_its_kerning() {
+        let f = system_with(&[SELAWIK]);
+        let whole = f.outline(&[TextSpan::new("WAVAVAW", "Selawik", 30.0)]);
+        let mut v = TextSpan::new("V", "Selawik", 30.0);
+        v.tracking_pct = 10.0;
+        let split = f.outline(&[
+            TextSpan::new("WA", "Selawik", 30.0),
+            v,
+            TextSpan::new("AVAW", "Selawik", 30.0),
+        ]);
+        let (a, b) = (&whole.lines[0].edges, &split.lines[0].edges);
+        assert_eq!(a.len(), b.len());
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 1e-9, "edge {i}: {a:?} {b:?}");
+        }
+        let shift = 10.0 / 100.0 * 30.0 * PT_MM;
+        for i in 3..a.len() {
+            assert!((b[i] - a[i] - shift).abs() < 1e-6, "edge {i}: {a:?} {b:?}");
+        }
     }
 
     /// Enclosed characters (#1209) in a font without enclosed forms: a

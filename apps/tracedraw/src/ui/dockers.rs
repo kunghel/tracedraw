@@ -2594,6 +2594,7 @@ fn properties(app: &mut App, ui: &mut Ui) {
                     ui.add_space(2.0);
                 }
                 crate::ui::effect_dialog::fx_section(app, ui, id);
+                props_layer_effects(app, ui);
             }
             "character" => {
                 if matches!(first.kind, ShapeKind::Text { .. }) {
@@ -3400,6 +3401,27 @@ fn toggle_section(app: &mut App, id: &str) {
     }
 }
 
+/// Properties > Effects: "Stackable effects here too", off by default,
+/// shows the Effects docker's list of stackable effects (bevel, shadows,
+/// glows, blur...) with their settings under the section's own, so they
+/// can be added without the Effects docker (#4982).
+pub(crate) fn props_layer_effects(app: &mut App, ui: &mut Ui) {
+    let mut here = app.settings.props_layer_effects;
+    if ui
+        .checkbox(&mut here, tr("docker.props_layer_effects"))
+        .rich_tip(crate::ui::tips::keyed("docker.props_layer_effects"))
+        .changed()
+    {
+        app.settings.props_layer_effects = here;
+        app.save_settings();
+    }
+    if here {
+        ui.push_id("props_layer_fx", |ui| {
+            crate::ui::layer_effects::layer_effects(app, ui);
+        });
+    }
+}
+
 /// Where the button of section `id` was drawn last (for tests).
 #[cfg(test)]
 fn section_button_id(id: &str) -> egui::Id {
@@ -3843,7 +3865,7 @@ pub(crate) fn fill_kind_shown(fill: &Fill) -> usize {
 /// The fill types of the type row, in order: none, uniform, gradient,
 /// two-colour pattern, vector pattern, bitmap pattern, texture, mesh,
 /// procedural.
-const FILL_KINDS: [(usize, &str); 9] = [
+pub(crate) const FILL_KINDS: [(usize, &str); 9] = [
     (0, "docker.fill_none"),
     (1, "docker.fill_uniform"),
     (2, "docker.fill_fountain"),
@@ -5386,6 +5408,41 @@ fn outline_editor_mixed(
                     touched.push(StrokeField::Dash);
                     changed = true;
                 }
+            }
+        });
+        // The fuller set of line styles, drawn (#3881), on a line of its
+        // own under the five.
+        ui.horizontal(|ui| {
+            prop_label(ui, "docker.more_dashes");
+            let mixed = mix.has(StrokeField::Dash);
+            let more = &crate::ui::propbar::DASHES[7..];
+            let current = (!mixed && more.contains(&s.dash.as_slice())).then(|| s.dash.clone());
+            let r = crate::ui::keynav::ComboBox::from_id_salt("docker_more_dashes")
+                .selected_text(String::new())
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    let mut picked = None;
+                    for d in more {
+                        if crate::ui::propbar::dash_item(ui, current.as_deref() == Some(*d), d) {
+                            picked = Some(d.to_vec());
+                        }
+                    }
+                    picked
+                });
+            if let Some(d) = &current {
+                crate::ui::line_style::paint_dash(
+                    ui.painter(),
+                    r.response.rect.shrink2(egui::vec2(6.0, 0.0)).with_max_x(r.response.rect.right() - 18.0),
+                    d,
+                );
+            }
+            r.response.rich_tip(tr("docker.more_dashes_tip"));
+            if let Some(d) = r.inner.flatten() {
+                if s.set_dash(&d) {
+                    touched.push(StrokeField::Cap);
+                }
+                touched.push(StrokeField::Dash);
+                changed = true;
             }
         });
         if !lib.dashes.is_empty() {
@@ -8121,6 +8178,52 @@ pub(crate) mod tests {
         assert_eq!((base, extras), (2, [1, 3, 4]));
         paint_order_step(None, &mut extras, 0, true);
         assert_eq!(extras, [1, 3, 4]);
+    }
+
+    /// #4982: Properties > Effects lists the stackable effects of the
+    /// Effects docker only when its box is ticked; off by default.
+    #[test]
+    fn properties_effects_list_the_stackable_effects_when_asked() {
+        assert!(!crate::settings::Settings::default().props_layer_effects);
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        let shown = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 2000.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| props_layer_effects(app, ui));
+            out.textures_delta.clear();
+            fn walk(s: &egui::Shape, texts: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+            texts
+        };
+        let title = tr("layer_fx.title");
+        let blur = tr(crate::ui::layer_effects::Kind::GaussianBlur.key());
+        let off = shown(&mut app);
+        assert!(off.contains(&tr("docker.props_layer_effects")), "{off:?}");
+        assert!(!off.contains(&title), "off: no list");
+        app.settings.props_layer_effects = true;
+        let on = shown(&mut app);
+        assert!(on.contains(&title) && on.contains(&blur), "{on:?}");
     }
 
     /// The Properties sections come open; a button or a header closes and

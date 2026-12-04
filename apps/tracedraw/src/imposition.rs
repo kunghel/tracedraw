@@ -51,8 +51,8 @@ impl Layout {
 pub const MAX_GRID: u32 = 32;
 
 /// The pages-per-sheet counts the Print dialog offers at once (#4735):
-/// 2 up to 108 up.
-pub const UP_PRESETS: [u32; 7] = [2, 4, 8, 16, 32, 64, 108];
+/// 2 up to 128 up, each twice the one before (#5048: the last was 108).
+pub const UP_PRESETS: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 
 /// The grid of `n` cells (columns, rows) that holds pages of `page` size
 /// largest on a sheet of `sheet` (a fitted sheet: the squarest whole),
@@ -1154,6 +1154,10 @@ fn rect_shape(r: Rect, color: Color) -> Shape {
     )
 }
 
+/// The shortest crop mark drawn in a gap between pages, mm: a narrower
+/// gap keeps the marks outside the pages alone.
+const MIN_BETWEEN_MARK: f64 = 1.0;
+
 /// Crop marks: at every cut line, short lines in the margin outside the
 /// pages (so they never fall on a neighbouring page).
 pub fn crop_marks(cells: &[Cell], bleed: f64) -> BezPath {
@@ -1162,7 +1166,8 @@ pub fn crop_marks(cells: &[Cell], bleed: f64) -> BezPath {
 
 /// Crop marks drawn as `style` says: outside the pages, and with
 /// `between` also at each page's corners in the gaps between the pages,
-/// wherever a mark stays clear of every other page and its bleed.
+/// wherever a mark stays clear of every other page and its bleed (cut
+/// short where the gap is narrower than the mark).
 pub fn crop_marks_styled(cells: &[Cell], bleed: f64, style: CropStyle) -> BezPath {
     let style = style.clamped();
     let mut p = BezPath::new();
@@ -1210,10 +1215,31 @@ pub fn crop_marks_styled(cells: &[Cell], bleed: f64, style: CropStyle) -> BezPat
                     || q.y < all.y0 - 1e-6
                     || q.y > all.y1 + 1e-6
             };
-            if !outside(a) && !outside(b) && clear(a, b, own) {
-                p.move_to(a);
-                p.line_to(b);
+            if outside(a) || outside(b) || !clear(a, a, own) {
+                return;
             }
+            // A gap narrower than the whole mark takes a shorter one, as
+            // long as there is room left before the next page's bleed:
+            // pages repeated a few mm apart showed no marks between them
+            // (#5082).
+            let mut end = b;
+            if !clear(a, b, own) {
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..30 {
+                    let mid = (lo + hi) / 2.0;
+                    if clear(a, a.lerp(b, mid), own) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                end = a.lerp(b, lo);
+                if (end - a).hypot() < MIN_BETWEEN_MARK - 1e-9 {
+                    return;
+                }
+            }
+            p.move_to(a);
+            p.line_to(end);
         };
         for (i, r) in trims.iter().enumerate() {
             for (x, sx) in [(r.x0, -1.0), (r.x1, 1.0)] {
@@ -1674,11 +1700,7 @@ pub fn tile_sheets(doc: &Document, t: &Tiling) -> Document {
     let mut ids = out.ids().clone();
     for (n, sheet) in doc.pages.iter().enumerate() {
         let (nx, ny) = t.count(sheet.size);
-        // The grid's extent over the sheet, centred on it.
-        let gw = nx as f64 * step_x + o;
-        let gh = ny as f64 * step_y + o;
-        let left = (sheet.size.width - gw) / 2.0;
-        let top = sheet.size.height + (gh - sheet.size.height) / 2.0;
+        let (left, top) = tile_origin(t, sheet.size);
         let contents: Vec<Shape> = sheet
             .layers
             .iter()
@@ -1732,6 +1754,38 @@ pub fn tile_sheets(doc: &Document, t: &Tiling) -> Document {
         }
     }
     out.set_ids(ids);
+    out
+}
+
+/// The top left corner of the tiles' grid over a sheet of `size`, the
+/// grid centred on the sheet.
+fn tile_origin(t: &Tiling, size: Size) -> (f64, f64) {
+    let area = t.area();
+    let o = t.overlap_for(area);
+    let (nx, ny) = t.count(size);
+    let gw = nx as f64 * (area.width() - o) + o;
+    let gh = ny as f64 * (area.height() - o) + o;
+    ((size.width - gw) / 2.0, size.height + (gh - size.height) / 2.0)
+}
+
+/// The part of a sheet of `size` each tile prints, with its name, left
+/// to right and top to bottom, as `tile_sheets` cuts them (#4562).
+pub fn tile_parts(t: &Tiling, size: Size) -> Vec<(Rect, String)> {
+    let area = t.area();
+    let o = t.overlap_for(area);
+    let (nx, ny) = t.count(size);
+    let (left, top) = tile_origin(t, size);
+    let mut out = Vec::with_capacity(nx * ny);
+    for row in 0..ny {
+        for col in 0..nx {
+            let x0 = left + col as f64 * (area.width() - o);
+            let y1 = top - row as f64 * (area.height() - o);
+            out.push((
+                Rect::new(x0, y1 - area.height(), x0 + area.width(), y1),
+                tile_name(row, col),
+            ));
+        }
+    }
     out
 }
 
@@ -2655,6 +2709,27 @@ mod tests {
         // A gap too narrow for them keeps the outer marks alone.
         let narrow = plan(&[card], &o(2.0));
         assert_eq!(seg(&crop_marks_styled(&narrow[0].cells, 0.0, style)), 20);
+        // #5082: a gap with room for part of a mark takes it cut short,
+        // clear of the next page: 5 mm less the 3 mm offset leaves 2 mm.
+        let close = plan(&[card], &o(5.0));
+        let marks = crop_marks_styled(&close[0].cells, 0.0, style);
+        assert_eq!(seg(&marks), 20 + 28);
+        let els = marks.elements();
+        let mut short = 0;
+        for pair in els.chunks(2) {
+            if let [
+                tracedraw_core::geometry::PathEl::MoveTo(a),
+                tracedraw_core::geometry::PathEl::LineTo(b),
+            ] = pair
+            {
+                let l = (*b - *a).hypot();
+                if l < 8.0 - 1e-6 {
+                    assert!((l - 2.0).abs() < 1e-3, "{l}");
+                    short += 1;
+                }
+            }
+        }
+        assert_eq!(short, 28);
         // The sheet's marks take the width; a style out of range is
         // brought back where the marks fit.
         let opts = Options {
@@ -3183,6 +3258,12 @@ mod tests {
         )));
         assert_eq!(tile_name(25, 0), "Z1");
         assert_eq!(tile_name(26, 9), "AA10");
+        // The parts shown on the page in the drawing window are the ones
+        // printed (#4562).
+        let parts = tile_parts(&t, Size::new(400.0, 300.0));
+        assert_eq!(parts.len(), 6);
+        assert_eq!((parts[0].0, parts[0].1.as_str()), (a1, "A1"));
+        assert_eq!((parts[1].0, parts[3].0, parts[5].1.as_str()), (a2, b1, "B3"));
     }
 
     /// #4515: a booklet bound at the top puts a spread's pages one above
@@ -3292,6 +3373,8 @@ mod tests {
         let a0 = Size::new(841.0, 1189.0);
         let a7 = Size::new(74.0, 105.0);
         assert_eq!(grid_for_count(108, a7, Some(a0), 0.0), (12, 9));
+        // The presets double up to 128 (#5048).
+        assert_eq!(UP_PRESETS, [2, 4, 8, 16, 32, 64, 128]);
         for n in UP_PRESETS {
             let (c, r) = grid_for_count(n, a7, Some(a0), 0.0);
             assert_eq!(c * r, n, "{n}");

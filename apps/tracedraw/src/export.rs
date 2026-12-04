@@ -42,6 +42,34 @@ pub(crate) fn selection_document(app: &App) -> (Document, Rect) {
     (doc, bounds)
 }
 
+/// A document of one page holding `shapes` (page coordinates of
+/// `source`), the page sized to what they cover, outlines included: what
+/// a macro's export of the selection writes (#5134).
+pub(crate) fn shapes_document(source: &Document, shapes: Vec<Shape>) -> Document {
+    let bounds = shapes
+        .iter()
+        .map(|shape| {
+            let reach = outline_reach_within(shape, shape.transform);
+            shape.bounds().inflate(reach, reach)
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.1, 0.1));
+    let mut doc = selection_export_base(source, bounds);
+    doc.fonts = source.fonts.clone();
+    doc.metadata.fill_open_curves = source.metadata.fill_open_curves;
+    if let Some(layer) = doc
+        .pages
+        .first_mut()
+        .and_then(|page| page.layers.first_mut())
+    {
+        layer.shapes = shapes
+            .into_iter()
+            .map(|shape| move_to_crop_origin(shape, bounds))
+            .collect();
+    }
+    doc
+}
+
 /// A temporary document with each object cropped onto its own page.
 pub(crate) fn object_pages_document(app: &App, shapes: Vec<Shape>) -> Document {
     let mut doc = selection_export_base(app.doc(), app.page_rect());
@@ -817,9 +845,20 @@ const STREAMED_PIXELS: u64 = 1 << 26;
 /// (64 MB of RGBA).
 const STRIP_PIXELS: u64 = 1 << 24;
 
+/// When a picture of format `ext` whose longest side is `side` pixels at
+/// `dpi` is too large for the format, the highest resolution (whole dpi)
+/// at which it fits; `None` when it fits (#3039, #3803).
+pub(crate) fn most_dpi_for(ext: &str, side: u32, dpi: f64) -> Option<f64> {
+    let cap = max_side(ext);
+    if side <= cap || !(dpi.is_finite() && dpi > 0.0) {
+        return None;
+    }
+    Some((dpi * f64::from(cap) / f64::from(side)).floor().max(1.0))
+}
+
 /// The longest side, in pixels, a picture of format `ext` can have: JPEG
 /// and GIF store their sides in 16 bits, WebP in 14.
-fn max_side(ext: &str) -> u32 {
+pub(crate) fn max_side(ext: &str) -> u32 {
     match ext {
         "jpg" | "gif" => 65_535,
         "webp" => 16_383,
@@ -977,40 +1016,50 @@ fn streamed_picture(
     Ok(file.into_inner())
 }
 
-/// The output intent's profile for a PDF/X file: the CMYK profile picked
-/// under Colour Management, when there is one and it can be read.
+/// The output intent's profile for a PDF/X file: the drawing's own CMYK
+/// profile when it carries one, else the one picked under Colour
+/// Management when the file is made for it; none when the drawing names
+/// another press, whose registered name then stands alone (#3829).
 pub(crate) fn pdfx_profile(app: &App, standard: tracedraw_io::pdf::PdfStandard) -> Option<Vec<u8>> {
     if standard == tracedraw_io::pdf::PdfStandard::None {
         return None;
     }
-    let p = app.settings.color.cmyk_profile_path.trim().to_string();
-    (!p.is_empty())
+    if let Some(p) = app.doc().cmyk_profile.as_ref() {
+        return Some(p.data.to_vec());
+    }
+    let c = &app.settings.color;
+    let p = c.cmyk_profile_path.trim().to_string();
+    (!p.is_empty() && drawing_output_condition(app) == c.cmyk_profile.trim())
         .then(|| crate::files::read(&p).ok())
         .flatten()
 }
 
+/// The name of the built-in CMYK conversion, which stands for no press.
+const GENERIC_CMYK: &str = "Generic CMYK (open)";
+
 /// The printing condition a PDF/X file is made for when none is typed
-/// (#3829): the CMYK profile embedded as its output intent, the one
-/// picked under Colour Management, else the drawing's own CMYK profile,
-/// the one its CMYK colours were chosen in (File > New's colour settings,
-/// or the profile a `.cdr` carries). It was "FOGRA39" whatever the
-/// drawing's profile.
+/// (#3829): the drawing's own CMYK profile, the one its CMYK colours
+/// were chosen in (the profile a `.cdr` carries or that Colour
+/// Management assigned, else File > New's colour settings), else the one
+/// picked under Colour Management. It was "FOGRA39" whatever the
+/// drawing's profile, and then the profile picked under Colour
+/// Management even for a drawing made for another press.
 pub(crate) fn drawing_output_condition(app: &App) -> String {
     let c = &app.settings.color;
     let picked = c.cmyk_profile.trim();
-    if !c.cmyk_profile_path.trim().is_empty() && !picked.is_empty() {
-        return picked.to_string();
-    }
     let doc = app.doc();
-    [
-        doc.cmyk_profile.as_ref().map(|p| p.name.trim()).unwrap_or(""),
-        doc.metadata.cmyk_profile.trim(),
-        picked,
-    ]
-    .into_iter()
-    .find(|n| !n.is_empty())
-    .unwrap_or("")
-    .to_string()
+    let carried = doc.cmyk_profile.as_ref().map(|p| p.name.trim()).unwrap_or("");
+    let named = doc.metadata.cmyk_profile.trim();
+    let named = if named == GENERIC_CMYK && !picked.is_empty() {
+        ""
+    } else {
+        named
+    };
+    [carried, named, picked]
+        .into_iter()
+        .find(|n| !n.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The output condition typed, else the one the drawing stands for
@@ -4804,6 +4853,28 @@ mod tests {
         assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"));
         assert!(text.contains("/OutputCondition (U.S. Web Coated \\(SWOP\\) v2)"));
         assert!(!text.contains("FOGRA39"));
+        // A CMYK profile picked under Colour Management for every
+        // drawing does not take the place of this drawing's own press,
+        // nor go in as its output intent (#3829, again in 0.51).
+        let icc = std::env::temp_dir().join("td-3829-fogra39.icc");
+        std::fs::write(&icc, b"not read for the condition").expect("icc");
+        app.settings.color.cmyk_profile = "Coated FOGRA39 (ISO 12647-2:2004)".into();
+        app.settings.color.cmyk_profile_path = icc.display().to_string();
+        assert_eq!(drawing_output_condition(&app), "U.S. Web Coated (SWOP) v2");
+        assert!(pdfx_profile(&app, tracedraw_io::pdf::PdfStandard::X1a).is_none());
+        let text = pdf(&app, &st);
+        assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"));
+        assert!(!text.contains("FOGRA39"));
+        // A drawing with the built-in conversion is made for the picked one.
+        let plain = crate::new_document::NewDocSettings::default();
+        app.engine.replace(plain.build("Plain".into()));
+        assert_eq!(
+            drawing_output_condition(&app),
+            "Coated FOGRA39 (ISO 12647-2:2004)"
+        );
+        assert!(pdfx_profile(&app, tracedraw_io::pdf::PdfStandard::X1a).is_some());
+        app.settings.color.cmyk_profile_path.clear();
+        app.engine.replace(settings.build("Press".into()));
         let typed = ExportState {
             output_condition: "FOGRA51".into(),
             ..st
@@ -6055,6 +6126,12 @@ mod tests {
             }
         }
         assert!(too_large(1, 2).contains("PNG or TIFF"));
+        // The dialog says the highest resolution a format holds (#3039):
+        // a 180 ft banner (2160 in) as JPEG fits up to 30 dpi.
+        assert_eq!(most_dpi_for("jpg", 108_000, 50.0), Some(30.0));
+        assert_eq!(most_dpi_for("jpg", 64_800, 30.0), None);
+        assert_eq!(most_dpi_for("png", 155_520, 72.0), None);
+        assert_eq!(most_dpi_for("webp", 20_000, 100.0), Some(81.0));
     }
 
     /// A bitmap export records the resolution of the dialog, and the

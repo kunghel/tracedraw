@@ -4139,6 +4139,16 @@ fn node_keys_in_the_shape_tool() {
         Modifiers::COMMAND,
     );
     assert_eq!(app.tool, Tool::Pick);
+    // Again on the Pick tool: back to the tool before it (D#5059).
+    let before = app.previous_tool;
+    assert_ne!(before, Tool::Pick);
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Space, Modifiers::COMMAND)],
+        Modifiers::COMMAND,
+    );
+    assert_eq!(app.tool, before);
 }
 
 #[test]
@@ -10849,6 +10859,23 @@ fn a_paste_while_editing_a_clip_frame_lands_inside_the_frame() {
         }
         other => panic!("not a clip frame: {other:?}"),
     }
+    // Options > Clip Frames > Auto-center Never: a paste while editing
+    // stays where it was copied (#5058).
+    app.settings.clip_frame.auto_center = crate::settings::AutoCenter::Never;
+    app.select(vec![far]);
+    app.copy();
+    app.select(vec![frame_id]);
+    app.edit_clip_frame();
+    for _ in 0..2 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    app.paste();
+    let kept = app.selection[0];
+    assert!(
+        close(bounds(&app, kept).x0, 100.0) && close(bounds(&app, kept).y0, 100.0),
+        "where it was copied: {:?}",
+        bounds(&app, kept)
+    );
 }
 
 /// Finish on the symmetry bar ends the editing: the bar and the mirror
@@ -23954,6 +23981,141 @@ fn live_area_fill_groups_loose_lines_round_the_click() {
     assert!(app.doc().find_shape(ids[0]).is_some_and(|s| s.effects.is_empty()));
 }
 
+/// Lines for the live Area Fill tests: a square of 30 with a line down
+/// its middle-left, at x = 110.
+fn live_square_lines(app: &mut App) -> Vec<ShapeId> {
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to(a);
+        p.line_to(b);
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        }
+    };
+    let mut ids = Vec::new();
+    for (a, b) in [
+        ((100.0, 100.0), (130.0, 100.0)),
+        ((130.0, 100.0), (130.0, 130.0)),
+        ((130.0, 130.0), (100.0, 130.0)),
+        ((100.0, 130.0), (100.0, 100.0)),
+        ((110.0, 95.0), (110.0, 135.0)),
+    ] {
+        ids.push(app.new_shape(line(a, b)).expect("line"));
+    }
+    app.select(Vec::new());
+    ids
+}
+
+fn live_fills(app: &App, group: ShapeId) -> usize {
+    app.doc()
+        .find_shape(group)
+        .and_then(|s| {
+            s.effects.iter().find_map(|e| match e {
+                tracedraw_core::live::Effect::LivePaint { fills, .. } => Some(fills.len()),
+                _ => None,
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// #5067: after the first live fill, a click in the next area out (the
+/// square's far side was left out of the group) is a live fill too: the
+/// line joins the group, and the line widths still bound the area.
+#[test]
+fn second_live_area_fill_takes_in_the_lines_beside_the_group() {
+    let (ctx, mut app, _) = setup();
+    let ids = live_square_lines(&mut app);
+    for id in &ids {
+        app.select(vec![*id]);
+        app.apply_outline_width(4.0);
+    }
+    app.select(Vec::new());
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    app.area_fill_color = tracedraw_core::Color::rgb8(255, 0, 0);
+    click_page(&ctx, &mut app, Point::new(105.0, 115.0));
+    let [group] = app.selection[..] else {
+        panic!("one group selected: {:?}", app.selection);
+    };
+    let count = shape_count(&app);
+    click_page(&ctx, &mut app, Point::new(120.0, 115.0));
+    assert_eq!(app.selection, vec![group]);
+    assert_eq!(shape_count(&app), count - 1, "the far side joined the group");
+    assert_eq!(live_fills(&app, group), 2);
+    let g = app.doc().find_shape(group).expect("group").clone();
+    let cells = tracedraw_core::live::evaluate(&g).below;
+    assert_eq!(cells.len(), 2);
+    let b = tracedraw_core::geometry::Shape::bounding_box(&cells[1].page_path());
+    // The 4-wide lines: the area stops 2 in from each middle line.
+    assert!((b.x1 - 128.0).abs() < 0.1 && (b.x0 - 112.0).abs() < 0.1, "{b:?}");
+    // One undo takes back the fill with the joining.
+    app.undo();
+    assert_eq!(shape_count(&app), count);
+    assert_eq!(live_fills(&app, group), 1);
+}
+
+/// #5070: with another layer active, a live fill on lines of the layer
+/// below is still live (it stays with its lines).
+#[test]
+fn live_area_fill_works_on_lines_of_another_layer() {
+    let (ctx, mut app, _) = setup();
+    let ids = live_square_lines(&mut app);
+    let page = app.page;
+    app.run(tracedraw_core::Command::AddLayer {
+        page,
+        name: "Fills".into(),
+    });
+    let top = app.page_layers().last().map(|l| l.id).expect("layer");
+    app.picked_layer = Some(top);
+    assert_eq!(app.active_layer(), Some(top));
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(105.0, 115.0));
+    let [group] = app.selection[..] else {
+        panic!("one group selected: {:?}", app.selection);
+    };
+    assert_eq!(live_fills(&app, group), 1);
+    let g = app.doc().find_shape(group).expect("group");
+    let ShapeKind::Group { children } = &g.kind else {
+        panic!("not a group");
+    };
+    assert!(children.iter().any(|c| c.id == ids[0]));
+}
+
+/// #5068: Fill All Areas with Live on fills every area live, as fills
+/// of the lines' group, and a plain click with the Pick tool on one of
+/// them selects the group (#5064).
+#[test]
+fn fill_all_areas_live_and_a_click_picks_the_fill() {
+    let (ctx, mut app, _) = setup();
+    let ids = live_square_lines(&mut app);
+    app.select(ids);
+    let count = shape_count(&app);
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_mode = 1;
+    assert_eq!(app.area_fill_all(), 2);
+    let [group] = app.selection[..] else {
+        panic!("one group selected: {:?}", app.selection);
+    };
+    assert_eq!(live_fills(&app, group), 2);
+    // No objects made: the five lines became one group.
+    assert_eq!(shape_count(&app), count - 4);
+    app.set_tool(Tool::Pick);
+    app.select(Vec::new());
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    click_page(&ctx, &mut app, Point::new(120.0, 115.0));
+    assert_eq!(app.selection, vec![group]);
+    assert!(app.chosen_live_fill().is_some());
+    // Away from every fill and object: nothing.
+    click_page(&ctx, &mut app, Point::new(300.0, 300.0));
+    assert!(app.selection.is_empty());
+}
+
 /// The Shape tool reads Ctrl while a node is dragged, not only at the
 /// press, and on every kind of node: Ctrl held only after the press snaps
 /// an ellipse's arc to the constrain angle (#1340, #1325) and keeps a
@@ -24679,6 +24841,51 @@ fn the_transparency_tool_drags_on_the_selection_and_ctrl_constrains() {
     }
     assert_eq!(app.selection, vec![back, front]);
     assert_eq!(app.engine.undo_label(), Some("Transparency"));
+}
+
+/// With Options > Display > the one Transparency tool on, the tool does
+/// both ways: a click on an object without transparency makes it evenly
+/// transparent, one with a mask keeps it, and a drag lays a gradient
+/// even in the Uniform way. Off (the default), a click leaves it (#4809).
+#[test]
+fn the_one_transparency_tool_clicks_uniform_and_drags_a_gradient() {
+    let (ctx, mut app, id) = setup();
+    app.set_tool(Tool::Transparency);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let at = |app: &App, x: f64, y: f64| app.view.to_screen(Point::new(x, y));
+    let click = |ctx: &egui::Context, app: &mut App, p: Pos2| {
+        frame(ctx, app, vec![Event::PointerMoved(p)], Modifiers::NONE);
+        frame(ctx, app, vec![button(p, true, PointerButton::Primary, Modifiers::NONE)], Modifiers::NONE);
+        frame(ctx, app, vec![button(p, false, PointerButton::Primary, Modifiers::NONE)], Modifiers::NONE);
+        frame(ctx, app, Vec::new(), Modifiers::NONE);
+    };
+    // Off: a click on the object lays nothing.
+    let p = at(&app, 30.0, 25.0);
+    click(&ctx, &mut app, p);
+    assert!(!app.has_transparency(id), "off by default");
+
+    app.settings.one_transparency_tool = true;
+    app.transparency_default.amount = 40.0;
+    // Wait out the double click time between the clicks.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    click(&ctx, &mut app, p);
+    let t = app.selection_transparency();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].kind, 1, "uniform");
+    assert!((t[0].amount - 40.0).abs() < 1e-9, "{}", t[0].amount);
+
+    // A drag lays a gradient, in the Uniform way too.
+    app.set_transparency_way(true);
+    let (a, b) = (at(&app, 20.0, 25.0), at(&app, 50.0, 25.0));
+    drag(&ctx, &mut app, a, b, Modifiers::NONE, Vec::new());
+    assert!(mask_line(&app, id).is_some(), "a gradient");
+
+    // In the Gradient way a click keeps the mask the object has.
+    app.set_transparency_way(false);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let q = at(&app, 30.0, 35.0);
+    click(&ctx, &mut app, q);
+    assert!(mask_line(&app, id).is_some(), "the gradient stays");
 }
 
 /// Ctrl keeps an Interactive Fill drag to the constrain angle, as its
@@ -31172,6 +31379,69 @@ fn pen_pressure_reaches_painterly_sketch_brushes_and_eraser() {
     assert!(light > 0.0 && light < even * 0.6, "{light} vs {even}");
 }
 
+/// #5084: a press on the handle of the node beside the chosen one
+/// chooses that node: after dragging the handle, the arrow keys move
+/// that node, not the one chosen before; a click on it chooses the node
+/// with the handle.
+#[test]
+fn a_neighbours_handle_chooses_its_node() {
+    use tracedraw_core::geometry::BezPath;
+    let (ctx, mut app, _) = setup();
+    let mut p = BezPath::new();
+    p.move_to((20.0, 20.0));
+    p.curve_to((30.0, 40.0), (50.0, 40.0), (60.0, 20.0));
+    p.curve_to((70.0, 0.0), (90.0, 0.0), (100.0, 20.0));
+    let curve = app
+        .new_shape(ShapeKind::Path {
+            path: p,
+            closed: false,
+        })
+        .expect("curve");
+    app.select(vec![curve]);
+    app.set_tool(Tool::Shape);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let node1 = |app: &App| match &app.doc().find_shape(curve).expect("curve").kind {
+        ShapeKind::Path { path, .. } => match path.elements()[1] {
+            tracedraw_core::geometry::PathEl::CurveTo(_, _, q) => q,
+            e => panic!("{e:?}"),
+        },
+        k => panic!("{k:?}"),
+    };
+    let first = app.view.to_screen(Point::new(20.0, 20.0));
+    click_at(&ctx, &mut app, first, Modifiers::NONE);
+    assert_eq!(app.node_selection, vec![(curve, 0)]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    // The incoming handle of the middle node, at (50, 40).
+    let from = app.view.to_screen(Point::new(50.0, 40.0));
+    assert_eq!(app.ctrl_handle_at(Point::new(50.0, 40.0)).map(|k| k.1), Some(1));
+    drag(
+        &ctx,
+        &mut app,
+        from,
+        from + egui::vec2(0.0, 30.0),
+        Modifiers::NONE,
+        Vec::new(),
+    );
+    assert_eq!(app.node_selection, vec![(curve, 1)], "the handle's node is chosen");
+    let before = node1(&app);
+    frame(&ctx, &mut app, vec![key(egui::Key::ArrowRight, Modifiers::NONE)], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![key_up(egui::Key::ArrowRight, Modifiers::NONE)], Modifiers::NONE);
+    assert!(
+        (node1(&app).x - (before.x + app.nudge_mm)).abs() < 1e-6,
+        "the middle node moved: {:?}",
+        node1(&app)
+    );
+    // A click on the first node's handle, seen beside the middle node:
+    // the first node is chosen with it.
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let h = app.view.to_screen(Point::new(30.0, 40.0));
+    click_at(&ctx, &mut app, h, Modifiers::NONE);
+    assert_eq!(app.node_selection, vec![(curve, 0)]);
+    assert!(app.chosen_handle().is_some());
+}
+
 /// #2819: a click on a node's control handle with the Shape tool
 /// chooses the handle, and the arrow keys then move that handle, not
 /// the node (each press one undo step). A click elsewhere lets go of it
@@ -33375,4 +33645,113 @@ fn a_hole_in_a_filled_curve_picks_the_object_below() {
         rule: tracedraw_core::shaping::FillRule::NonZero,
     });
     assert_eq!(app.hit_test(Point::new(50.0, 50.0)), Some(ring));
+}
+
+/// #3798: while a text is typed on the drawing, a right click on its
+/// selected letters keeps them selected, and the menu is the text's own
+/// (Cut, Copy, Paste), not the object's Properties.
+#[test]
+fn a_right_click_on_typed_text_keeps_its_selection() {
+    let (ctx, mut app, _rect) = setup();
+    tracedraw_text::install();
+    app.tool = Tool::Text;
+    app.start_text(Point::new(20.0, 100.0), None);
+    app.text_insert("hello world");
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    if let Some(te) = app.text_edit.as_mut() {
+        te.anchor = 0;
+        te.caret = 5;
+    }
+    let id = app.text_edit.as_ref().expect("editing").shape;
+    let b = app.doc().find_shape(id).expect("text").bounds();
+    let at = app.view.to_screen(Point::new(b.x0 + b.width() * 0.2, (b.y0 + b.y1) / 2.0));
+    let none = Modifiers::NONE;
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at)], none);
+    frame(&ctx, &mut app, vec![button(at, true, PointerButton::Secondary, none)], none);
+    frame(&ctx, &mut app, vec![button(at, false, PointerButton::Secondary, none)], none);
+    frame(&ctx, &mut app, Vec::new(), none);
+    assert!(app.text_edit.is_some(), "the typing goes on");
+    assert!(app.text_selection_active(), "the letters stay selected");
+    assert!(app.context_menu.is_some(), "the menu opens");
+    assert!(app.editing_text(), "the text's own menu");
+}
+
+/// D#5149: two objects selected by a box drag and C pressed in the same
+/// frame as the release: the key waits for the selection the release
+/// makes, so the two line up on the last one instead of the first
+/// going to the page's centre on its own.
+#[test]
+fn an_align_key_right_after_a_selecting_release_aligns_the_new_selection() {
+    let (ctx, mut app, a) = setup();
+    let b = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(110.0, 60.0, 150.0, 90.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.select(vec![a]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let centre_x = |app: &App, id: ShapeId| {
+        app.doc().find_shape(id).expect("shape").bounds().center().x
+    };
+    let (ax, bx) = (centre_x(&app, a), centre_x(&app, b));
+    // A box round both, from an empty place.
+    let from = app.view.to_screen(Point::new(0.0, 120.0));
+    let to = app.view.to_screen(Point::new(170.0, 0.0));
+    frame(&ctx, &mut app, vec![Event::PointerMoved(from)], Modifiers::NONE);
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(from, true, PointerButton::Primary, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    for k in 1..=4 {
+        let at = from + (to - from) * (k as f32 / 4.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+    }
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            button(to, false, PointerButton::Primary, Modifiers::NONE),
+            key(egui::Key::C, Modifiers::NONE),
+            key_up(egui::Key::C, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(app.selection.len(), 2, "both selected");
+    let (na, nb) = (centre_x(&app, a), centre_x(&app, b));
+    assert!((na - nb).abs() < 1e-6, "lined up: {na} {nb}");
+    let page_x = app.page_rect().center().x;
+    // On one of the two objects' old centres, not the page's.
+    assert!(
+        (na - ax).abs() < 1e-6 || (na - bx).abs() < 1e-6,
+        "{na} not {ax} or {bx} (page {page_x})"
+    );
+}
+
+/// #5031: deleting every node of a curve deletes the curve, rather than
+/// leaving an empty curve of no nodes at the origin; one undo brings it
+/// back.
+#[test]
+fn deleting_every_node_deletes_the_curve() {
+    let (ctx, mut app, id) = setup();
+    app.convert_to_curves();
+    app.set_tool(Tool::Shape);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let all: Vec<usize> = match app.doc().find_shape(id).map(|s| s.kind.clone()) {
+        Some(ShapeKind::Path { path, .. }) => {
+            tracedraw_core::nodes::node_points(&path).map(|(i, _)| i).collect()
+        }
+        other => panic!("not a curve: {other:?}"),
+    };
+    app.node_selection = all.into_iter().map(|i| (id, i)).collect();
+    app.delete_selected_nodes();
+    assert!(app.doc().find_shape(id).is_none(), "the curve is gone");
+    assert!(app.selection.is_empty());
+    app.undo();
+    assert!(app.doc().find_shape(id).is_some(), "back with one undo");
 }

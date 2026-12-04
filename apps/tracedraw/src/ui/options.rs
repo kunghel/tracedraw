@@ -1308,6 +1308,11 @@ fn general_page(app: &mut App, ui: &mut Ui) {
             )
             .rich_tip_always(crate::ui::tips::keyed("options.recent_documents"));
         });
+        ui.checkbox(
+            &mut app.settings.drag_number_boxes,
+            tr("options.drag_number_boxes"),
+        )
+        .rich_tip(crate::ui::tips::keyed("options.drag_number_boxes"));
         ui.checkbox(&mut app.settings.tracecut.show, tr("options.show_tracecut"))
             .rich_tip(crate::ui::tips::keyed("options.show_tracecut"));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1487,6 +1492,35 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.node_tracking_tip",
             ));
         ui.checkbox(
+            &mut app.settings.crop_handle_arrows,
+            tr("options.crop_handle_arrows"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.crop_handle_arrows",
+            "options.crop_handle_arrows_tip",
+        ));
+        ui.checkbox(
+            &mut app.settings.builder_minus_cursor,
+            tr("options.builder_minus_cursor"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.builder_minus_cursor",
+            "options.builder_minus_cursor_tip",
+        ));
+        ui.checkbox(
+            &mut app.settings.one_transparency_tool,
+            tr("options.one_transparency_tool"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.one_transparency_tool",
+            "options.one_transparency_tool_tip",
+        ));
+        ui.checkbox(&mut app.settings.live_draw_size, tr("options.live_draw_size"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.live_draw_size",
+                "options.live_draw_size_tip",
+            ));
+        ui.checkbox(
             &mut app.settings.live_transform_preview,
             tr("options.live_transform_preview"),
         )
@@ -1513,6 +1547,14 @@ fn display_page(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "options.clip_contents_outline",
             "options.clip_contents_outline_tip",
+        ));
+        ui.checkbox(
+            &mut app.settings.clip_frame_outline,
+            tr("options.clip_frame_outline"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.clip_frame_outline",
+            "options.clip_frame_outline_tip",
         ));
         ui.checkbox(&mut app.settings.auto_pan, tr("options.auto_pan"))
             .rich_tip(crate::ui::tips::pair(
@@ -1772,6 +1814,15 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
             },
         );
 
+        ui.end_row();
+        // Trim: the object picked last cuts the ones picked before it
+        // (#3898).
+        ui.label("");
+        ui.checkbox(&mut app.settings.trim_last_cuts, tr("options.trim_last_cuts"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.trim_last_cuts",
+                "options.trim_last_cuts_tip",
+            ));
         ui.end_row();
     });
     // Focus mode.
@@ -3578,6 +3629,11 @@ fn appearance_page(app: &mut App, ui: &mut Ui) {
         }
     }
     ui.label(egui::RichText::new(tr("options.ui_scale_hint")).color(Tokens::text_dim()));
+    ui.checkbox(&mut app.settings.sharp_ui, tr("options.sharp_ui"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.sharp_ui",
+            "options.sharp_ui_tip",
+        ));
     let sys = crate::system_prefs::get();
     // Greyed with the reason where the system's text size cannot be read
     // (#1412): macOS has none for programs of this kind.
@@ -3878,6 +3934,10 @@ pub struct ShortcutEditor {
     /// The list scrolls to the command picked once, next frame (a bar's
     /// button clicked while the Customization pages are open, #3890).
     pub scroll_to_selected: bool,
+    /// Keys pressed for a command that another command already has: the
+    /// command, the keys and the names of the commands that have them,
+    /// waiting for Assign Anyway or Cancel (#4974).
+    pub pending: Option<(String, String, String)>,
 }
 
 /// A click on a bar's button (a tool of the toolbox, a toolbar's button)
@@ -3919,6 +3979,36 @@ fn user_shortcut(app: &App, id: &str) -> Option<String> {
         .iter()
         .find(|(k, _)| k == id)
         .map(|(_, v)| v.clone())
+}
+
+/// The names of the commands other than `id` that `text` runs now: the
+/// ones [`set_menu_shortcut`] would take it from (#4974).
+fn shortcut_holders(app: &App, id: &str, text: &str) -> Vec<String> {
+    use crate::shortcuts::same;
+    let mut others: Vec<String> = app
+        .settings
+        .shortcuts
+        .iter()
+        .filter(|(k, v)| k != id && same(v, text))
+        .map(|(k, _)| menu_or_tool_name(app, k))
+        .collect();
+    if !app.shortcut_editor.node_table {
+        for e in &app.shortcut_editor.entries {
+            if e.key != id && same(&e.shortcut, text) && user_shortcut(app, &e.key).is_none() {
+                others.push(command_label(e));
+            }
+        }
+        for t in crate::tools::Tool::ALL {
+            if t.id() != id
+                && user_shortcut(app, t.id()).is_none()
+                && t.shortcut().is_some_and(|s| same(s, text))
+            {
+                others.push(t.name());
+            }
+        }
+    }
+    others.dedup();
+    others
 }
 
 /// Give the command `id` (a menu command's key or a tool's id) the
@@ -4643,6 +4733,7 @@ fn command_keys(app: &mut App, ui: &mut Ui, c: &CommandItem) {
     if button.clicked() {
         app.shortcut_editor.capture = (!capturing).then(|| c.id.clone());
         app.shortcut_editor.note = None;
+        app.shortcut_editor.pending = None;
         // The keys pressed next are the shortcut, not typing or a press
         // of this button.
         ui.ctx().memory_mut(|m| m.stop_text_input());
@@ -4735,6 +4826,33 @@ fn command_keys(app: &mut App, ui: &mut Ui, c: &CommandItem) {
                 .clicked()
             {
                 app.shortcut_editor.confirm_reset_all = false;
+            }
+        });
+    }
+    // Keys another command has wait for an answer (#4974).
+    if let Some((id, keys, others)) = app.shortcut_editor.pending.clone() {
+        ui.label(
+            egui::RichText::new(trf(
+                "options.shortcut_in_use",
+                &[("keys", &keys), ("others", &others)],
+            ))
+            .color(Tokens::ACCENT),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .ibutton("options.assign_anyway")
+                .rich_tip(tr("options.assign_anyway_tip"))
+                .clicked()
+            {
+                app.shortcut_editor.pending = None;
+                set_menu_shortcut(app, &id, &keys);
+            }
+            if ui
+                .button(tr("dialog.cancel"))
+                .rich_tip(crate::ui::tips::keyed("dialog.cancel"))
+                .clicked()
+            {
+                app.shortcut_editor.pending = None;
             }
         });
     }
@@ -4841,7 +4959,15 @@ fn capture_keys(app: &mut App, ui: &mut Ui) {
     }
     if crate::shortcuts::allowed(mods, key) {
         let text = crate::shortcuts::format(mods, key);
-        set_menu_shortcut(app, &target, &text);
+        // Keys another command has: which one is said, and they are
+        // given only on Assign Anyway (#4974).
+        let holders = shortcut_holders(app, &target, &text);
+        if holders.is_empty() {
+            set_menu_shortcut(app, &target, &text);
+        } else {
+            app.shortcut_editor.note = None;
+            app.shortcut_editor.pending = Some((target, text, holders.join(", ")));
+        }
         app.shortcut_editor.capture = None;
     }
 }
@@ -5096,6 +5222,18 @@ fn pick_page(app: &mut App, ui: &mut Ui) {
         "options.crosshair_to_edges",
         "options.crosshair_to_edges_tip",
     ));
+    ui.add_enabled_ui(app.settings.crosshair_to_edges, |ui| {
+        ui.indent("crosshair_with_lines", |ui| {
+            ui.checkbox(
+                &mut app.settings.crosshair_with_lines,
+                tr("options.crosshair_with_lines"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.crosshair_with_lines",
+                "options.crosshair_with_lines_tip",
+            ));
+        });
+    });
     ui.checkbox(
         &mut app.settings.treat_all_filled,
         tr("options.treat_all_filled"),
@@ -5204,6 +5342,18 @@ fn zoom_pan_page(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "options.light_zoom",
             "options.light_zoom_tip",
+        ));
+    // Small print in pictures shown smaller kept legible (#4923).
+    ui.checkbox(&mut app.settings.sharpen_reduced, tr("options.sharpen_reduced"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.sharpen_reduced",
+            "options.sharpen_reduced_tip",
+        ));
+    // Tiny text as lines while the view moves (#4949).
+    ui.checkbox(&mut app.settings.tiny_text_strips, tr("options.tiny_text_strips"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.tiny_text_strips",
+            "options.tiny_text_strips_tip",
         ));
     ui.horizontal(|ui| {
         ui.label(tr("options.wheel_zoom_step"));
@@ -5966,6 +6116,29 @@ fn curves_page(app: &mut App, ui: &mut Ui) {
             "options.pen_auto_add_delete_tip",
         ));
         ui.end_row();
+        // A mitre limit of the user's for new outlines (#3907).
+        ui.label("");
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut app.settings.custom_miter_limit,
+                tr("options.custom_miter_limit"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.custom_miter_limit",
+                "options.custom_miter_limit_tip",
+            ));
+            ui.add_enabled_ui(app.settings.custom_miter_limit, |ui| {
+                ui.add_sized(
+                    [64.0, 22.0],
+                    crate::ui::field::NumField::new(&mut app.settings.new_miter_limit)
+                        .range(1.0..=179.0)
+                        .max_decimals(1)
+                        .speed(0.5),
+                );
+                ui.label(tr("options.degrees"));
+            });
+        });
+        ui.end_row();
         row_label(ui, &tr("options.pen_tablet"));
         ui.checkbox(&mut c.pen_pressure, tr("options.pen_pressure"))
             .rich_tip(crate::ui::tips::pair(
@@ -6293,7 +6466,7 @@ fn workspace_page(app: &mut App, ui: &mut Ui) {
         for ws in crate::app::Workspace::ALL {
             if ui
                 .selectable_label(
-                    app.workspace == ws,
+                    app.workspace == ws && !app.custom_workspace_on,
                     tr(&format!("menu.window.workspace_{}", ws.id())),
                 )
                 .rich_tip_with(|| {
@@ -6305,8 +6478,21 @@ fn workspace_page(app: &mut App, ui: &mut Ui) {
                 })
                 .clicked()
             {
-                app.set_workspace(ws);
+                app.pick_workspace(ws);
             }
+        }
+        if ui
+            .selectable_label(app.custom_workspace_on, tr("menu.window.workspace_custom"))
+            .rich_tip_with(|| {
+                format!(
+                    "{}\n{}",
+                    tr("menu.window.workspace_custom"),
+                    tr("options.workspace_custom_tip")
+                )
+            })
+            .clicked()
+        {
+            app.pick_custom_workspace();
         }
     });
     ui.add_space(10.0);
@@ -8200,13 +8386,21 @@ mod tests {
         );
         assert!(app.shortcut_editor.capture.is_some(), "Ctrl alone waits");
         frame(&ctx, &mut app, vec![key(Key::D, Modifiers::COMMAND)]);
-        // The new key joins the built-in one: a command may have several
-        // (#822).
         let export_keys = |app: &App| {
             crate::shortcuts::keys_for(&app.settings.shortcuts, "menu.file.export", None)
         };
-        assert_eq!(export_keys(&app), ["Ctrl+E", "Ctrl+D"]);
+        // Duplicate has the keys: it is named, and nothing changes until
+        // Assign Anyway (#4974).
+        assert!(user_shortcut(&app, "menu.file.export").is_none());
         assert!(app.shortcut_editor.capture.is_none());
+        let (id, keys, others) = app.shortcut_editor.pending.clone().expect("asked");
+        assert_eq!((id.as_str(), keys.as_str()), ("menu.file.export", "Ctrl+D"));
+        assert!(others.contains(&tr("menu.edit.duplicate")), "{others}");
+        app.shortcut_editor.pending = None;
+        set_menu_shortcut(&mut app, &id, &keys);
+        // The new key joins the built-in one: a command may have several
+        // (#822).
+        assert_eq!(export_keys(&app), ["Ctrl+E", "Ctrl+D"]);
         let note = app.shortcut_editor.note.clone().unwrap_or_default();
         assert!(note.contains(&tr("menu.edit.duplicate")), "{note}");
         // Keys that edit text or close dialogs are not shortcuts alone.
@@ -8265,9 +8459,12 @@ mod tests {
             let export_keys =
                 crate::shortcuts::keys_for(&app.settings.shortcuts, "menu.file.export", None);
             let wanted = format!("Ctrl+{}", crate::shortcuts::key_name(letter));
+            // Copy, Cut and Paste have them: they wait for Assign Anyway
+            // (#4974), with Ctrl kept.
+            let asked = app.shortcut_editor.pending.as_ref().map(|p| p.1.clone());
             assert!(
-                export_keys.contains(&wanted),
-                "{letter:?}: {export_keys:?}"
+                export_keys.contains(&wanted) || asked.as_ref() == Some(&wanted),
+                "{letter:?}: {export_keys:?} {asked:?}"
             );
         }
     }
@@ -8298,9 +8495,11 @@ mod tests {
         frame(&ctx, &mut app, vec![Event::ModifiersChanged(mods), v_up]);
         let export_keys =
             crate::shortcuts::keys_for(&app.settings.shortcuts, "menu.file.export", None);
+        let asked = app.shortcut_editor.pending.as_ref().map(|p| p.1.clone());
         assert!(
-            export_keys.contains(&"Ctrl+Shift+V".to_string()),
-            "{export_keys:?}"
+            export_keys.contains(&"Ctrl+Shift+V".to_string())
+                || asked.as_deref() == Some("Ctrl+Shift+V"),
+            "{export_keys:?} {asked:?}"
         );
     }
 

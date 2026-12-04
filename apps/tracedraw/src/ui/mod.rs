@@ -66,6 +66,8 @@ pub mod field;
 pub mod calendar;
 pub mod flare;
 pub mod impact;
+pub mod contact_sheet;
+pub mod collage;
 pub mod serials;
 pub mod fill_tool_bars;
 pub mod focus_bar;
@@ -200,11 +202,44 @@ use tracedraw_core::geometry::Point;
 /// bars and panels relative to the scaling the system gives the monitor
 /// the window is on, as other programs size themselves. 1 (100 %) is the
 /// system's size; 0 (no choice made) is 100 % too.
-pub(crate) fn apply_ui_scale(ctx: &egui::Context, size: f32) {
+///
+/// With `sharp` (Customization > Appearance > Sharp interface, D#5140)
+/// the size is rounded to a whole number of screen pixels per interface
+/// point: on a monitor the system scales by 125 % the interface is drawn
+/// one point to one pixel, so lines, icons and text fall on whole pixels
+/// instead of being smoothed across two.
+pub(crate) fn apply_ui_scale(ctx: &egui::Context, size: f32, sharp: bool) {
+    let wanted = BASE_ZOOM * interface_size(size);
+    let factor = match ctx.native_pixels_per_point() {
+        Some(native) if sharp => sharp_zoom(wanted, native) / wanted,
+        _ => 1.0,
+    };
+    SHARP_FACTOR.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let zoom = ui_zoom(size);
     if (ctx.zoom_factor() - zoom).abs() > 0.001 {
         ctx.set_zoom_factor(zoom);
     }
+    // Glyphs placed at quarter pixels look soft; on whole pixels they
+    // are as sharp as the font allows.
+    let binning = !sharp;
+    if ctx.global_style().visuals.text_options.subpixel_binning != binning {
+        ctx.all_styles_mut(|s| s.visuals.text_options.subpixel_binning = binning);
+    }
+}
+
+/// How much the sharp interface changes the chosen size (1 when it is
+/// off), so that drawings at zoom 100 % keep their real size.
+static SHARP_FACTOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// The zoom factor nearest `zoom` that gives a whole number of screen
+/// pixels per point on a monitor of `native` pixels per point: at least
+/// one, halves going to the smaller size.
+pub(crate) fn sharp_zoom(zoom: f32, native: f32) -> f32 {
+    if !(native > 0.0 && zoom > 0.0) {
+        return zoom;
+    }
+    let pixels = ((zoom * native) - 0.01).round().max(1.0);
+    pixels / native
 }
 
 /// Use the theme the preferences name, when it is not the one in use.
@@ -303,7 +338,8 @@ pub(crate) fn interface_size(size: f32) -> f32 {
 /// The zoom factor of the interface size `size`: egui multiplies the
 /// monitor's own scaling by it.
 pub(crate) fn ui_zoom(size: f32) -> f32 {
-    BASE_ZOOM * interface_size(size)
+    let sharp = f32::from_bits(SHARP_FACTOR.load(std::sync::atomic::Ordering::Relaxed));
+    BASE_ZOOM * interface_size(size) * sharp
 }
 
 /// A slider whose rail shows on the white and light grey panels. egui
@@ -443,6 +479,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.doc_palette_rect = None;
     app.color_styles_rect = None;
     app.objects_layer_rows.clear();
+    app.objects_docker_rect = None;
     app.palette_strip_rects.clear();
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
@@ -454,9 +491,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     phone::update(&ctx);
     // Options > Tools > Curves: palm rejection on Android (#1832).
     crate::palm::set_enabled(app.settings.curves.pen_ignores_hand);
-    apply_ui_scale(&ctx, crate::settings::effective_ui_size(&app.settings));
     crate::theme::set_button_sizes(app.settings.button_size, app.settings.toolbox_button_size);
     apply_theme(&ctx, &crate::settings::effective_theme(&app.settings));
+    // After the theme, which sets the text options anew.
+    apply_ui_scale(
+        &ctx,
+        crate::settings::effective_ui_size(&app.settings),
+        app.settings.sharp_ui,
+    );
     apply_shadows(&ctx, app.settings.ui_shadows && !software_renderer());
     // Customization > Appearance > Translucent menus.
     crate::theme::set_menu_opacity(
@@ -482,6 +524,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             Some((app.status.clone(), crate::ui::dialogs::OptionsPage::General));
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
+    crate::ui::field::set_drag_on_box(app.settings.drag_number_boxes);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
     // F1: the Help page of the open dialog, the docker or the tool.
@@ -523,10 +566,13 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         // out without closing the window (#1669).
         #[cfg(target_os = "macos")]
         crate::system_quit::SYSTEM_QUIT.frame(app);
-        if ctx.input(|i| i.viewport().close_requested())
-            && !app.quit_now
-            && !app.dirty_documents().is_empty()
-        {
+        let close_asked = ctx.input(|i| i.viewport().close_requested()) && !app.quit_now;
+        // While Print Preview fills the window, its close button sits
+        // where the window's is: closing the window closes the preview
+        // first, back to the Print dialog when it came from there (#4531).
+        if close_asked && crate::ui::print_preview::close_on_window_close(app) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if close_asked && !app.dirty_documents().is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             app.request_exit();
         }
@@ -942,6 +988,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| welcome::welcome_screen(app, ui));
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -952,6 +999,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |_| {});
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -961,6 +1009,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| preview::page_sorter(app, ui));
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -996,6 +1045,9 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     }
     update_card::show(app, &ctx);
     command_search::show(app, &ctx);
+    // Tools > Workflow: a window beside the main window, not a dialog
+    // (#5144); a dialog opened after it blocks it with the rest.
+    crate::ui::workflow::window(app, &ctx);
     dialogs::show(app, &ctx);
     // A change this frame made to a master shows on its clones at once.
     let before = app.engine.revision();
@@ -1455,6 +1507,11 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     context::context_menu(app, ui, &response);
     crate::drop_menu::drop_menu_ui(app, ui);
     crate::fill_tool::node_bar(app, ui);
+    let listen = response.hovered()
+        && matches!(app.dialog, crate::ui::dialogs::Dialog::None)
+        && !app.editing_text()
+        && !ui.ctx().egui_wants_keyboard_input();
+    crate::canvas_fx::tick(ui, canvas_rect, listen);
 
     // Scrollbars, document navigator, page tabs, Navigator button.
     window_bars::window_bars(app, ui, full, canvas_rect, ruler);
@@ -1467,10 +1524,11 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     // move goes on while the left button is held): the pointer keeps
     // being drawn until the move ends.
     if response.hovered() || response.dragged() || app.transforming() {
-        let (shift, ctrl, primary, middle, pos) = ui.input(|i| {
+        let (shift, ctrl, alt, primary, middle, pos) = ui.input(|i| {
             (
                 i.modifiers.shift,
                 i.modifiers.ctrl,
+                i.modifiers.alt,
                 i.pointer.primary_down(),
                 i.pointer.middle_down(),
                 i.pointer.hover_pos().or(i.pointer.latest_pos()),
@@ -1479,9 +1537,19 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         let cursor = if text_drop_target.is_some() {
             cursors::ToolCursor::System(egui::CursorIcon::PointingHand)
         } else {
-            cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos)
+            let c = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos);
+            cursors::with_builder_minus(app, c, alt)
         };
-        cursors::show(ui.ctx(), cursor, pos);
+        if app.settings.crosshair_to_edges
+            && app.settings.crosshair_with_lines
+            && cursors::has_cross_hair(cursor)
+        {
+            // Drawn with its lines in the same frame, so the two never
+            // part (#2996).
+            cursors::show_painted(ui.ctx(), cursor, pos);
+        } else {
+            cursors::show(ui.ctx(), cursor, pos);
+        }
         if app.settings.crosshair_to_edges {
             if let Some(p) = pos.filter(|p| canvas_rect.contains(*p)) {
                 cursors::paint_edge_lines(&painter, cursor, p, canvas_rect);
@@ -1814,6 +1882,39 @@ mod tests {
         assert_eq!(50.0 / super::wheel_notch(Point, false), 1.0);
         // A zero line speed never divides by zero.
         assert!(super::smooth_wheel_notch(Line, 0.0, 800.0, false) >= 1.0);
+    }
+
+    /// D#5140: the sharp interface gives whole screen pixels per point:
+    /// at 125 % one pixel (a little smaller than the system's size), at
+    /// 150 % one too (halves go to the smaller size), at 175 % two, and
+    /// a monitor at 100 % or 200 % keeps the chosen size.
+    #[test]
+    fn the_sharp_interface_falls_on_whole_pixels() {
+        let px = |zoom: f32, native: f32| sharp_zoom(zoom, native) * native;
+        for (zoom, native, pixels) in [
+            (1.0, 1.25, 1.0),
+            (1.0, 1.5, 1.0),
+            (1.0, 1.75, 2.0),
+            (1.0, 1.0, 1.0),
+            (1.0, 2.0, 2.0),
+            (1.25, 2.0, 2.0),
+            (1.5, 1.25, 2.0),
+            (0.5, 1.0, 1.0),
+        ] {
+            assert!(
+                (px(zoom, native) - pixels).abs() < 1e-4,
+                "{zoom} at {native}"
+            );
+        }
+        assert_eq!(sharp_zoom(1.0, 0.0), 1.0);
+        // Off, the interface keeps the chosen size and smooth glyph places.
+        let ctx = egui::Context::default();
+        apply_ui_scale(&ctx, 1.25, false);
+        assert!((ui_zoom(1.25) - 1.25).abs() < 1e-6);
+        assert!(ctx.global_style().visuals.text_options.subpixel_binning);
+        apply_ui_scale(&ctx, 1.0, true);
+        assert!(!ctx.global_style().visuals.text_options.subpixel_binning);
+        apply_ui_scale(&ctx, 1.0, false);
     }
 
     #[test]

@@ -184,6 +184,10 @@ fn exact(key: &str) -> Option<Src> {
         "docker.mockup_template_save" => Src::Action(Action::Save),
         "docker.mockup_template_import" => Src::Action(Action::Import),
         "docker.mockup_template_export" => Src::Action(Action::Export),
+        "docker.mockup_zoom_in" => Src::Pic(Pic::ZoomIn),
+        "docker.mockup_zoom_out" => Src::Pic(Pic::ZoomOut),
+        "docker.mockup_zoom_fit" => Src::Pic(Pic::ZoomAll),
+        "docker.mockup_enlarge" => Src::Pic(Pic::ZoomPage),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.cancel" => Src::B(B::Cross),
         "harmony.analogous" => Src::B(B::Harmony(1)),
@@ -228,7 +232,7 @@ fn exact(key: &str) -> Option<Src> {
         "math.mode_graph" => Src::Tool(Tool::GraphPaper),
         "math.mode_figure" => Src::Tool(Tool::Polygon),
         "shapegen.wrap" => Src::Pic(Pic::Combine),
-        "docker.apply" => Src::B(B::Check),
+        "docker.apply" | "options.assign_anyway" => Src::B(B::Check),
         "docker.style_keep_for_all" => Src::B(B::Star),
         "docker.style_add_all" | "docker.style_add_to_drawing" => Src::B(B::Plus),
         "hint.drop_ask_import" => Src::Action(Action::Import),
@@ -276,6 +280,9 @@ fn exact(key: &str) -> Option<Src> {
         "tracecut.zoom_out" => Src::Pic(Pic::ZoomOut),
         "tracecut.zoom_fit" | "tracecut.zoom_actual" => Src::Pic(Pic::ZoomAll),
         "tracecut.zoom_selection" => Src::Pic(Pic::ZoomSelected),
+        "flow.zoom_in" => Src::Pic(Pic::ZoomIn),
+        "flow.zoom_out" => Src::Pic(Pic::ZoomOut),
+        "flow.zoom_fit" => Src::Pic(Pic::ZoomAll),
         // The picture property bar.
         "toolbar.edit_bitmap" => Src::Pic(Pic::EditBitmap),
         "toolbar.replace_bitmap" => Src::B(B::Picture),
@@ -484,6 +491,8 @@ fn exact(key: &str) -> Option<Src> {
         "font_manager.install_user" => Src::B(B::Install),
         "font_manager.install_all_users" => Src::B(B::Screen),
         "font_manager.add_folder" => Src::B(B::FolderPlus),
+        "font_manager.import_collections" => Src::Action(Action::Import),
+        "font_manager.export_collections" => Src::Action(Action::Export),
         "font_manager.remove_folder" => Src::B(B::Folder),
         "font_manager.new_collection" | "font_manager.add_to_collection" => Src::B(B::Bookmark),
         "font_manager.remove_from_collection" | "font_manager.delete_collection" => Src::B(B::Bookmark),
@@ -608,7 +617,7 @@ fn exact(key: &str) -> Option<Src> {
         "effects.preset_apply" => Src::B(B::Check),
         "shapegen.warp_clear" => Src::B(B::Pin),
         "shapegen.relax_once" => Src::B(B::Smooth),
-        "shapegen.growth_stop" | "docker.stop" => Src::B(B::Stop),
+        "shapegen.growth_stop" | "docker.stop" | "pdf.page_pictures_stop" => Src::B(B::Stop),
         "shapegen.frac_edit" => Src::B(B::Pencil),
         "shapegen.reset_points" | "docker.reset_defaults" => Src::B(B::Reset),
         "shapegen.update" => Src::B(B::Refresh),
@@ -817,6 +826,14 @@ impl Ib {
     /// when on or hovered.
     pub fn selectable(on: bool, key: &str) -> Self {
         let mut b = Self::new(key);
+        b.selectable = true;
+        b.selected = on;
+        b
+    }
+
+    /// [`Ib::selectable`] named `text` (a name without its dots).
+    pub fn selectable_text(on: bool, key: &str, text: impl Into<egui::WidgetText>) -> Self {
+        let mut b = Self::with_text(key, text);
         b.selectable = true;
         b.selected = on;
         b

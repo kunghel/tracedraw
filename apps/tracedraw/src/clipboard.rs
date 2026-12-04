@@ -151,8 +151,11 @@ fn prepare_paste_content(
             }
         }
     }
+    // The picture of the cells is not read either: it was placed in
+    // their stead before the table was ever looked at (#4633: on macOS,
+    // where no metafile comes, the cells still pasted as a picture).
     let image_read = (|| {
-        if content.files.is_empty() && !content.is_svg() {
+        if content.files.is_empty() && !content.is_svg() && !cells {
             content.image = read_image()?;
         }
         Ok::<(), String>(())
@@ -1332,18 +1335,39 @@ impl App {
     }
 
     /// The selected object drawn on top of the others: on the highest
-    /// layer, then the latest in it.
+    /// layer, then the latest in it; an object inside a group or clip
+    /// frame counts where it is drawn in it. Only objects lying on a
+    /// layer were found, so with one inside a group selected the paste
+    /// went over the whole group (#5058).
     fn topmost_selected(&self) -> Option<ShapeId> {
+        /// Where `id` is drawn within `s` (0 for `s` itself), depth first.
+        fn order_in(s: &tracedraw_core::Shape, id: ShapeId, n: &mut usize) -> Option<usize> {
+            let at = *n;
+            *n += 1;
+            if s.id == id {
+                return Some(at);
+            }
+            let inner: Vec<&tracedraw_core::Shape> = match &s.kind {
+                ShapeKind::Group { children } => children.iter().collect(),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    std::iter::once(frame.as_ref()).chain(contents).collect()
+                }
+                _ => Vec::new(),
+            };
+            inner.into_iter().find_map(|c| order_in(c, id, n))
+        }
         let doc = self.doc();
         let layers: Vec<_> = doc.all_layers().map(|l| l.id).collect();
         self.selection
             .iter()
             .filter_map(|&id| {
-                let (layer, i) = doc.locate(id).ok()?;
-                Some((layers.iter().position(|l| *l == layer)?, i, id))
+                let top = doc.top_level_of(id)?;
+                let (layer, i) = doc.locate(top).ok()?;
+                let deep = order_in(doc.find_shape(top)?, id, &mut 0)?;
+                Some((layers.iter().position(|l| *l == layer)?, i, deep, id))
             })
-            .max_by_key(|&(l, i, _)| (l, i))
-            .map(|(_, _, id)| id)
+            .max_by_key(|&(l, i, d, _)| (l, i, d))
+            .map(|(_, _, _, id)| id)
     }
 
     /// Centre what a paste selected on `at`, when given and the paste
@@ -1971,6 +1995,13 @@ impl App {
         let Some(id) = self.selected_bitmap() else {
             return;
         };
+        // On macOS the system's program for pictures is a viewer, where
+        // the picture cannot be edited (#4169): with no editor chosen yet,
+        // the editor is picked first (Edit Bitmap With), and kept.
+        if cfg!(target_os = "macos") && self.settings.bitmap_editor.trim().is_empty() {
+            self.edit_bitmap_with();
+            return;
+        }
         let Some(s) = self.doc().find_shape(id).cloned() else {
             return;
         };
@@ -2021,9 +2052,12 @@ impl App {
         if crate::files::WEB || cfg!(target_os = "android") || self.selected_bitmap().is_none() {
             return;
         }
-        crate::files::Dialog::new()
-            .set_title(tr("menu.bitmaps.edit_bitmap_with"))
-            .pick_file(self, |app, path| app.edit_bitmap_in(&path));
+        let mut dialog = crate::files::Dialog::new().set_title(tr("menu.bitmaps.edit_bitmap_with"));
+        // The programs, as Finder lists them (an app is picked as a file).
+        if cfg!(target_os = "macos") {
+            dialog = dialog.set_directory("/Applications");
+        }
+        dialog.pick_file(self, |app, path| app.edit_bitmap_in(&path));
     }
 
     /// Keep `program` as the image editor and open the selected picture
@@ -2822,6 +2856,43 @@ mod tests {
         assert_eq!(order.last(), Some(&top));
     }
 
+    /// Paste Above Selection with an object inside a group selected puts
+    /// the copy in that group, just in front of the object, not over the
+    /// whole group (#5058).
+    #[test]
+    fn paste_above_selection_inside_a_group_lands_beside_the_object() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let (a, b, c) = (
+            rect(&mut app, 0.0),
+            rect(&mut app, 30.0),
+            rect(&mut app, 60.0),
+        );
+        app.run(Command::Group {
+            shapes: vec![a, b, c],
+        });
+        let group = app.doc().top_level_of(a).expect("grouped");
+        app.select(vec![c]);
+        app.copy();
+        app.select(vec![a]);
+        app.paste_above_selection();
+        app.complete_internal_paste_for_test();
+        let pasted = app.selection.clone();
+        assert_eq!(pasted.len(), 1);
+        let children: Vec<ShapeId> = match &app.doc().find_shape(group).expect("group").kind {
+            ShapeKind::Group { children } => children.iter().map(|s| s.id).collect(),
+            other => panic!("not a group: {other:?}"),
+        };
+        assert_eq!(children, vec![a, pasted[0], b, c], "just in front of A");
+    }
+
     fn png_file(name: &str) -> PastedFile {
         let mut bytes = Vec::new();
         image::RgbaImage::from_pixel(5, 4, image::Rgba([200, 30, 30, 255]))
@@ -3270,18 +3341,24 @@ mod tests {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn spreadsheet_cells_with_their_metafile_paste_as_a_table_on_the_desktop() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="10" y="10" width="30" height="20"/></svg>"#;
-        for text in ["Name\tQty\r\nPen\t3\r\n", "Pen\r\nInk\r\nPaper\r\n"] {
+        // The last: cells with a picture of them and no metafile, as a
+        // spreadsheet copies them on macOS.
+        for (text, vector) in [
+            ("Name\tQty\r\nPen\t3\r\n", true),
+            ("Pen\r\nInk\r\nPaper\r\n", true),
+            ("Name\tQty\nPen\t3\n", false),
+        ] {
             let mut app = App::headless();
             let send = pending_paste(&mut app, None);
             let prepared = prepare_paste_content(
                 ClipboardContent {
                     text: Some(text.into()),
-                    vector: Some(svg.to_vec()),
+                    vector: vector.then(|| svg.to_vec()),
                     ..Default::default()
                 },
                 None,
                 None,
-                || Ok(None),
+                || Ok(picture().image),
             );
             assert!(matches!(prepared, Ok(PreparedPaste::External { .. })), "{text:?}");
             send.send(prepared).unwrap_or_else(|_| panic!("receiver"));

@@ -1753,7 +1753,10 @@ impl App {
         // aside and given back when the editing ends (#4070: the
         // envelope was lost as soon as a content was clicked in the
         // Objects docker).
-        self.clip_edit_shell = Some(clip.clone());
+        // A clip frame inside a group keeps its look: it stays in the
+        // group, empty, while its contents are edited (#4792).
+        let nested = self.doc().top_level_of(clip.id) != Some(clip.id);
+        self.clip_edit_shell = (!nested).then(|| clip.clone());
         self.run(Command::ExtractContents { clip: clip.id });
         self.mark_clip_edit_step(before, clip.id, &outside, true);
         self.clip_frame_edit = Some((clip.id, outside));
@@ -2397,6 +2400,22 @@ impl App {
         let fill = Fill::Pattern(tracedraw_core::Pattern::vector_from_shapes(&shapes));
         self.set_default_properties(tracedraw_core::DefaultKind::Graphic, |p| p.fill = fill);
         self.status = tr("status.pattern_created");
+    }
+
+    /// The selected objects become a vector pattern fill that the pattern
+    /// lists offer, without changing the default fill: the objects drawn
+    /// next keep their own fill (the Shape Generator's Make Pattern Fill,
+    /// #4901). False with nothing selected.
+    pub fn make_vector_pattern_from_selection(&mut self) -> bool {
+        let shapes = self.selected_shapes();
+        if shapes.is_empty() {
+            return false;
+        }
+        let fill = Fill::Pattern(tracedraw_core::Pattern::vector_from_shapes(&shapes));
+        self.made_patterns.retain(|f| *f != fill);
+        self.made_patterns.push(fill);
+        self.status = tr("status.pattern_made");
+        true
     }
 
     /// Edit > Copy Properties From (Ctrl+Shift+A): the dialog that asks
@@ -3271,7 +3290,9 @@ impl App {
     /// The area Convert to Bitmap renders, the whole of what the
     /// selection draws: a drop shadow reaches past the objects' box and
     /// was cut off at it (#2351), and so did a thick outline, its outer
-    /// half or all of it (#2369). The dialog works its size out from it.
+    /// half or all of it (#2369), and a Gaussian blur, a glow or an outer
+    /// shadow at the edge of the box with a transparent background
+    /// (#4979). The dialog works its size out from it.
     pub fn convert_to_bitmap_area(&self) -> Option<Rect> {
         let shapes = self.selected_shapes();
         self.selection_bounds().map(|b| {
@@ -3283,6 +3304,10 @@ impl App {
                         .iter()
                         .filter_map(|s| outline_area(s, Affine::IDENTITY)),
                 )
+                .chain(shapes.iter().filter_map(|s| {
+                    let r = effects_reach(s);
+                    (s.visible && r > 0.0).then(|| self.visual_bounds(s).inflate(r, r))
+                }))
                 .fold(b, |a, r| a.union(r))
         })
     }
@@ -3684,15 +3709,10 @@ impl App {
                     let Some(img) = crate::bitmap_fx::decode(&png) else {
                         continue;
                     };
-                    if enlarge {
-                        // Enlarged first, as the Trace dialog asks (see
-                        // `upscale.rs`).
-                        crate::upscale::trace_unless(&img, settings, true, None)
-                            .unwrap_or((Vec::new(), 1.0))
-                    } else {
-                        let traced = crate::trace::trace(&img, settings);
-                        (traced, crate::trace::last_stroke_width_px())
-                    }
+                    // Traced as the dialog's preview traces it (enlarged
+                    // first when asked, see `upscale.rs`).
+                    crate::trace_preview::trace_placed(&img, settings, enlarge, None)
+                        .unwrap_or((Vec::new(), 1.0))
                 }
             };
             done.push(crate::trace_job::TracedBitmap {
@@ -7183,7 +7203,11 @@ fn effects_reach(s: &Shape) -> f64 {
         .map(|e| match e {
             Effect::OuterShadow { offset, blur, .. } => blur.abs() + offset.hypot(),
             Effect::Glow { blur, .. } => blur.abs(),
-            Effect::GaussianBlur { radius, pins } => tracedraw_core::live::blur_reach(*radius, pins),
+            // Drawn with three box passes of the radius each: it fades
+            // out three radii past the edge (#4979).
+            Effect::GaussianBlur { radius, pins } => {
+                3.0 * tracedraw_core::live::blur_reach(*radius, pins)
+            }
             // Whole dots reach half a cell past the edge.
             Effect::Halftone { size, .. } => size.abs(),
             _ => 0.0,
@@ -7289,14 +7313,21 @@ pub(crate) fn traced_shapes(
         } else {
             s.fill = Fill::None;
             let mm = stroke_px * rect.width() / w.max(1) as f64;
-            s.stroke = Some(tracedraw_core::Stroke::new(t.color, mm.max(0.1)));
+            // Round ends and corners, as the preview draws the lines.
+            let mut line = tracedraw_core::Stroke::new(t.color, mm.max(0.1));
+            line.cap = tracedraw_core::style::LineCap::Round;
+            line.join = tracedraw_core::style::LineJoin::Round;
+            s.stroke = Some(line);
         }
         children.push(s);
     }
     // Group by color: the curves of each colour in a group of their
-    // own, in the order the colours stack. With Merge adjacent
-    // every colour is one curve already: the box is greyed in the
-    // dialog and no groups are made.
+    // own, in the order the colours stack. A colour whose curves lie
+    // between other colours' gets a group for each run of them, so
+    // nothing moves over or under another curve and the result looks
+    // as the preview showed it. With Merge adjacent every colour is one
+    // curve already: the box is greyed in the dialog and no groups are
+    // made.
     if settings.group_by_color && !settings.merge_adjacent {
         let mut by_color: Vec<(Color, Vec<Shape>)> = Vec::new();
         for s in children.drain(..) {
@@ -7305,7 +7336,7 @@ pub(crate) fn traced_shapes(
                 (_, Some(st)) => st.color,
                 _ => Color::BLACK,
             };
-            match by_color.iter_mut().find(|(k, _)| *k == c) {
+            match by_color.last_mut().filter(|(k, _)| *k == c) {
                 Some((_, v)) => v.push(s),
                 None => by_color.push((c, vec![s])),
             }
@@ -7818,7 +7849,8 @@ mod tests {
             .bounds();
         let orig = app.doc().find_shape(b).expect("b").bounds();
         assert!((copy.x0 - orig.x0).abs() < 1e-9);
-        assert!((copy.y0 - orig.y0 - 20.0).abs() < 1e-9);
+        // Down by 20: lower on the page, whose y runs up (#4230).
+        assert!((copy.y0 - orig.y0 + 20.0).abs() < 1e-9);
     }
 
     /// Edit Symbol (#1980): the symbol's objects come onto the page where
@@ -9941,6 +9973,64 @@ mod tests {
     }
 
     #[test]
+    fn convert_to_bitmap_keeps_the_whole_gaussian_blur() {
+        let mut app = App::headless();
+        for id in app.selectable_ids() {
+            app.select(vec![id]);
+            app.delete_selection();
+        }
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.run(Command::SetFill {
+            shapes: vec![circle],
+            fill: Fill::Solid(Color::rgb8(220, 0, 30)),
+        });
+        app.run(Command::SetStroke {
+            shapes: vec![circle],
+            stroke: None,
+        });
+        app.run(Command::SetEffects {
+            shape: circle,
+            effects: vec![tracedraw_core::live::Effect::GaussianBlur {
+                radius: 2.0,
+                pins: Vec::new(),
+            }],
+        });
+        app.select(vec![circle]);
+        let area = app.convert_to_bitmap_area().expect("area");
+        assert!(
+            area.x0 <= -6.0 && area.y0 <= -6.0 && area.x1 >= 46.0 && area.y1 >= 46.0,
+            "the area {area:?} holds the blur, three radii past the circle"
+        );
+        app.convert_to_bitmap(150.0, true);
+        let s = app.doc().find_shape(app.selection[0]).expect("picture");
+        let ShapeKind::Bitmap {
+            width_px,
+            height_px,
+            png,
+            ..
+        } = &s.kind
+        else {
+            panic!("a bitmap");
+        };
+        // The blur fades out inside the picture: no flat edge where the
+        // picture ends (#4979).
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        let (w, h) = (*width_px, *height_px);
+        let edge = (0..w)
+            .flat_map(|x| [(x, 0), (x, h - 1)])
+            .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]))
+            .map(|(x, y)| img.get_pixel(x, y)[3])
+            .max()
+            .unwrap_or(0);
+        assert!(edge <= 2, "the picture's edge is clear, at most {edge}");
+    }
+
+    #[test]
     fn convert_to_bitmap_keeps_the_whole_thick_outline() {
         // #2369: a circle with a thick outline came out cut at the
         // circle's own box, the outer half of the outline gone.
@@ -10482,6 +10572,56 @@ mod clip_frame_tests {
             corners: None,
         })
         .expect("a layer")
+    }
+
+    /// #4792: a clip frame inside a group (a template) is edited like
+    /// one on the layer: its contents come out where they show, free to
+    /// move, and Finish puts them back into it, the group whole.
+    #[test]
+    fn a_clip_frame_inside_a_group_is_edited_in_place() {
+        use tracedraw_core::geometry::{Affine, Vec2};
+        let mut app = App::headless();
+        let frame = rect(&mut app, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let art = rect(&mut app, Rect::new(10.0, 10.0, 80.0, 30.0));
+        let other = rect(&mut app, Rect::new(100.0, 0.0, 120.0, 20.0));
+        app.place_inside(vec![art], frame);
+        let clip = app.doc().top_level_of(art).expect("clip frame");
+        app.select(vec![clip, other]);
+        app.group_selection();
+        let group = app.selection[0];
+        // The group moved and scaled: its members carry that.
+        app.engine
+            .run(&tracedraw_core::Command::TransformShapes {
+                shapes: vec![group],
+                transform: Affine::translate(Vec2::new(5.0, 7.0)) * Affine::scale(2.0),
+            })
+            .expect("transform");
+        let on_page = |app: &App, id| app.doc().shape_on_page(id).map(|s| s.bounds());
+        let before = on_page(&app, art).expect("art");
+        app.select(vec![clip]);
+        app.edit_clip_frame();
+        assert_eq!(app.clip_frame_edit.as_ref().map(|e| e.0), Some(clip));
+        assert_eq!(app.doc().top_level_of(art), Some(art), "out, on the layer");
+        assert_eq!(app.selection, vec![art]);
+        let out = on_page(&app, art).expect("art");
+        assert!((out.x0 - before.x0).abs() < 1e-9 && (out.y1 - before.y1).abs() < 1e-9);
+        assert_eq!(app.doc().top_level_of(clip), Some(group), "the frame stays");
+        app.nudge(Vec2::new(4.0, 0.0));
+        app.finish_clip_frame_edit();
+        assert!(app.clip_frame_edit.is_none());
+        assert_eq!(app.doc().top_level_of(art), Some(group), "back in the frame");
+        let back = on_page(&app, art).expect("art");
+        assert!((back.x0 - (before.x0 + 4.0)).abs() < 1e-9, "{back:?} {before:?}");
+        assert!((back.y0 - before.y0).abs() < 1e-9);
+        assert_eq!(app.doc().pages[0].layers[0].shapes.len(), 1, "only the group");
+        // Undo goes back into the edit, then takes the move back, then
+        // leaves the edit.
+        app.undo();
+        assert_eq!(app.clip_frame_edit.as_ref().map(|e| e.0), Some(clip));
+        app.undo();
+        app.undo();
+        assert!(app.clip_frame_edit.is_none());
+        assert_eq!(app.doc().top_level_of(art), Some(group));
     }
 
     /// Ungroup takes a clip frame whose frame is a group apart into clip

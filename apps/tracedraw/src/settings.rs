@@ -341,6 +341,13 @@ pub struct Settings {
     /// leave out the specialist commands and tools (#4569, ui/simple.rs).
     #[serde(default)]
     pub simple_interface: bool,
+    /// Window > Workspace > Custom: the user's own layout of bars and
+    /// panels, kept apart from the built-in workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_workspace: Option<crate::workspace_file::WorkspaceFile>,
+    /// The custom workspace is the one in use.
+    #[serde(default)]
+    pub custom_workspace_on: bool,
     /// Find Functions: the rows chosen last, newest first (#4574).
     #[serde(default)]
     pub search_recent: Vec<String>,
@@ -413,6 +420,10 @@ pub struct Settings {
     /// The folder of pictures the bitmap pattern picker lists as tiles
     /// (#3323).
     pub pattern_folder: Option<PathBuf>,
+    /// The pattern folder's pictures show their file names in Edit Fill,
+    /// else only larger thumbnails (#3323).
+    #[serde(default = "default_true")]
+    pub pattern_folder_names: bool,
     /// The folder exported to last: File > Export's dialog opens there
     /// (#1817).
     pub last_export_dir: Option<PathBuf>,
@@ -545,6 +556,10 @@ pub struct Settings {
     /// as `ui_scale`, which is ignored.
     #[serde(default)]
     pub ui_size: f32,
+    /// Customization > Appearance > Sharp interface: the interface size
+    /// rounded to whole screen pixels per point (D#5140), off at first.
+    #[serde(default)]
+    pub sharp_ui: bool,
     /// Options > General: show the splash screen while TraceDraw starts.
     #[serde(default = "default_true")]
     pub show_splash: bool,
@@ -608,6 +623,14 @@ pub struct Settings {
     /// theme's icon colour.
     #[serde(default)]
     pub colored_icons: bool,
+    /// General: a drag left or right on a number box itself slides its
+    /// value, a click still types into it (#4984). Off by default.
+    #[serde(default)]
+    pub drag_number_boxes: bool,
+    /// The Object Size box shows the size on the selection as it is typed
+    /// (#3799); off: the selection keeps its size until OK.
+    #[serde(default)]
+    pub object_size_live: bool,
     /// Appearance: the panel tabs at the window's sides show their
     /// pictures alone, the name in the tab's tip. Off (the default) they
     /// show the picture and the name, the column sliding when the tabs
@@ -683,6 +706,11 @@ pub struct Settings {
     /// of what it holds, past its edge too (#3804). Off hides them.
     #[serde(default = "default_true")]
     pub clip_contents_outline: bool,
+    /// Options > Display: a selected clip frame shows its own shape as a
+    /// solid line over what it holds, so the frame's edge can be seen
+    /// over a picture inside it (#3804). Off by default.
+    #[serde(default)]
+    pub clip_frame_outline: bool,
     /// Options > Display: a drag near the window's edge scrolls the view
     /// (#2051). Off keeps the view still (#4479).
     #[serde(default = "default_true")]
@@ -859,6 +887,47 @@ pub struct Settings {
     /// the edges of the drawing window. Off by default (#2996).
     #[serde(default)]
     pub crosshair_to_edges: bool,
+    /// Options > Tools > Pick, with the option above: the cross hair
+    /// pointer is drawn in the window with its lines, so the two move
+    /// as one and never part when the mouse moves fast. Off by default:
+    /// the system moves the pointer and the lines follow (#2996).
+    #[serde(default)]
+    pub crosshair_with_lines: bool,
+    /// Options > Tools > Curves: new outlines get the mitre limit below
+    /// instead of the usual one, so sharp pen corners stay pointed
+    /// without changing the limit on every outline. Off by default (#3907).
+    #[serde(default)]
+    pub custom_miter_limit: bool,
+    /// The mitre limit (degrees) new outlines get when the option above
+    /// is on.
+    #[serde(default = "default_new_miter_limit")]
+    pub new_miter_limit: f64,
+    /// Options > Edit: Trim with objects picked one by one cuts the
+    /// object picked first with the others, so the one picked last cuts.
+    /// Off by default: the object picked last is the one cut (#3898).
+    #[serde(default)]
+    pub trim_last_cuts: bool,
+    /// Options > Display: the Crop tool's pointer over a handle of the
+    /// crop area shows the resize arrows of the way it drags. Off by
+    /// default (#4918).
+    #[serde(default)]
+    pub crop_handle_arrows: bool,
+    /// Options > Display: the Shape Builder's pointer shows a minus in
+    /// place of its plus while a drag would take the parts away (Alt, or
+    /// the Delete mode). Off by default (#4934).
+    #[serde(default)]
+    pub builder_minus_cursor: bool,
+    /// Options > Display: the Transparency tool does both ways at once: a
+    /// click on an object without transparency makes it evenly
+    /// transparent by the bar's amount, a drag lays a gradient, whichever
+    /// way the toolbox shows. Off by default (#4809).
+    #[serde(default)]
+    pub one_transparency_tool: bool,
+    /// Options > Display: the width and height of a rectangle, ellipse or
+    /// other shape being drawn show beside it, in the drawing units, as
+    /// it is dragged. Off by default (#4701).
+    #[serde(default)]
+    pub live_draw_size: bool,
     /// Options > Display > Ruler calibration: pixels per inch of the
     /// screen at the system's scaling, so that zoom 100% shows real sizes
     /// (96 by default; see `screen_points_per_inch`).
@@ -901,6 +970,18 @@ pub struct Settings {
     /// when the score is low (`benchmark.rs`).
     #[serde(default)]
     pub light_zoom: bool,
+    /// Options > Tools > Zoom/Pan > Sharpen pictures shown smaller
+    /// (#4923): off at first. On, a picture drawn much smaller than its
+    /// pixels is lightly sharpened on screen, so small print and fine
+    /// lines in it stay legible; exports are not changed.
+    #[serde(default)]
+    pub sharpen_reduced: bool,
+    /// Options > Tools > Zoom/Pan > Draw tiny text as lines (#4949): off
+    /// at first. On, while the view moves plain text under 3 pixels tall
+    /// is drawn as a faint line per line of text; its letters are drawn
+    /// once the view rests. Exports are not changed.
+    #[serde(default)]
+    pub tiny_text_strips: bool,
     /// The last Help > Benchmark results, one with hardware acceleration
     /// on and one with it off, to compare them.
     #[serde(default)]
@@ -1014,6 +1095,10 @@ pub struct Settings {
     /// time, picked by the tabs at the top, the outline in short rows.
     #[serde(default)]
     pub properties_classic: bool,
+    /// Properties > Effects lists the stackable effects of the Effects
+    /// docker too (#4982). Off by default.
+    #[serde(default)]
+    pub props_layer_effects: bool,
     /// The section the classic layout shows ("outline", "fill" ...).
     #[serde(default)]
     pub properties_tab: String,
@@ -2843,6 +2928,8 @@ impl Default for Settings {
             recent_files: Vec::new(),
             recent_documents: default_recent_documents(),
             workspace: "default".into(),
+            custom_workspace: None,
+            custom_workspace_on: false,
             simple_interface: false,
             search_recent: Vec::new(),
             search_favorites: Vec::new(),
@@ -2874,6 +2961,7 @@ impl Default for Settings {
             spreadsheet_editor: String::new(),
             last_dir: None,
             pattern_folder: None,
+            pattern_folder_names: true,
             last_export_dir: None,
             quick_export_folders: Vec::new(),
             folder_bookmarks: Vec::new(),
@@ -2906,6 +2994,7 @@ impl Default for Settings {
             live_transform_preview: false,
             transform_outline_over_objects: true,
             clip_contents_outline: true,
+            clip_frame_outline: false,
             auto_pan: true,
             touch_keys: true,
             touch_selection_bar: true,
@@ -2951,6 +3040,14 @@ impl Default for Settings {
             upgrades: UPGRADES,
             crosshair_cursor: false,
             crosshair_to_edges: false,
+            crosshair_with_lines: false,
+            custom_miter_limit: false,
+            new_miter_limit: default_new_miter_limit(),
+            trim_last_cuts: false,
+            crop_handle_arrows: false,
+            builder_minus_cursor: false,
+            one_transparency_tool: false,
+            live_draw_size: false,
             screen_ppi: default_screen_ppi(),
             zoom_right_click_out: true,
             zoom_relative_1to1: true,
@@ -2960,6 +3057,8 @@ impl Default for Settings {
             // Going to another page keeps the view (#4878, #4538).
             same_view_on_every_page: true,
             light_zoom: false,
+            sharpen_reduced: false,
+            tiny_text_strips: false,
             benchmarks: Vec::new(),
             benchmark_resume: None,
             wheel_zoom_step: default_wheel_zoom_step(),
@@ -2990,6 +3089,7 @@ impl Default for Settings {
             toolbox_button_size: None,
             toolbox_captions: Captions::ImageOnly,
             ui_size: 0.0,
+            sharp_ui: false,
             show_splash: true,
             splash_seconds: 0.0,
             hardware_acceleration: true,
@@ -3004,6 +3104,8 @@ impl Default for Settings {
             translucent_menus: false,
             menu_opacity: default_menu_opacity(),
             colored_icons: false,
+            drag_number_boxes: false,
+            object_size_live: false,
             docker_tabs_icons_only: false,
             grid_presets: Vec::new(),
             theme: String::new(),
@@ -3029,6 +3131,7 @@ impl Default for Settings {
             recent_font_count: default_recent_font_count(),
             properties_closed: Vec::new(),
             properties_classic: false,
+            props_layer_effects: false,
             properties_tab: String::new(),
             style_indicators: true,
             saved_transparencies: Vec::new(),
@@ -3297,14 +3400,16 @@ impl Settings {
         #[cfg(target_arch = "wasm32")]
         {
             // The browser build keeps settings in local storage.
-            return crate::web::storage_get(WEB_KEY)
-                .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-                .map(Settings::upgrade)
-                .unwrap_or_default();
+            return match crate::web::storage_get(WEB_KEY) {
+                Some(s) => serde_json::from_str::<Settings>(&s)
+                    .map(Settings::upgrade)
+                    .unwrap_or_default(),
+                None => Settings::first_run(),
+            };
         }
         #[allow(unreachable_code)]
         let Some(p) = Self::path() else {
-            return Settings::default();
+            return Settings::first_run();
         };
         match std::fs::read_to_string(&p) {
             Ok(s) => {
@@ -3318,7 +3423,19 @@ impl Settings {
                 }
                 settings.upgrade()
             }
-            Err(_) => Settings::default(),
+            Err(_) => Settings::first_run(),
+        }
+    }
+
+    /// The settings of a new install, before any were saved: the dark
+    /// theme and tool icons in colour. Settings already saved keep what
+    /// they hold, the light theme included; [`Settings::default`] stays
+    /// as it was for them and for the tests.
+    pub fn first_run() -> Settings {
+        Settings {
+            theme: crate::theme::Theme::Dark.id().to_string(),
+            colored_icons: true,
+            ..Settings::default()
         }
     }
 
@@ -3514,6 +3631,10 @@ pub fn migrate_ai(
     match image.provider {
         ImageProvider::Gemini => {
             out.endpoint = preset_address("aipreset.gemini");
+            out.image_model = image.model.trim().to_string();
+        }
+        ImageProvider::OpenRouter => {
+            out.endpoint = preset_address("aipreset.openrouter");
             out.image_model = image.model.trim().to_string();
         }
         ImageProvider::OpenAi => {
@@ -3767,6 +3888,26 @@ mod tests {
         s.ui_size = 3.0;
         assert!(effective_ui_size_with(&s, big) <= 4.0);
         assert_eq!(effective_theme_with(&s, SystemPrefs::default()), s.theme);
+    }
+
+    /// A new install starts dark with tool icons in colour; settings
+    /// saved before, the light theme or none picked, are read as they
+    /// were.
+    #[test]
+    fn a_new_install_starts_dark_with_coloured_icons_and_saved_ones_stay() {
+        let s = Settings::first_run();
+        assert_eq!(s.theme, "dark");
+        assert!(s.colored_icons);
+        assert_eq!(effective_theme_with(&s, crate::system_prefs::SystemPrefs::default()), "dark");
+        let saved = Settings {
+            theme: "light".into(),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&saved).expect("json")).expect("read");
+        assert_eq!(back.theme, "light");
+        assert!(!back.colored_icons);
+        let none: Settings = serde_json::from_str(&serde_json::to_string(&Settings::default()).expect("json")).expect("read");
+        assert!(none.theme.is_empty() && !none.colored_icons);
     }
 
     /// #2748: with no theme picked, a dark desktop gives the dark theme;
@@ -4665,4 +4806,8 @@ pub struct ResampleLast {
     pub target_kb: f64,
     pub keep_aspect: bool,
     pub paper: Option<(f64, f64)>,
+}
+
+fn default_new_miter_limit() -> f64 {
+    5.0
 }

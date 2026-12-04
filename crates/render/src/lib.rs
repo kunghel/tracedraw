@@ -9,6 +9,9 @@ pub mod bitmap_effects;
 pub mod halftone;
 mod drag_dest;
 mod image_cache;
+mod text_strips;
+pub use text_strips::{set_tiny_text_strips, tiny_text_strips, with_tiny_text_strips_here};
+pub use image_cache::{set_sharpen_reduced, sharpen_reduced};
 
 use tiny_skia::{
     Color as SkColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
@@ -340,6 +343,23 @@ pub struct RenderOptions {
     /// red square set to Screen stayed red over the white page instead
     /// of white (#4787). Off for pictures with a clear background.
     pub paper: bool,
+}
+
+/// The whole pixels of the white paper for a page at `at` (pixels): a
+/// pixel inside each edge, so the paper never covers what the window
+/// draws just outside the page (its border, #5061).
+fn paper_pixels(at: Rect) -> Rect {
+    let r = Rect::new(
+        at.x0.min(at.x1).ceil() + 1.0,
+        at.y0.min(at.y1).ceil() + 1.0,
+        at.x0.max(at.x1).floor() - 1.0,
+        at.y0.max(at.y1).floor() - 1.0,
+    );
+    if r.x1 > r.x0 && r.y1 > r.y0 {
+        r
+    } else {
+        Rect::ZERO
+    }
 }
 
 impl Default for RenderOptions {
@@ -684,6 +704,11 @@ pub fn page_has_draft_fills(doc: &Document, page: PageId) -> bool {
         if coarse(&s.fill) || s.extra_fills.iter().any(coarse) {
             return true;
         }
+        // Tiny text drawn as strips (#4949): the full pass draws its
+        // letters once the view rests.
+        if text_strips::tiny_text_strips() && matches!(s.kind, ShapeKind::Text { .. }) {
+            return true;
+        }
         match &s.kind {
             ShapeKind::Group { children } => children.iter().any(|c| walk(c, symbols, depth)),
             ShapeKind::ClipFrame { frame, contents } => {
@@ -812,7 +837,7 @@ pub fn render_page_progressive_prepared(
     let done = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..cores.min(bands.len() as u32) {
-            sc.spawn(|| loop {
+            tracedraw_core::workers::spawn_scoped(sc, || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(y0, y1, ry0, ry1)) = bands.get(i) else {
                     return;
@@ -1428,7 +1453,9 @@ fn render_page_in_bands(
                 o.height = ry1 - ry0;
                 o.view.origin_y = opts.view.origin_y - ry0 as f64;
                 let layers = &layers[..];
-                sc.spawn(move || render_page_whole_layers(doc, page, &o, cancel, Some(boxes), Some(layers)))
+                tracedraw_core::workers::spawn_scoped(sc, move || {
+                    render_page_whole_layers(doc, page, &o, cancel, Some(boxes), Some(layers))
+                })
             })
             .collect();
         handles
@@ -1564,8 +1591,11 @@ fn render_page_whole_layers(
         }
     };
     // White paper under the objects, for merge modes to mix with (#4787).
+    // It stays a pixel inside the page's edge: the window draws its own
+    // paper and the page border just outside it, and paper that reached
+    // a pixel past the edge covered the border's left side (#5061).
     if opts.paper && !rest_hidden {
-        let at = screen.transform_rect_bbox(page.rect());
+        let at = paper_pixels(screen.transform_rect_bbox(page.rect()));
         if let Some(rect) = tiny_skia::Rect::from_ltrb(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32) {
             let mut paint = tiny_skia::Paint::default();
             paint.set_color(SkColor::WHITE);
@@ -2143,6 +2173,42 @@ impl Renderer<'_> {
         }
     }
 
+    /// [`text_strips`]: `shape` drawn as the strips of its lines when it
+    /// is plain text under [`text_strips::STRIP_BELOW_PX`] tall on screen
+    /// and the strips are on; false (nothing drawn) otherwise.
+    fn draw_tiny_text_strips(&mut self, shape: &Shape, parent: Affine) -> bool {
+        if !text_strips::tiny_text_strips() || !matches!(shape.kind, ShapeKind::Text { .. }) {
+            return false;
+        }
+        let t = self.screen * parent * shape.transform;
+        let Some(scale) = text_strips::level_scale(t) else {
+            return false;
+        };
+        let Some(color) = text_strips::plain_text_color(shape) else {
+            return false;
+        };
+        let Some(strips) = text_strips::strips(&shape.kind) else {
+            return false;
+        };
+        if strips.line * scale >= text_strips::STRIP_BELOW_PX {
+            return false;
+        }
+        if strips.path.elements().is_empty() {
+            return true;
+        }
+        let Some(sk) = to_sk_path_in(t, &strips.path) else {
+            return true;
+        };
+        let mut c = sk_color(color);
+        c.apply_opacity(text_strips::STRIP_OPACITY);
+        let mut paint = Paint::default();
+        paint.set_color(c);
+        paint.anti_alias = self.flags.anti_alias;
+        self.pixmap
+            .fill_path(&sk, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        true
+    }
+
     fn draw_shape(&mut self, shape: &Shape, parent: Affine) {
         if self
             .cancel
@@ -2155,6 +2221,11 @@ impl Renderer<'_> {
             return self.draw_shape(&pic, parent);
         }
         if !shape.visible {
+            return;
+        }
+        // Tiny plain text on screen drawn as faint strips when Options
+        // asks (#4949).
+        if self.flags.draft && !self.flags.wireframe && self.draw_tiny_text_strips(shape, parent) {
             return;
         }
         // Halftone: the object as drawn with all its other effects, on a
@@ -2676,7 +2747,7 @@ impl Renderer<'_> {
                 // Drawn much smaller than its pixels: from a reduced level
                 // of the picture near the size drawn (#853).
                 let level = bitmap_level(full);
-                if let Some(img) = image_cache::decode_level(png, level) {
+                if let Some(img) = image_cache::decode_level_shown(png, level, self.flags.draft) {
                     let m = if level == 0 {
                         full.as_coeffs()
                     } else {
@@ -6463,10 +6534,15 @@ fn blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizonta
                 acc[c] += src[p + c] as u32;
             }
         }
+        // Rounded to the nearest level, not down: six passes rounding
+        // down took up to three levels off every colour and the alpha, so
+        // a blurred object came out darker and thinner at its soft edge,
+        // in steps (#4666).
+        let half = span / 2;
         for i in 0..inner {
             let d = idx(o, i);
             for c in 0..4 {
-                dst[d + c] = (acc[c] / span) as u8;
+                dst[d + c] = ((acc[c] + half) / span) as u8;
             }
             let add = idx(o, (i + r + 1).min(inner - 1));
             let sub = idx(o, i.saturating_sub(r));
@@ -6596,7 +6672,7 @@ fn for_rows(
             let per = rows.div_ceil(threads);
             std::thread::scope(|scope| {
                 for (k, chunk) in px.chunks_mut(per * w).enumerate() {
-                    scope.spawn(move || {
+                    tracedraw_core::workers::spawn_scoped(scope, move || {
                         for (i, line) in chunk.chunks_mut(w).enumerate() {
                             row((k * per + i) as u32, line);
                         }
@@ -6896,7 +6972,7 @@ fn raster_triangles(buf: &mut [[u8; 4]], w: usize, tris: &[[MeshVertex; 3]]) {
             let per = rows.div_ceil(threads);
             std::thread::scope(|scope| {
                 for (k, band) in buf.chunks_mut(per * w).enumerate() {
-                    scope.spawn(move || paint_band(band, k * per));
+                    tracedraw_core::workers::spawn_scoped(scope, move || paint_band(band, k * per));
                 }
             });
             return;
@@ -8352,6 +8428,44 @@ mod tests {
         assert!(paper.iter().all(|c| *c > 245), "white over the paper: {paper:?}");
     }
 
+    /// The white paper under the objects stays a pixel inside the page's
+    /// edges, wherever the edges fall between pixels: the window draws
+    /// the page border just outside the page, and paper a pixel past
+    /// the edge covered the border's left side (#5061).
+    #[test]
+    fn the_white_paper_stays_inside_the_page_edges() {
+        let (doc, page) = doc_with(Vec::new());
+        for (ox, oy) in [(20.0, 230.0), (20.4, 230.6), (20.6, 229.4), (19.5, 230.5)] {
+            let opts = RenderOptions {
+                width: 300,
+                height: 300,
+                view: ViewTransform {
+                    zoom: 2.0,
+                    origin_x: ox,
+                    origin_y: oy,
+                    stretch_y: 1.0,
+                },
+                paper: true,
+                ..RenderOptions::default()
+            };
+            let img = render_page(&doc, page, &opts).expect("render");
+            let alpha = |x: u32, y: u32| img.pixel(x, y).expect("pixel").alpha();
+            // The page: x from ox to ox + 200, y from oy - 200 to oy.
+            let (l, r) = (ox.floor() as u32, (ox + 200.0).ceil() as u32 - 1);
+            let (t, b) = ((oy - 200.0).floor() as u32, oy.ceil() as u32 - 1);
+            let my = ((t + b) / 2) as u32;
+            let mx = ((l + r) / 2) as u32;
+            for x in [l.saturating_sub(1), l, r, r + 1] {
+                assert_eq!(alpha(x, my), 0, "({ox}, {oy}) column {x}");
+            }
+            for y in [t.saturating_sub(1), t, b, b + 1] {
+                assert_eq!(alpha(mx, y), 0, "({ox}, {oy}) row {y}");
+            }
+            assert_eq!(alpha(l + 2, my), 255, "({ox}, {oy}) paper");
+            assert_eq!(alpha(mx, t + 2), 255, "({ox}, {oy}) paper");
+        }
+    }
+
     /// An object with a fountain transparency casts the whole shadow
     /// of its shape, the same as without the transparency. The shadow
     /// was drawn through the transparency's mask, which past the
@@ -8533,6 +8647,28 @@ mod tests {
         assert_eq!(at(&warped, 60.0, 66.0), (0, 0, 255));
         assert_eq!(at(&warped, 8.0, 23.0), (255, 0, 0));
         assert_eq!(at(&warped, 92.0, 23.0), (0, 0, 255));
+    }
+
+    /// #4666: the blur keeps the amount of colour and coverage: a white
+    /// square on nothing, blurred, adds up to the same alpha and stays
+    /// white where it spreads (rounding down took levels off each pass).
+    #[test]
+    fn a_blur_keeps_coverage_and_colour() {
+        let mut pm = Pixmap::new(80, 80).expect("pixmap");
+        pm.fill_rect(
+            tiny_skia::Rect::from_xywh(30.0, 30.0, 20.0, 20.0).expect("rect"),
+            &Paint { shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::WHITE), ..Default::default() },
+            Transform::identity(),
+            None,
+        );
+        let mass = |pm: &Pixmap| pm.data().chunks(4).map(|p| u64::from(p[3])).sum::<u64>();
+        let before = mass(&pm);
+        box_blur_passes(&mut pm, 6, 3);
+        let after = mass(&pm);
+        let lost = before.abs_diff(after) as f64 / before as f64;
+        assert!(lost < 0.005, "{before} {after}");
+        // Premultiplied white: colour equals alpha wherever it spreads.
+        assert!(pm.data().chunks(4).all(|p| p[0].abs_diff(p[3]) <= 1));
     }
 
     /// #4947: moving the points as they go to the rasterizer gives the
