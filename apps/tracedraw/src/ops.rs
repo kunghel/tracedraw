@@ -167,6 +167,84 @@ impl Default for GridArrange {
     }
 }
 
+/// Bands of `boxes` along x (`across`: columns) or y (rows): indexes
+/// into `boxes`, the bands in order of position (columns left to right,
+/// rows top to bottom). A box joins a band when its centre lies inside
+/// the band's extent and the band's centre inside the box, so boxes a
+/// little out of line still share their column or row, and a box that
+/// stands between two bands starts its own.
+fn bands(boxes: &[Rect], across: bool) -> Vec<Vec<usize>> {
+    let lo = |b: &Rect| if across { b.x0 } else { b.y0 };
+    let hi = |b: &Rect| if across { b.x1 } else { b.y1 };
+    let mid = |b: &Rect| (lo(b) + hi(b)) / 2.0;
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| mid(&boxes[a]).total_cmp(&mid(&boxes[b])));
+    // Each band: its members, extent and sum of centres.
+    let mut out: Vec<(Vec<usize>, f64, f64, f64)> = Vec::new();
+    for i in order {
+        let b = &boxes[i];
+        let joins = out.last().is_some_and(|(m, l, h, sum)| {
+            let centre = sum / m.len() as f64;
+            mid(b) >= *l && mid(b) <= *h && centre >= lo(b) && centre <= hi(b)
+        });
+        match out.last_mut() {
+            Some((m, l, h, sum)) if joins => {
+                m.push(i);
+                *l = l.min(lo(b));
+                *h = h.max(hi(b));
+                *sum += mid(b);
+            }
+            _ => out.push((vec![i], lo(b), hi(b), mid(b))),
+        }
+    }
+    let mut bands: Vec<Vec<usize>> = out.into_iter().map(|(m, ..)| m).collect();
+    // Rows go from the top down (y grows upwards).
+    if !across {
+        bands.reverse();
+    }
+    bands
+}
+
+/// Space by rows and columns (#5180): the moves that put `boxes` into
+/// the rows and columns they stand in now, `gap_x` apart from one column
+/// to the next and `gap_y` from one row to the next, edge to edge. Each
+/// column is as wide as its widest box and each row as tall as its
+/// tallest; every box keeps its row and column (an empty place in a
+/// row stays empty) and sits at the centre of its cell, so the grid
+/// lines up across. The top left corner of the boxes stays put. One move
+/// a box, in the order of `boxes`.
+pub(crate) fn rows_columns_plan(boxes: &[Rect], gap_x: f64, gap_y: f64) -> Vec<Vec2> {
+    let mut moves = vec![Vec2::ZERO; boxes.len()];
+    if boxes.len() < 2 || boxes.iter().any(|b| !b.is_finite()) {
+        return moves;
+    }
+    let gap_x = if gap_x.is_finite() { gap_x } else { 0.0 };
+    let gap_y = if gap_y.is_finite() { gap_y } else { 0.0 };
+    let cols = bands(boxes, true);
+    let rows = bands(boxes, false);
+    let left = boxes.iter().map(|b| b.x0).fold(f64::INFINITY, f64::min);
+    let top = boxes.iter().map(|b| b.y1).fold(f64::NEG_INFINITY, f64::max);
+    let mut cx = vec![0.0; boxes.len()];
+    let mut x = left;
+    for col in &cols {
+        let w = col.iter().map(|&i| boxes[i].width()).fold(0.0, f64::max);
+        for &i in col {
+            cx[i] = x + w / 2.0;
+        }
+        x += w + gap_x;
+    }
+    let mut y = top;
+    for row in &rows {
+        let h = row.iter().map(|&i| boxes[i].height()).fold(0.0, f64::max);
+        for &i in row {
+            let c = boxes[i].center();
+            moves[i] = Vec2::new(cx[i] - c.x, y - h / 2.0 - c.y);
+        }
+        y -= h + gap_y;
+    }
+    moves
+}
+
 fn gap_x_of(g: &GridArrange) -> f64 {
     if g.gap_x.is_finite() {
         g.gap_x.max(0.0)
@@ -204,7 +282,7 @@ fn fin_pos(v: f64) -> f64 {
 impl App {
     /// The box Align and Distribute use for `s`: its bounds, grown by
     /// half its outline width with Use Outline.
-    fn align_box(&self, s: &Shape) -> Rect {
+    pub(crate) fn align_box(&self, s: &Shape) -> Rect {
         let b = self.visual_bounds(s);
         match (&s.stroke, self.align_use_outline) {
             (Some(st), true) if st.width.is_finite() && st.width > 0.0 => {
@@ -258,7 +336,15 @@ impl App {
         let target: Rect = match to {
             _ if how == Align::CenterPage => page,
             AlignTo::ActiveObject if shapes.len() > 1 => {
-                shapes.last().map(|s| self.align_box(s)).unwrap_or(page)
+                // The key object when one is marked (#5033), else the
+                // last selected.
+                let key = self.key_object_in_selection();
+                shapes
+                    .iter()
+                    .find(|s| Some(s.id) == key)
+                    .or(shapes.last())
+                    .map(|s| self.align_box(s))
+                    .unwrap_or(page)
             }
             AlignTo::ActiveObject | AlignTo::PageEdge | AlignTo::Grid => page,
             AlignTo::PageCenter => Rect::new(c.x, c.y, c.x, c.y),
@@ -317,6 +403,89 @@ impl App {
             Align::CenterH
         };
         self.align_with(how, crate::ops2::AlignTo::PageCenter);
+    }
+
+    /// The line Align Text Baselines (`top` false) or Align Text Tops
+    /// (`top` true) lines `s` up by, as a height on the page (#5192): a
+    /// text's first baseline, or the top of its first line (the font's
+    /// ascent above that baseline), whatever letters it holds; any other
+    /// object's bottom or top edge.
+    pub(crate) fn text_line_y(&self, s: &Shape, top: bool) -> Option<f64> {
+        if matches!(s.kind, ShapeKind::Text { .. }) {
+            let parent = self.doc().parent_transform(s.id).unwrap_or(Affine::IDENTITY);
+            if let Some((layout, to_page)) = crate::text_editing::layout_of_text_shape(s, parent)
+            {
+                if let Some(line) = layout.lines.first() {
+                    let x = line.edges.first().copied().unwrap_or(0.0);
+                    let y = if top {
+                        line.baseline + line.ascent
+                    } else {
+                        line.baseline
+                    };
+                    let p = to_page * Point::new(x, y);
+                    if p.y.is_finite() {
+                        return Some(p.y);
+                    }
+                }
+            }
+        }
+        let b = self.align_box(s);
+        let y = if top { b.y1 } else { b.y0 };
+        y.is_finite().then_some(y)
+    }
+
+    /// Text > Baseline > Align Text Baselines or Align Text
+    /// Tops (#5192): the selected objects move up or down until their
+    /// first baselines (or the tops of their first lines) are level with
+    /// the last-selected object's, so texts of different sizes and letters
+    /// sit on one line. Needs two objects.
+    pub fn align_text_lines(&mut self, top: bool) {
+        let shapes = self.selected_shapes();
+        if shapes.len() < 2 {
+            return;
+        }
+        let Some(target) = shapes.last().and_then(|s| self.text_line_y(s, top)) else {
+            return;
+        };
+        let mut cmds = Vec::new();
+        for s in &shapes[..shapes.len() - 1] {
+            let Some(y) = self.text_line_y(s, top) else {
+                continue;
+            };
+            let d = target - y;
+            if d.abs() > 1e-9 {
+                cmds.push(Command::TransformShapes {
+                    shapes: vec![s.id],
+                    transform: Affine::translate(Vec2::new(0.0, d)),
+                });
+            }
+        }
+        if !cmds.is_empty() {
+            let _ = self.run_batch_keeping_lines("Align", &cmds);
+        }
+    }
+
+    /// The key object (#5033) while it is one of two or more selected
+    /// objects; a selection without it has none.
+    pub fn key_object_in_selection(&self) -> Option<ShapeId> {
+        let k = self.key_object?;
+        (self.selection.len() >= 2 && self.selection.contains(&k)).then_some(k)
+    }
+
+    /// Alt+click on `id` among two or more selected objects (#5033): it
+    /// becomes the key object, or stops being it when it was already.
+    /// Returns false (nothing done) when `id` is not selected or fewer
+    /// than two objects are.
+    pub fn toggle_key_object(&mut self, id: ShapeId) -> bool {
+        if self.selection.len() < 2 || !self.selection.contains(&id) {
+            return false;
+        }
+        self.key_object = if self.key_object_in_selection() == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+        true
     }
 
     /// Distribute between the outermost selected objects (the menu).
@@ -409,20 +578,8 @@ impl App {
         let (first, last) = (boxes[0].1, boxes[n - 1].1);
         let page = self.page_rect();
         let (e0, e1) = (lo(&page), hi(&page));
-        let mut cmds = Vec::new();
-        let mut shift = |s: &Shape, d: f64| {
-            if d.abs() > 1e-9 {
-                let v = if horizontal {
-                    Vec2::new(d, 0.0)
-                } else {
-                    Vec2::new(0.0, d)
-                };
-                cmds.push(Command::TransformShapes {
-                    shapes: vec![s.id],
-                    transform: Affine::translate(v),
-                });
-            }
-        };
+        let mut moves: Vec<(ShapeId, f64)> = Vec::new();
+        let mut shift = |s: &Shape, d: f64| moves.push((s.id, d));
         if kind == 3 {
             let total: f64 = boxes.iter().map(|(_, b)| hi(b) - lo(b)).sum();
             let (start, end) = match to {
@@ -458,8 +615,60 @@ impl App {
                 shift(s, k0 + step * i as f64 - key(b));
             }
         }
+        // A set distance apart with a key object (#5033): the key stays
+        // where it is and the others line up either side of it.
+        if to == DistributeTo::Spacing {
+            if let Some(k) = self.key_object_in_selection() {
+                if let Some(&(_, dk)) = moves.iter().find(|(id, _)| *id == k) {
+                    for m in &mut moves {
+                        m.1 -= dk;
+                    }
+                }
+            }
+        }
+        let cmds: Vec<Command> = moves
+            .into_iter()
+            .filter(|(_, d)| d.abs() > 1e-9 && d.is_finite())
+            .map(|(id, d)| {
+                let v = if horizontal {
+                    Vec2::new(d, 0.0)
+                } else {
+                    Vec2::new(0.0, d)
+                };
+                Command::TransformShapes {
+                    shapes: vec![id],
+                    transform: Affine::translate(v),
+                }
+            })
+            .collect();
         if !cmds.is_empty() {
             let _ = self.run_batch_keeping_lines("Distribute", &cmds);
+        }
+    }
+
+    /// Align and Distribute > Space by rows and columns (#5180): the
+    /// selected objects stay in the rows and columns they stand in and
+    /// go `gap_x` apart from column to column and `gap_y` from row to
+    /// row (mm, edge to edge), lined up across the grid; see
+    /// [`rows_columns_plan`]. One undo step.
+    pub fn space_rows_and_columns(&mut self, gap_x: f64, gap_y: f64) {
+        let shapes = self.selected_shapes();
+        if shapes.len() < 2 {
+            return;
+        }
+        let boxes: Vec<Rect> = shapes.iter().map(|s| self.align_box(s)).collect();
+        let moves = rows_columns_plan(&boxes, gap_x, gap_y);
+        let cmds: Vec<Command> = shapes
+            .iter()
+            .zip(moves)
+            .filter(|(_, d)| d.hypot() > 1e-9)
+            .map(|(s, d)| Command::TransformShapes {
+                shapes: vec![s.id],
+                transform: Affine::translate(d),
+            })
+            .collect();
+        if !cmds.is_empty() {
+            let _ = self.run_batch_keeping_lines("Space Rows and Columns", &cmds);
         }
     }
 
@@ -1604,6 +1813,7 @@ impl App {
             .and_then(|n| n.to_str())
             .map(String::from)
             .filter(|_| !dropped);
+        let frame_name = name.clone();
         // At the resolution the file records, else 96 dpi; a picture its
         // orientation stands upright has its across and down swapped.
         let dpi = crate::image_dpi::resolution(&bytes).map(|(x, y)| {
@@ -1666,7 +1876,84 @@ impl App {
                 data: vec![("bitmap.link".into(), path.display().to_string())],
             });
         }
+        // A TIFF of several pictures (#5012): the first one is placed, the
+        // others each on a page of its own after the page in use, each
+        // page the size of its picture, with the same undo step.
+        self.add_tiff_frame_pages(&bytes, frame_name.as_deref());
         self.select(vec![id]);
+    }
+
+    /// The pictures after the first of a multi-picture TIFF `bytes`, each
+    /// on a new page of its size (its pixels at the resolution it
+    /// records, else 96 dpi) put after the page in use, in their order;
+    /// joined to the undo step just made. Returns the pages added.
+    pub fn add_tiff_frame_pages(&mut self, bytes: &[u8], name: Option<&str>) -> usize {
+        let frames = crate::bitmap_file::tiff_frame_count(bytes);
+        if frames < 2 {
+            return 0;
+        }
+        let at = self
+            .doc()
+            .pages
+            .iter()
+            .position(|p| p.id == self.page)
+            .map_or(self.doc().pages.len(), |i| i + 1);
+        let mut cmds = Vec::new();
+        let mut unread = 0;
+        for frame in 1..frames {
+            let Some((pic, dpi)) = crate::bitmap_file::read_tiff_frame(bytes, frame) else {
+                unread += 1;
+                continue;
+            };
+            let (w, h) = pic.rgba.dimensions();
+            let mode = pic.mode;
+            let png = if mode != crate::bitmap_file::FileMode::Rgb {
+                crate::bitmap_file::encode_as(&pic.rgba, mode)
+            } else {
+                crate::bitmap_fx::encode(&pic.rgba)
+            };
+            let Some(png) = png else {
+                unread += 1;
+                continue;
+            };
+            let (dx, dy) =
+                dpi.unwrap_or((crate::image_dpi::DEFAULT_DPI, crate::image_dpi::DEFAULT_DPI));
+            let (mm_w, mm_h) = (w as f64 * 25.4 / dx, h as f64 * 25.4 / dy);
+            if !(mm_w > 0.0 && mm_h > 0.0 && mm_w.is_finite() && mm_h.is_finite()) {
+                unread += 1;
+                continue;
+            }
+            let mut shape = Shape::new(
+                self.engine.new_shape_id(),
+                ShapeKind::Bitmap {
+                    rect: Rect::new(0.0, 0.0, mm_w, mm_h),
+                    width_px: w,
+                    height_px: h,
+                    png: png.into(),
+                    fx: None,
+                },
+            );
+            shape.stroke = None;
+            shape.name = name.map(|n| format!("{n} ({})", frame + 1));
+            cmds.push(Command::InsertPage {
+                at: at + cmds.len(),
+                name: None,
+                size: tracedraw_core::Size::new(mm_w, mm_h),
+                layer: None,
+                shapes: vec![shape],
+            });
+        }
+        let added = cmds.len();
+        if added > 0 {
+            if let Err(e) = self.engine.amend_batch("Import", &cmds) {
+                self.status = e.to_string();
+                return 0;
+            }
+        }
+        if unread > 0 {
+            self.status = crate::i18n::trf("status.tiff_frames_unread", &[("n", &unread.to_string())]);
+        }
+        added
     }
 
     /// Double-clicking the Rectangle tool: a rectangle exactly the size of
@@ -2629,6 +2916,26 @@ impl App {
         let attrs = match op {
             Shaping::FrontMinusBack => ordered.last().cloned().unwrap_or(target.clone()),
             Shaping::BackMinusFront => ordered[0].clone(),
+            // Intersect of a plain object with a group of artwork: the
+            // group's objects are what is kept, cut to the object, as
+            // with the group as the target (#5153).
+            Shaping::Intersect
+                if pieces.is_empty()
+                    && !open_target
+                    && !matches!(
+                        target.kind,
+                        ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::Bitmap { .. }
+                    ) =>
+            {
+                let groups: Vec<&Shape> = ordered
+                    .iter()
+                    .filter(|s| s.id != target.id && matches!(s.kind, ShapeKind::Group { .. }))
+                    .collect();
+                match groups[..] {
+                    [g] if ordered.len() == 2 => g.clone(),
+                    _ => target.clone(),
+                }
+            }
             _ => target.clone(),
         };
         let Some(layer) = self.active_layer() else {
@@ -2817,6 +3124,83 @@ impl App {
                 return;
             }
             Shape::new(id, ShapeKind::Group { children })
+        } else if op == Shaping::Intersect && pieces.is_empty() {
+            // Intersect with a group of artwork keeps the artwork: each of
+            // its objects cut to the other objects, with its own fill and
+            // outline, in its order, a clip frame keeping what it holds;
+            // the result was one curve with the attributes of the group's
+            // first object, the lettering and the clip frames' contents
+            // lost (#5153).
+            let cutter = ordered
+                .iter()
+                .zip(&paths)
+                .filter(|(s, _)| s.id != attrs.id)
+                .map(|(_, p)| p.clone())
+                .reduce(|a, b| overlay(&a, &b, Op::Intersect))
+                .unwrap_or_default();
+            let mut children = Vec::new();
+            for leaf in &leaves {
+                if let Some((frame, contents)) = clip_frame_parts(leaf) {
+                    let p = overlay(&shaping_area(&frame), &cutter, Op::Intersect);
+                    if p.elements().is_empty() {
+                        continue;
+                    }
+                    let mut f = Shape::new(
+                        self.engine.new_shape_id(),
+                        ShapeKind::Path {
+                            path: p,
+                            closed: true,
+                        },
+                    );
+                    f.fill = frame.fill.for_result(frame.transform, &f.page_path());
+                    f.stroke = frame.stroke.clone();
+                    f.opacity = frame.opacity;
+                    let contents = contents
+                        .into_iter()
+                        .map(|c| {
+                            let nid = self.engine.new_shape_id();
+                            crate::app::reid_pub(c, nid, &mut self.engine)
+                        })
+                        .collect();
+                    let mut clip = Shape::new(
+                        self.engine.new_shape_id(),
+                        ShapeKind::ClipFrame {
+                            frame: Box::new(f),
+                            contents,
+                        },
+                    );
+                    clip.opacity = leaf.opacity;
+                    children.push(clip);
+                    continue;
+                }
+                let p = overlay(&shaping_area(leaf), &cutter, Op::Intersect);
+                if p.elements().is_empty() {
+                    continue;
+                }
+                let mut piece = Shape::new(
+                    self.engine.new_shape_id(),
+                    ShapeKind::Path {
+                        path: p,
+                        closed: true,
+                    },
+                );
+                piece.fill = leaf.fill.for_result(leaf.transform, &piece.page_path());
+                piece.stroke = leaf.stroke.clone();
+                piece.opacity = leaf.opacity;
+                children.push(piece);
+            }
+            match children.len() {
+                0 => {
+                    self.status = crate::i18n::tr("status.shaping_empty");
+                    return;
+                }
+                1 => {
+                    let mut one = children.remove(0);
+                    one.id = id;
+                    one
+                }
+                _ => Shape::new(id, ShapeKind::Group { children }),
+            }
         } else {
             // Weld and Intersect with a group: the attributes of its
             // first object with a fill (else its first).
@@ -3004,6 +3388,63 @@ mod smoke_tests {
         geometry::{Point, Rect, Shape as _},
         TextAlign,
     };
+
+    /// #5192: Align Text Baselines puts texts of different sizes on one
+    /// baseline, whatever letters they hold (a "y" hangs below it), and
+    /// Align Text Tops levels the tops of their first lines; the last
+    /// selected text stays put; a rectangle goes by its bottom or top.
+    #[test]
+    fn texts_align_by_their_baselines_or_tops() {
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        let mut text = |app: &mut App, s: &str, size: f64, at: Point| {
+            app.new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new(s, "Arial", size)],
+                origin: at,
+                frame: None,
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            })
+            .expect("a text")
+        };
+        let small = text(&mut app, "yyy", 12.0, Point::new(20.0, 50.0));
+        let big = text(&mut app, "ABC", 48.0, Point::new(80.0, 120.0));
+        let line = |app: &App, id, top| {
+            let s = app.doc().shape_on_page(id).expect("text");
+            app.text_line_y(&s, top).expect("a line")
+        };
+        let base_big = line(&app, big, false);
+        app.select(vec![small, big]);
+        app.align_text_lines(false);
+        assert!((line(&app, small, false) - base_big).abs() < 1e-6);
+        assert!((line(&app, big, false) - base_big).abs() < 1e-9, "the target stays");
+        app.undo();
+        let top_big = line(&app, big, true);
+        assert!(top_big > base_big, "the top line is above the baseline");
+        app.select(vec![small, big]);
+        app.align_text_lines(true);
+        assert!((line(&app, small, true) - top_big).abs() < 1e-6);
+        // A rectangle goes by its own bottom.
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![r, big]);
+        app.align_text_lines(false);
+        let rb = app.doc().shape_on_page(r).expect("rect").bounds().y0;
+        assert!((rb - base_big).abs() < 1e-6, "{rb} {base_big}");
+        // One object: nothing to line up with.
+        app.select(vec![r]);
+        app.align_text_lines(true);
+        let rb2 = app.doc().shape_on_page(r).expect("rect").bounds().y0;
+        assert!((rb2 - rb).abs() < 1e-12);
+    }
 
     /// Arrange in Grid (#3489): different objects go into rows of the
     /// chosen number of cells, in the order they were selected, each at

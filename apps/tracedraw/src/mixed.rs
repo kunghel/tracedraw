@@ -256,6 +256,30 @@ pub fn transparency_mixed(ts: &[ShapeTransparency]) -> Vec<TransparencyField> {
     out
 }
 
+/// The fill and outline a shape is seen with: a text's characters' own
+/// when every character with text carries the same one (#5317), else the
+/// object's.
+fn shown_text_paint(s: &Shape) -> (Fill, Option<Stroke>) {
+    let mut fill = s.fill.clone();
+    let mut stroke = s.stroke.clone();
+    if let ShapeKind::Text { spans, .. } = &s.kind {
+        let mut inked = spans.iter().filter(|sp| !sp.text.is_empty());
+        if let Some(first) = inked.clone().next() {
+            if let Some(f) = &first.fill {
+                if inked.clone().all(|sp| sp.fill.as_ref() == Some(f)) {
+                    fill = f.clone();
+                }
+            }
+            if let Some(o) = &first.outline {
+                if inked.all(|sp| sp.outline.as_ref() == Some(o)) {
+                    stroke = (o.width > 0.0).then(|| o.clone());
+                }
+            }
+        }
+    }
+    (fill, stroke)
+}
+
 impl App {
     /// The objects the selection's fill and outline editors show and
     /// change: the selected objects, a group standing for what is in it.
@@ -271,6 +295,20 @@ impl App {
             }
         }
         None
+    }
+
+    /// The fill and outline the status bar shows (#5317): the selected
+    /// characters' own while text is being edited, else the first painted
+    /// object's, where a text whose every character has the same colour
+    /// (or outline) of its own shows that one, as it is drawn. `None`
+    /// with nothing selected.
+    pub fn status_paint(&self) -> Option<(Fill, Option<Stroke>)> {
+        if let Some(fill) = self.text_selection_fill() {
+            let stroke = self.text_selection_stroke().flatten();
+            return Some((fill, stroke));
+        }
+        let s = self.first_paint_target()?;
+        Some(shown_text_paint(&s))
     }
 
     /// Whether the painted objects of the selection overprint their fill
@@ -516,7 +554,8 @@ impl App {
         let Some(m) = want else {
             return;
         };
-        let (mut set, _, mixed, has) = crate::ui::toolbar::transparency_state(self);
+        let was = crate::ui::toolbar::transparency_state(self);
+        let (mut set, _, mixed, has) = was.clone();
         if !has || (set.merge == m && !mixed.contains(&TransparencyField::Merge)) {
             return;
         }
@@ -525,11 +564,67 @@ impl App {
         set.merge = m;
         self.patch_transparency(&set, &[TransparencyField::Merge]);
         self.live_merge = Some((m, saved, owner));
+        self.live_merge_was = Some(was);
+    }
+
+    /// Show the arrowhead `want` (end, head) on the selected outlines while
+    /// the Properties list of arrowheads points at it, as a preview the
+    /// history does not keep (#5097); `None` shows them as they are.
+    /// `frame` is the frame asking, so a preview nobody asks for any more
+    /// (the docker closed) ends (`end_stale_arrow_preview`).
+    pub fn preview_arrowhead(&mut self, want: Option<(bool, tracedraw_core::Arrowhead)>, frame: u64) {
+        let shown = self.live_arrow.as_ref().map(|(e, a, _)| (*e, a.clone()));
+        if shown == want {
+            if let Some(l) = self.live_arrow.as_mut() {
+                l.2 = frame;
+            }
+            return;
+        }
+        self.end_arrow_preview();
+        let Some((end, head)) = want else {
+            return;
+        };
+        let base = self.first_paint_target().and_then(|s| s.stroke);
+        let Some(mut stroke) = base.clone() else {
+            return;
+        };
+        let field = if end {
+            stroke.end_arrow = head.clone();
+            tracedraw_core::patch::StrokeField::EndArrow
+        } else {
+            stroke.start_arrow = head.clone();
+            tracedraw_core::patch::StrokeField::StartArrow
+        };
+        self.engine.begin_preview();
+        self.palette_hold = true;
+        let _ = self.patch_selection_stroke_as(&base, &Some(stroke), &[field]);
+        self.palette_hold = false;
+        self.live_arrow = Some((end, head, frame));
+    }
+
+    /// End an arrowhead preview: the selection as it was, the history
+    /// untouched.
+    pub fn end_arrow_preview(&mut self) {
+        if self.live_arrow.take().is_some() {
+            self.engine.withdraw_preview();
+        }
+    }
+
+    /// End an arrowhead preview no list asked for in the last frames.
+    pub fn end_stale_arrow_preview(&mut self, frame: u64) {
+        if self
+            .live_arrow
+            .as_ref()
+            .is_some_and(|(_, _, at)| frame > at + 1)
+        {
+            self.end_arrow_preview();
+        }
     }
 
     /// End a merge mode preview: the selection as it was, the history
     /// untouched.
     pub fn end_merge_preview(&mut self) {
+        self.live_merge_was = None;
         if self.live_merge.take().is_some() {
             self.engine.withdraw_preview();
         }
@@ -1072,6 +1167,31 @@ mod tests {
         assert_eq!(app.selection_transparency()[0].merge, MergeMode::Normal);
         assert_eq!(app.engine.undo_label(), steps, "no step");
         assert!(!app.engine.in_preview());
+    }
+
+    /// #5181: previewing a merge mode on an object with no transparency
+    /// gave it Uniform for the preview, the bar showed Uniform, grew and
+    /// moved the list out from under the pointer, and the preview went on
+    /// and off. The bar keeps showing what the object had until the
+    /// preview ends.
+    #[test]
+    fn a_merge_mode_preview_leaves_the_bar_as_it_was() {
+        let mut app = App::headless();
+        let (a, _b) = two_rects(&mut app);
+        app.select(vec![a]);
+        let (_, kind, _, _) = crate::ui::toolbar::transparency_state(&app);
+        assert_eq!(kind, Some(0), "no transparency");
+        let list = egui::Id::new("list");
+        app.preview_merge(list, Some(MergeMode::Add));
+        assert!(app.live_merge.is_some(), "previewed");
+        assert_eq!(app.selection_transparency()[0].merge, MergeMode::Add);
+        let (set, kind, _, _) = crate::ui::toolbar::transparency_state(&app);
+        assert_eq!(kind, Some(0), "the bar still shows no transparency");
+        assert_eq!(set.merge, MergeMode::Normal);
+        app.preview_merge(list, None);
+        assert!(app.live_merge_was.is_none());
+        let (_, kind, _, _) = crate::ui::toolbar::transparency_state(&app);
+        assert_eq!(kind, Some(0));
     }
 
     #[test]

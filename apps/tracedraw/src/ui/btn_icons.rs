@@ -283,6 +283,7 @@ fn exact(key: &str) -> Option<Src> {
         "flow.zoom_in" => Src::Pic(Pic::ZoomIn),
         "flow.zoom_out" => Src::Pic(Pic::ZoomOut),
         "flow.zoom_fit" => Src::Pic(Pic::ZoomAll),
+        "pins.fit" => Src::Pic(Pic::ZoomAll),
         // The picture property bar.
         "toolbar.edit_bitmap" => Src::Pic(Pic::EditBitmap),
         "toolbar.replace_bitmap" => Src::B(B::Picture),
@@ -370,7 +371,8 @@ fn exact(key: &str) -> Option<Src> {
         "toolbar.mesh_shuffle" | "docker.scatter_shuffle" => Src::B(B::Shuffle),
         "toolbar.action_reseed" | "layer_fx.reseed" | "layer_fx.new_grain" | "shapegen.new_seed"
         | "impact.shuffle"
-        | "merge.random_draw" => {
+        | "merge.random_draw"
+        | "path_pattern.new_seed" => {
             Src::B(B::Dice)
         }
         "toolbar.builder_add" => Src::B(B::Plus),
@@ -571,11 +573,14 @@ fn exact(key: &str) -> Option<Src> {
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),
+        "tracecut.queue_add" => Src::B(B::Plus),
+        "tracecut.queue_send_next" | "tracecut.queue_send_all" => Src::B(B::Play),
+        "tracecut.queue_clear_sent" => Src::B(B::Clear),
         "print.up_most" => Src::B(B::Cells),
         "border_grommet.banner" => Src::B(B::Wand),
         "menu.tools.tracecut" => Src::Glyph(Glyph::TraceCut),
         // Merge.
-        "merge.place_inside" => Src::Glyph(Glyph::ClipInside),
+        "merge.place_inside" | "contour.clip_into" => Src::Glyph(Glyph::ClipInside),
         "merge.go_to" => Src::B(B::FindNext),
         "merge.create" | "merge.create_document" => Src::B(B::Merge),
         "merge.import_file" => Src::Action(Action::Import),
@@ -584,7 +589,8 @@ fn exact(key: &str) -> Option<Src> {
         "options.reset_origin" => Src::B(B::Target),
         "options.dynamic_add_angle" => Src::B(B::Plus),
         "options.page_look_reset" => Src::B(B::Reset),
-        "options.open_folder" => Src::B(B::Folder),
+        "options.page_look_soft" => Src::Tool(Tool::DropShadow),
+        "options.open_folder" | "menu.window.palette_import_library" => Src::B(B::Folder),
         "quick_export.browse" => Src::B(B::FolderOutline),
         "quick_export.open_folder" => Src::Action(Action::Open),
         "options.clear_folder" => Src::B(B::Clear),

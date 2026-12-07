@@ -153,6 +153,7 @@ pub mod text_bar;
 pub mod text_docker;
 pub mod text_field_menu;
 pub mod text_path_bar;
+pub mod opentype_popup;
 pub mod time_tracker;
 pub mod workflow;
 pub mod trace_dialog;
@@ -187,6 +188,8 @@ pub mod welcome;
 pub mod window_bars;
 pub mod windows;
 pub mod writing_tools;
+#[cfg(test)]
+mod panel_layout_tests;
 
 use crate::app::App;
 use crate::canvas;
@@ -481,6 +484,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.objects_layer_rows.clear();
     app.objects_docker_rect = None;
     app.palette_strip_rects.clear();
+    app.parked_spots_prev = std::mem::take(&mut app.parked_spots);
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
     // Pixels are measured at the active drawing's resolution, distances
@@ -524,7 +528,12 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             Some((app.status.clone(), crate::ui::dialogs::OptionsPage::General));
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
+    crate::ui::dockers::set_arrows_drawn(app.settings.arrowheads_drawn);
     crate::ui::field::set_drag_on_box(app.settings.drag_number_boxes);
+    crate::ui::field::set_tall_fields(app.settings.tall_number_boxes);
+    crate::ui::propbar::set_alt_node_pics(app.settings.alt_node_icons);
+    crate::ui::field::set_value_bars(app.settings.value_bars);
+    crate::ui::propbar::set_names_above(app.settings.propbar_names_above);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
     // F1: the Help page of the open dialog, the docker or the tool.
@@ -537,6 +546,16 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     // The menu bar and an open menu or list take their keys first, so
     // that the arrows never nudge the drawing then (#1839).
     // The preview owns its keys until it returns to the drawing.
+    // One Undo memory budget for all the open drawings (#5006).
+    app.share_undo_budget();
+    // A bar button's shortcut no property bar ran (#5040): the bar is
+    // hidden.
+    if let Some(id) = crate::ui::propbar::age_bar_command() {
+        app.status = crate::i18n::trf(
+            "status.command_unavailable",
+            &[("name", &crate::ui::propbar::bar_command_name(&id))],
+        );
+    }
     if !app.fullscreen_preview {
         keynav::frame(&ctx, app.shortcut_editor.capture.is_some());
         app.keyboard(&ctx);
@@ -1041,6 +1060,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         effect_picker::show(app, &ctx);
         crate::sprayer_presets::library_window(app, &ctx);
         crate::cut_tools::grid_cut_window(app, &ctx);
+        crate::cut_tools::sector_cut_window(app, &ctx);
         crate::perspective_draw::show_bar(app, &ctx);
     }
     update_card::show(app, &ctx);
@@ -1201,6 +1221,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     );
     app.canvas_rect = canvas_rect;
     app.anchor_view(canvas_rect.min);
+    crate::window_drop::note_active(app, ui.ctx());
 
     if app.fit_pending {
         app.view.fit(app.fit_rect(), canvas_rect);
@@ -1393,6 +1414,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         // Light zoom: no glide, one jump a notch.
                         if app.settings.smooth_zoom && !app.settings.light_zoom {
                             let now = ui.input(|i| i.time);
+                            app.zoom_glide.set_eased(app.settings.eased_zoom);
                             app.zoom_glide.add(zoom_glide_notches, step, anchor, now, &app.view);
                         } else {
                             app.zoom_glide.stop();
@@ -1495,6 +1517,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     extrude_bar::draw_handles(app, &painter);
     crop_bar::draw_area(app, &painter, canvas_rect);
     crop_bar::canvas_buttons(app, ui, canvas_rect);
+    opentype_popup::canvas_button(app, ui, canvas_rect);
     canvas::draw_docker_preview(app, &painter);
     crate::step_repeat::draw_preview(app, &painter);
     canvas::draw_live_guides(app, &painter, canvas_rect);
@@ -1507,6 +1530,8 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     context::context_menu(app, ui, &response);
     crate::drop_menu::drop_menu_ui(app, ui);
     crate::fill_tool::node_bar(app, ui);
+    app.end_stale_arrow_preview(ui.ctx().cumulative_pass_nr());
+    crate::color_points::point_bar(app, ui);
     let listen = response.hovered()
         && matches!(app.dialog, crate::ui::dialogs::Dialog::None)
         && !app.editing_text()

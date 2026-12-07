@@ -428,6 +428,57 @@ fn nodes_segments_and_curve_building() {
 }
 
 #[test]
+fn segments_give_their_kind_length_and_points_along_the_curve() {
+    // #5176: a closed curve of one line and one bezier; points along a
+    // segment follow the curve, not the chord between its nodes.
+    let mut app = App::headless();
+    let out = run(
+        &mut app,
+        "ActiveDocument.Unit = cdrMillimeter;
+         const crv = ActiveDocument.CreateCurve();
+         const sp = crv.CreateSubPath(0, 0);
+         sp.AppendLineSegment(40, 0);
+         sp.AppendCurveSegment2(0, 0, 40, 40, 0, 40);
+         sp.Closed = true;
+         const s = ActiveLayer.CreateCurve(crv);
+         const segs = s.Curve.SubPaths.Item(1).Segments;
+         const a = segs.Item(1), b = segs.Item(2);
+         print(segs.Count, s.Curve.Segments.Count, a.Type === cdrLineSegment, b.Type === cdrCurveSegment);
+         print(a.Length.toFixed(3), b.Length > 40, b.StartNode.PositionX, b.EndNode.PositionX, b.EndingControlPointY);
+         const m = b.GetPointPositionAt(0, 0, 0.5, cdrRelativeSegmentOffset);
+         print(m[0].toFixed(3), m[1].toFixed(3));
+         const q = a.GetPointPositionAt(0, 0, 10, cdrAbsoluteSegmentOffset);
+         print(q[0].toFixed(3), q[1].toFixed(3));
+         const e = b.GetPointPositionAt(0, 0, 1, cdrParamSegmentOffset);
+         print(e[0].toFixed(3), e[1].toFixed(3), s.Curve.SubPaths.Item(1).Length.toFixed(3) === s.Curve.Length.toFixed(3));",
+    );
+    assert_eq!(out[0], "2 2 true true");
+    assert_eq!(out[1], "40.000 true 40 0 40");
+    // The curve is symmetric about x = 20: halfway along it is its top.
+    assert_eq!(out[2], "20.000 30.000");
+    assert_eq!(out[3], "10.000 0.000");
+    assert_eq!(out[4], "0.000 0.000 true");
+}
+
+#[test]
+fn layers_move_above_and_below_each_other() {
+    let mut app = App::headless();
+    let out = run(
+        &mut app,
+        "const a = ActivePage.CreateLayer('A'), b = ActivePage.CreateLayer('B');
+         const i = () => [a.Index, b.Index].join(' ');
+         const before = i();
+         a.MoveAbove(b); const up = i();
+         a.MoveBelow(b); print(before, up, i());",
+    );
+    let v: Vec<&str> = out[0].split(' ').collect();
+    // A starts below B, goes above it, then back below.
+    assert!(v[0].parse::<i32>().unwrap() < v[1].parse::<i32>().unwrap(), "{out:?}");
+    assert!(v[2].parse::<i32>().unwrap() > v[3].parse::<i32>().unwrap(), "{out:?}");
+    assert!(v[4].parse::<i32>().unwrap() < v[5].parse::<i32>().unwrap(), "{out:?}");
+}
+
+#[test]
 fn errors_stop_the_macro_and_keep_what_ran() {
     let mut app = App::headless();
     let err = run_vgcore(
@@ -993,5 +1044,31 @@ fn export_ex_writes_the_selection_to_ai_and_dxf() {
     // Only the circle: the page is its size, so the rectangle far away is
     // not in the file.
     assert!(!dxf.contains("LWPOLYLINE") || dxf.matches("LWPOLYLINE").count() <= 1, "{dxf}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5230: `Layer.Import` brings drawings in as well as pictures: an SVG
+/// of two objects comes as one group of both.
+#[test]
+fn layer_import_reads_drawings_too() {
+    let dir = std::env::temp_dir().join(format!("td-vg-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let svg = dir.join("two.svg");
+    std::fs::write(
+        &svg,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm"><rect x="1" y="1" width="5" height="5"/><circle cx="12" cy="5" r="3"/></svg>"#,
+    )
+    .expect("svg");
+    let mut app = App::headless();
+    let path = svg.to_string_lossy().replace('\\', "\\\\");
+    let out = run(
+        &mut app,
+        &format!("var s = ActiveLayer.Import(\"{path}\"); print(s.Shapes.Count);"),
+    );
+    let groups: Vec<Shape> = all(&app)
+        .into_iter()
+        .filter(|s| matches!(&s.kind, ShapeKind::Group { children } if children.len() == 2))
+        .collect();
+    assert_eq!(groups.len(), 1, "{out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

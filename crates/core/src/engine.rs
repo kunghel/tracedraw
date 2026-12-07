@@ -231,6 +231,7 @@ impl Engine {
         };
         let uid_state = &mut e.uid_state;
         let doc = Arc::make_mut(&mut e.doc);
+        doc.fresh_repeated_ids();
         doc.assign_uids(uid_state);
         doc.refresh_text_flow();
         e
@@ -866,6 +867,16 @@ impl Engine {
     pub fn set_max_history_bytes(&mut self, bytes: usize) {
         self.max_history_bytes = bytes;
         self.trim_history();
+    }
+
+    /// The memory limit of the undo steps ([`Self::set_max_history_bytes`]).
+    pub fn max_history_bytes(&self) -> usize {
+        self.max_history_bytes
+    }
+
+    /// How many steps Undo can take back now.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
     }
 
     /// About how much memory the undo and redo steps hold. Only the undo

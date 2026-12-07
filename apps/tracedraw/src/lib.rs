@@ -84,6 +84,7 @@ mod grid_geom;
 mod grid_handles;
 mod drag_copies;
 mod drop_menu;
+mod window_drop;
 mod effect_line;
 #[cfg(test)]
 mod effect_line_tests;
@@ -172,6 +173,7 @@ mod instance;
 mod interaction;
 mod interaction2;
 mod join_tool;
+mod freehand_reshape;
 mod kind_nodes;
 mod knife;
 mod lens;
@@ -190,6 +192,7 @@ mod media;
 mod mesh_tool;
 mod color_points;
 mod text_curve;
+mod number_texts;
 mod text_height;
 mod blur_bar;
 mod trace_sketch;
@@ -252,10 +255,13 @@ mod plugins;
 mod pmd_open;
 mod preflight;
 mod prefs;
+mod print_layout;
 mod print_merge;
 #[cfg(all(unix, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod printer_query;
 mod printers;
+#[cfg(target_os = "windows")]
+mod win_print;
 mod qr;
 mod quick_commands;
 mod raster;
@@ -357,6 +363,7 @@ mod trace_fine;
 mod trace_fit;
 mod trace_fonts;
 mod trace_job;
+mod trace_native;
 mod trace_preview;
 mod trace_progress;
 mod trace_shapes;
@@ -366,10 +373,13 @@ mod trace_text;
 mod curves_to_text;
 #[cfg(test)]
 mod tiny_text_strips_tests;
+#[cfg(test)]
+mod quick_curves_tests;
 mod tracecut;
 mod tracecut_cut;
 mod tracecut_make;
 mod tracecut_nest;
+mod tracecut_queue;
 mod tracecut_send;
 mod ui;
 mod updates;
@@ -511,7 +521,9 @@ pub fn run() -> eframe::Result<()> {
     let (inbox, handed_over) = std::sync::mpsc::channel();
     let mut primary = None;
     if instance::hands_over(&args) {
-        match instance::claim(settings::config_dir().as_deref(), &files, inbox.clone()) {
+        let dir = settings::config_dir();
+        let one_window = settings::one_window_only(dir.as_deref());
+        match instance::claim_with(dir.as_deref(), &files, inbox.clone(), one_window) {
             instance::Claim::HandedOver => return Ok(()),
             instance::Claim::Primary(p) => primary = Some(p),
             instance::Claim::Alone => {}
@@ -1398,6 +1410,8 @@ impl eframe::App for Shell {
         app.refresh_connectors();
         // Callouts follow their text.
         app.refresh_callouts();
+        // Live area objects follow their outlines (#5435).
+        app.refresh_live_areas();
         // Blends follow their end objects.
         app.refresh_blends();
         // Live fits follow their paths and objects.

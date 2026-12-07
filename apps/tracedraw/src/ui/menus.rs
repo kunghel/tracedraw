@@ -415,6 +415,7 @@ pub const NEW_IN_THIS_VERSION: &[&str] = &[
     "menu.text.sort_z_a",
     "menu.text.sort_numbers_up",
     "menu.text.sort_numbers_down",
+    "menu.text.number_texts",
     // Table: Edit in a spreadsheet program.
     "menu.table",
     "menu.table.edit_in_spreadsheet",
@@ -483,6 +484,7 @@ pub const TRACEDRAW_ONLY: &[&str] = &[
     "menu.object.piece_outlines",
     "menu.object.cut_below",
     "menu.object.cut_grid",
+    "menu.object.cut_sectors",
     "menu.object.remove_strays",
     "menu.object.convert_to_ellipse",
     "menu.object.node_add_every",
@@ -1837,7 +1839,7 @@ pub(crate) mod replay {
 
     /// Items that would block on a native file chooser, start another
     /// program (an editor or the web browser) or close the window.
-    const SKIP: [&str; 25] = [
+    const SKIP: [&str; 26] = [
         "menu.tools.plugin_install",
         "menu.object.insert_object_add",
         "menu.object.insert_object_file",
@@ -1861,6 +1863,7 @@ pub(crate) mod replay {
         "menu.bitmaps.edit_bitmap_with",
         "menu.tools.scripts_run",
         "menu.window.palette_open",
+        "menu.window.palette_import_library",
         "menu.window.workspace_export",
         "menu.window.workspace_import",
     ];
@@ -2918,6 +2921,62 @@ mod tests {
         assert!((coeffs(&app)[0] - c0[0]).abs() < 1e-9);
     }
 
+    /// The property bar's buttons take shortcuts too (#5040): a key of
+    /// the user's for Delete Node runs the Shape tool's button as a click
+    /// would, the button is listed with its name, and a key for a button
+    /// the bar does not show says the command cannot run now.
+    #[test]
+    fn property_bar_buttons_take_a_shortcut() {
+        use egui::{Key, Modifiers};
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let id = app
+            .new_shape(ShapeKind::Path {
+                path: tracedraw_core::geometry::BezPath::from_vec(vec![
+                    tracedraw_core::geometry::PathEl::MoveTo((0.0, 0.0).into()),
+                    tracedraw_core::geometry::PathEl::LineTo((50.0, 0.0).into()),
+                    tracedraw_core::geometry::PathEl::LineTo((50.0, 50.0).into()),
+                    tracedraw_core::geometry::PathEl::LineTo((0.0, 50.0).into()),
+                ]),
+                closed: false,
+            })
+            .expect("path");
+        app.select(vec![id]);
+        app.tool = crate::tools::Tool::Shape;
+        let nodes = |app: &App| match &app.doc().shape_on_page(id).expect("path").kind {
+            ShapeKind::Path { path, .. } => path.elements().len(),
+            _ => 0,
+        };
+        let before = nodes(&app);
+        root_frame(&ctx, &mut app, vec![]);
+        let delete = crate::ui::propbar::pic_command(crate::ui::propbar::Pic::DeleteNode);
+        assert!(
+            crate::ui::propbar::seen_bar_commands()
+                .iter()
+                .any(|(k, name)| *k == delete && !name.is_empty()),
+            "the bar's buttons are known by their names"
+        );
+        app.settings.shortcuts.push((delete.clone(), "Alt+Shift+D".into()));
+        app.node_selection = vec![(id, 1)];
+        root_frame(&ctx, &mut app, vec![key(Key::D, Modifiers::ALT | Modifiers::SHIFT)]);
+        root_frame(&ctx, &mut app, vec![]);
+        assert_eq!(nodes(&app), before - 1, "{}", app.status);
+        // A button of another tool's bar: nothing runs, and the status
+        // says so.
+        let fit = crate::ui::propbar::pic_command(crate::ui::propbar::Pic::FitPage);
+        app.settings.shortcuts.push((fit, "Alt+Shift+F".into()));
+        app.status.clear();
+        root_frame(&ctx, &mut app, vec![key(Key::F, Modifiers::ALT | Modifiers::SHIFT)]);
+        for _ in 0..3 {
+            root_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(!app.status.is_empty());
+        assert_eq!(nodes(&app), before - 1);
+        assert!(!crate::ui::propbar::bar_command_name("bar.FitPage").is_empty());
+        assert_eq!(crate::ui::propbar::bar_command_name("bar.SomeNewThing"), "Some New Thing");
+    }
+
     /// A plugin's commands are commands like the menus' own: listed for
     /// Options > Customization under their names, and run by a shortcut
     /// of the user's (#3519).
@@ -3394,10 +3453,10 @@ pub(crate) const MENU_MORE_KEYS: &str = "menu_bar_more_keys";
 
 /// Room kept at the end of a menu bar too short for every title, for the
 /// "More" title (»).
-const MORE_W: f32 = 28.0;
+pub(crate) const MORE_W: f32 = 28.0;
 
 /// A menu title's width on the bar before it was drawn once.
-fn title_width(ui: &Ui, label: &str) -> f32 {
+pub(crate) fn title_width(ui: &Ui, label: &str) -> f32 {
     let text = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_string(),
@@ -3794,7 +3853,9 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
         "",
         app.revert_path().is_some() && app.engine.is_dirty(),
     ) {
-        app.revert();
+        // It drops every change since the save, which Undo cannot
+        // bring back: asked first (#5442).
+        app.dialog = crate::ui::dialogs::Dialog::ConfirmRevert;
     }
     sep(ui);
     todo_sub(ui, "menu.file.acquire_image");
@@ -5265,6 +5326,9 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.cut_grid", "", app.grid_cut_ready()) {
             app.grid_cut.open = true;
         }
+        if item(ui, "menu.object.cut_sectors", "", app.sector_cut_ready()) {
+            app.sector_cut.open = true;
+        }
         if item(ui, "menu.object.remove_strays", "", true) {
             app.remove_strays();
         }
@@ -5928,6 +5992,8 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
             ("menu.text.code_em_dash", "\u{2014}"),
             ("menu.text.code_en_dash", "\u{2013}"),
             ("menu.text.code_optional_hyphen", "\u{00AD}"),
+            // Keeps two letters of a Persian word apart (#5249).
+            ("menu.text.code_zwnj", "\u{200C}"),
             ("menu.text.code_column_break", "\u{000C}"),
             ("menu.text.code_line_break", "\u{2028}"),
         ] {
@@ -6028,6 +6094,18 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
         ) {
             app.toggle_baseline_grid();
         }
+        // Texts lined up by their first baselines or the tops of their
+        // first lines, whatever letters they hold; the last selected one
+        // stays put (#5192).
+        let two = app.selection.len() >= 2;
+        for (key, top) in [
+            ("menu.text.align_text_baselines", false),
+            ("menu.text.align_text_tops", true),
+        ] {
+            if item(ui, key, "", two) {
+                app.align_text_lines(top);
+            }
+        }
     });
     sep(ui);
     // Hyphenation, in one submenu (#4565).
@@ -6065,6 +6143,10 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
     // The size as the height of the capitals (#4094).
     if item(ui, "menu.text.text_height", "", is_text) {
         app.open_text_height();
+    }
+    // The selected texts numbered in a run, as they lie (D#4344).
+    if item(ui, "menu.text.number_texts", "", !app.selection.is_empty()) {
+        app.open_number_texts();
     }
     // The lines of the text in order, each command with a key of its own
     // (#4078).
@@ -6693,6 +6775,9 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
         }
         if item(ui, "menu.window.palette_open", "", true) {
             app.open_palette_file();
+        }
+        if item(ui, "menu.window.palette_import_library", "", true) {
+            app.import_palette_library();
         }
         if item(ui, "menu.window.palette_editor", "", true) {
             app.dialog = Dialog::PaletteEditor(Default::default());

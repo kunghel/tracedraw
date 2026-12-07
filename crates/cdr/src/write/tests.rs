@@ -1,6 +1,6 @@
 use super::*;
 use tracedraw_core::{
-    document::{Layer, Page, ParagraphStyle},
+    document::{Layer, LeadingUnit, Page, ParagraphStyle},
     geometry::Size,
 };
 
@@ -1077,11 +1077,84 @@ fn paragraph_line_spacing_round_trips_from_version_16() {
         else {
             panic!("{v}");
         };
-        let leading: Vec<f64> = tracedraw_core::paragraphs::paragraph_styles(spans, *align, para)
-            .iter()
-            .map(|(_, p)| (p.leading_pct * 1000.0).round() / 1000.0)
-            .collect();
-        assert_eq!(leading, vec![100.0, 150.0, 100.0], "{v}");
+        // As the distance between baselines (Arial has no font file here:
+        // its lines are 1.2 times the 12 point size).
+        let leading: Vec<(LeadingUnit, f64)> =
+            tracedraw_core::paragraphs::paragraph_styles(spans, *align, para)
+                .iter()
+                .map(|(_, p)| (p.leading_unit, (p.leading_pct * 1000.0).round() / 1000.0))
+                .collect();
+        assert_eq!(
+            leading,
+            vec![
+                (LeadingUnit::Points, 14.4),
+                (LeadingUnit::Points, 21.6),
+                (LeadingUnit::Points, 14.4)
+            ],
+            "{v}"
+        );
+    }
+}
+
+/// Line spacing in percent of the character height goes out as the
+/// distance between baselines TraceDraw lays the lines at, on the face's
+/// own line height, with the space before a paragraph at that distance:
+/// as a share of the character height, text in a legacy Hindi face
+/// opened in the other program with its lines about 1.7 times as far
+/// apart (#5308).
+#[test]
+fn line_spacing_goes_out_as_the_distance_between_baselines() {
+    const FONT: &[u8] =
+        include_bytes!("../../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("one\ntwo", "Selawik", 24.0)],
+        TextAlign::Left,
+    );
+    if let ShapeKind::Text { para, .. } = &mut t.kind {
+        para.leading_unit = LeadingUnit::PercentCharHeight;
+        para.leading_pct = 88.0;
+    }
+    doc.pages[0].layers[0].shapes = vec![t];
+    doc.set_ids(ids);
+    let previews = Previews {
+        fonts: vec![FontFace {
+            family: "Selawik".into(),
+            bold: false,
+            italic: false,
+            data: Some(std::sync::Arc::new(FONT.to_vec())),
+        }],
+        ..Default::default()
+    };
+    // Selawik's lines: ascent 2026 and descent 431 of 2048 units.
+    let step_mm: f64 = 24.0 * 25.4 / 72.0 * (2026.0 + 431.0) / 2048.0 * 0.88;
+    let units = (step_mm * 10_000.0).round() as i64;
+    let bytes = document_to_cdr_version_with(&doc, NEWEST_VERSION, &previews);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut page = Vec::new();
+    std::io::Read::read_to_end(&mut z.by_name("content/data/page1.dat").expect("page"), &mut page)
+        .expect("read");
+    let text = String::from_utf8_lossy(&page).replace('\0', "");
+    for member in [
+        format!(r#""interLineSpacing":"{units}""#),
+        format!(r#""beforeParaSpacing":"{units}""#),
+        r#""spacingMethod":"1""#.to_string(),
+    ] {
+        assert!(text.contains(&member), "{member}");
+    }
+    let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+    let ShapeKind::Text {
+        spans, align, para, ..
+    } = &back.pages[0].layers[0].shapes[0].kind
+    else {
+        panic!("text");
+    };
+    for (_, p) in tracedraw_core::paragraphs::paragraph_styles(spans, *align, para) {
+        assert_eq!(p.leading_unit, LeadingUnit::Points);
+        assert!((p.leading_pct * 25.4 / 72.0 - step_mm).abs() < 0.01, "{}", p.leading_pct);
+        assert!(p.space_before.abs() < 0.01, "no extra room: {}", p.space_before);
     }
 }
 
@@ -2679,7 +2752,7 @@ fn version_21_text_records_are_numbered_and_complete() {
         assert_eq!(&t[45..49], &n.to_le_bytes(), "frame number");
         let s = String::from_utf8_lossy(t);
         assert!(
-            s.contains(r#""interLineSpacing":"1000000""#),
+            s.contains(r#""interLineSpacing":"50800""#),
             "complete style"
         );
         assert!(s.contains(r#"{"character":{}}"#), "empty run style");
@@ -7966,6 +8039,33 @@ fn paragraph_text_holds_one_tabs_member_with_its_own_stops() {
     }
 }
 
+/// #5347: a stop with a leader goes out with its leader turned on (1
+/// before its kind, as the files give an index's dotted stop) and the
+/// leader's character in `tabLeaderChar`, and reads back so.
+#[test]
+fn tab_leaders_are_written_and_read_back() {
+    use tracedraw_core::{TabKind, TabStop};
+    let tabs = vec![
+        TabStop {
+            pos: 60.0,
+            kind: TabKind::Right,
+            leader: Some('-'),
+        },
+        TabStop::left(70.0),
+    ];
+    assert_eq!(tab_list(&tabs).as_deref(), Some("1,1,600000|0,0,700000"));
+    assert_eq!(leader_char_code(&tabs), "2d000000");
+    assert_eq!(leader_char_code(&[TabStop::left(5.0)]), "2e000000");
+    let m = tabs_members(&tabs);
+    let back = crate::text::parse_style_string(&format!(
+        r#"{{"paragraph":{{{}"justify":"0"}}}}"#,
+        m
+    ));
+    let t = back.tabs.expect("stops");
+    assert_eq!(t[0].leader, Some('-'));
+    assert_eq!(t[1].leader, None);
+}
+
 /// Artistic text has the text record every artistic text of the files
 /// that program's recent releases save holds (versions 19, 22, 24, 26
 /// and 27: #624, #67, #1683, #1131, #1733, #1484, #1455, #1226, #1297,
@@ -11010,4 +11110,44 @@ fn a_dashed_character_outline_stays_dashed() {
         assert_eq!(drawn.dash, pen.dash, "{v}");
         assert!((drawn.width - 2.0).abs() < 0.01, "{v}: {}", drawn.width);
     }
+    // #5430: the characters' outline in the style string keeps the pen
+    // (width), with the dashes in the object's record: written with
+    // width 0, the program that reads the file drew no outline.
+    let widths = character_outline_widths(&document_to_cdr_version(&doc, 27));
+    assert!(!widths.is_empty() && widths.iter().all(|w| *w > 0), "{widths:?}");
+    // The same for a text whose dashed outline is the object's only.
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut t = text_shape(&mut ids, vec![TextSpan::new("SAMPLE", "Arial", 60.0)], TextAlign::Left);
+    t.stroke = Some(pen.clone());
+    let widths = character_outline_widths(&document_to_cdr_version(&doc_with(vec![t]), 27));
+    assert!(!widths.is_empty() && widths.iter().all(|w| *w > 0), "{widths:?}");
+}
+
+/// The widths of the character outlines of a version 19+ package's
+/// style strings (the members ending `"variableAttributes":"0|0","width"`).
+fn character_outline_widths(bytes: &[u8]) -> Vec<u64> {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
+    let mut out = Vec::new();
+    let key = br#""variableAttributes":"0|0","width":""#;
+    for i in 0..z.len() {
+        let mut e = z.by_index(i).expect("entry");
+        if e.name().expect("name").starts_with("tracedraw/") {
+            continue;
+        }
+        let mut data = Vec::new();
+        e.read_to_end(&mut data).expect("read");
+        let mut at = 0;
+        while let Some(p) = data[at..].windows(key.len()).position(|w| w == key) {
+            let from = at + p + key.len();
+            let digits: String = data[from..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .map(|c| *c as char)
+                .collect();
+            out.push(digits.parse().unwrap_or(0));
+            at = from;
+        }
+    }
+    out
 }

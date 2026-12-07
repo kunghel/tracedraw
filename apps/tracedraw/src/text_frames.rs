@@ -29,6 +29,52 @@ pub const LIVE_REFLOW_OVER: u32 = 3;
 /// milliseconds of shaping.
 pub const LIVE_SHAPE_BYTES: usize = 4000;
 
+/// The frame of a paragraph text made as tall as its lines (#5339):
+/// laid out in a frame of the same width and room to spare, the bottom
+/// of its last line gives the height, one line at least; the top edge
+/// stays where it was (the origin is the frame's bottom left). None
+/// when the height would not change, or for vertical text.
+pub fn grown_frame(
+    spans: &[TextSpan],
+    origin: Point,
+    frame: Size,
+    align: tracedraw_core::TextAlign,
+    para: &tracedraw_core::ParagraphStyle,
+) -> Option<(Point, Size)> {
+    if !(frame.width > 0.0 && frame.height.is_finite()) || para.vertical {
+        return None;
+    }
+    let tall = Size::new(frame.width, frame.height.max(1.0) * 4.0 + 10_000.0);
+    // Laid from the top, wherever the text sits in its frame.
+    let para = tracedraw_core::ParagraphStyle {
+        vertical_align: tracedraw_core::document::VerticalAlign::Top,
+        ..para.clone()
+    };
+    let req = TextRequest {
+        spans,
+        frame: Some(tall),
+        align,
+        para: &para,
+        on_path: None,
+    };
+    let layout = tracedraw_text::fonts().layout(&req);
+    if layout.vertical {
+        return None;
+    }
+    let size_mm = spans.first().map_or(12.0, |s| s.size_pt) * 25.4 / 72.0;
+    let need = layout
+        .lines
+        .iter()
+        .map(|l| l.descent - l.baseline)
+        .fold(0.0f64, f64::max)
+        .max(size_mm * 1.2);
+    if !need.is_finite() || (need - frame.height).abs() < 1e-3 {
+        return None;
+    }
+    let top = origin.y + frame.height;
+    Some((Point::new(origin.x, top - need), Size::new(frame.width, need)))
+}
+
 /// A paragraph text flowed in the frame a drag would give it.
 #[derive(Debug, Clone)]
 pub struct LiveFrame {
@@ -654,6 +700,14 @@ impl App {
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).
     pub fn shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
+        self.shown_text_frames_in(preview, None)
+    }
+
+    /// [`App::shown_text_frames`] reaching `seen` (page space) when given:
+    /// a frame wholly outside it is left out before its overflow is
+    /// worked out, so a page of many frames zoomed into a few pans
+    /// without laying out the rest (#5466).
+    pub fn shown_text_frames_in(&self, preview: Option<Affine>, seen: Option<Rect>) -> Vec<ShownFrame> {
         let editing = self.text_edit.as_ref().map(|te| te.shape);
         if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
             return Vec::new();
@@ -684,6 +738,15 @@ impl App {
                 live = self.live_frame(s.id, t);
             } else if let Some(t) = preview.filter(|_| selected) {
                 c = c.map(|p| t * p);
+            }
+            if let Some(seen) = seen {
+                let mut b = Rect::from_points(c[0], c[0]);
+                for p in &c[1..] {
+                    b = b.union_pt(*p);
+                }
+                if !b.overlaps(seen) {
+                    return;
+                }
             }
             let receives = self.prev_frame(s.id).is_some();
             let empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
@@ -718,6 +781,43 @@ mod tests {
         app.finish_text();
         app.select(vec![id]);
         id
+    }
+
+    /// Options > Text > Frames grow with their text (#5339): typing into
+    /// a frame takes it to the height of its lines, its top edge and
+    /// width kept; off, the frame keeps its size.
+    #[test]
+    fn a_frame_grows_and_shrinks_with_its_text_when_asked() {
+        for on in [false, true] {
+            let mut app = App::headless();
+            tracedraw_text::install();
+            app.settings.text_frames_grow = on;
+            app.start_text(Point::new(20.0, 20.0), Some(Size::new(30.0, 8.0)));
+            for c in "Some words to flow in the frame on many lines".chars() {
+                app.text_insert(&c.to_string());
+            }
+            let id = app.selection[0];
+            let (top_left, size) = frame_of(&app, id);
+            let corners = app.doc().find_shape(id).and_then(|s| s.text_frame_corners());
+            let top = corners.map(|c| c[3].y.max(c[0].y)).expect("corners");
+            if on {
+                assert!(size.height > 8.0 + 1.0, "grown: {size:?}");
+                assert!((size.width - 30.0).abs() < 1e-9);
+                assert!(!app.text_overflows(app.doc().find_shape(id).expect("text")));
+                // Deleting the words shrinks it back, the top staying.
+                for _ in 0..40 {
+                    app.text_delete_backward();
+                }
+                let (_, small) = frame_of(&app, id);
+                assert!(small.height < size.height, "{small:?} {size:?}");
+                let c2 = app.doc().find_shape(id).and_then(|s| s.text_frame_corners());
+                let top2 = c2.map(|c| c[3].y.max(c[0].y)).expect("corners");
+                assert!((top2 - top).abs() < 1e-6, "top kept: {top} {top2}");
+            } else {
+                assert!((size.height - 8.0).abs() < 1e-9, "kept: {size:?}");
+            }
+            let _ = top_left;
+        }
     }
 
     #[test]
@@ -921,6 +1021,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         };
         assert!(glyph_scale_drag(&drag));
         let t = app.preview_transform_of(&drag).expect("a scale");
@@ -1126,6 +1227,23 @@ mod tests {
         app.select(Vec::new());
         assert!(app.shown_text_frames(None).is_empty());
         assert!(app.doc().shape(id).is_ok());
+    }
+
+    /// #5466: only the frames reaching the window are worked out and
+    /// drawn; one wholly outside it is left out, one crossing its edge
+    /// stays.
+    #[test]
+    fn frames_outside_the_window_are_left_out() {
+        let mut app = App::headless();
+        paragraph(&mut app);
+        app.finish_text();
+        app.select(Vec::new());
+        assert_eq!(app.shown_text_frames(None).len(), 1);
+        // The frame is 20..80 x 20..50 mm.
+        let away = Rect::new(200.0, 200.0, 300.0, 300.0);
+        assert!(app.shown_text_frames_in(None, Some(away)).is_empty());
+        let crossing = Rect::new(70.0, 0.0, 150.0, 30.0);
+        assert_eq!(app.shown_text_frames_in(None, Some(crossing)).len(), 1);
     }
 
     /// #4941: past 4,000 frames the overflow answers are all kept, so a

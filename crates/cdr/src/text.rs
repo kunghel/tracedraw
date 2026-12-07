@@ -1005,11 +1005,12 @@ pub(crate) fn tab_code(kind: tracedraw_core::TabKind) -> u32 {
 /// The tab entries of a style table (versions 7 to 15; earlier ones are
 /// skipped by their size): each is 784 bytes, an id, 4 bytes, the number
 /// of stops (u16), the leader spacing (u16), the leader character (u32),
-/// then 64 slots of 12 bytes, of which the first `count` are stops: a
-/// word that is 0 in every sample, the kind ([`tab_kind_of`]) and the
-/// position (i32, coordinate units from the frame's left edge). Files
-/// of the #1852 samples, versions 7 to 15, all hold this layout; their
-/// root style lists the program's defaults (a left stop every 12.7 mm).
+/// then 64 slots of 12 bytes, of which the first `count` are stops: 1
+/// for a stop with a leader and 0 without (#5347), the kind
+/// ([`tab_kind_of`]) and the position (i32, coordinate units from the
+/// frame's left edge). Files of the #1852 samples, versions 7 to 15,
+/// all hold this layout; their root style lists the program's defaults
+/// (a left stop every 12.7 mm).
 fn read_tab_table(
     r: &mut Reader,
     v: u16,
@@ -1032,15 +1033,26 @@ fn read_tab_table(
             .get(8..10)
             .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize)
             .min(TAB_ENTRY_STOPS);
+        // The leader character, its code (a dot unless it says
+        // otherwise), for the stops whose first word turns it on
+        // (#5347, as version 16+ style strings give it).
+        let leader = word(12)
+            .and_then(char::from_u32)
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .unwrap_or('.');
         let mut stops = Vec::with_capacity(count);
         for k in 0..count {
             let at = 16 + k * 12;
-            let (Some(kind), Some(pos)) = (word(at + 4), word(at + 8)) else {
+            let (Some(on), Some(kind), Some(pos)) = (word(at), word(at + 4), word(at + 8)) else {
                 break;
             };
             let mm = pos as i32 as f64 * PT_PER_UNIT * 25.4 / 72.0;
             if mm.is_finite() && (0.0..=10_000.0).contains(&mm) {
-                stops.push(tracedraw_core::TabStop::new(mm, tab_kind_of(kind)));
+                let mut stop = tracedraw_core::TabStop::new(mm, tab_kind_of(kind));
+                if on == 1 {
+                    stop.leader = Some(leader);
+                }
+                stops.push(stop);
             }
         }
         out.insert(id, stops);
@@ -1049,10 +1061,10 @@ fn read_tab_table(
 }
 
 /// The `tabs` member of a version 16+ style string's paragraph: stops
-/// separated by `|`, each three numbers: a word that is 0 in every
-/// sample, the kind ([`tab_kind_of`]) and the position in coordinate
-/// units ("0,1,1681755" is a right stop 168.18 mm from the frame's left
-/// edge). An empty string is no stops.
+/// separated by `|`, each three numbers: 1 for a stop with a leader and
+/// 0 without (#5347), the kind ([`tab_kind_of`]) and the position in
+/// coordinate units ("0,1,1681755" is a right stop 168.18 mm from the
+/// frame's left edge). An empty string is no stops.
 pub(crate) fn parse_tabs_member(s: &str) -> Option<Vec<tracedraw_core::TabStop>> {
     let mut out = Vec::new();
     for stop in s.split('|').map(str::trim).filter(|t| !t.is_empty()) {
@@ -1068,7 +1080,15 @@ pub(crate) fn parse_tabs_member(s: &str) -> Option<Vec<tracedraw_core::TabStop>>
         if !mm.is_finite() || !(0.0..=10_000.0).contains(&mm) || *kind < 0.0 {
             return None;
         }
-        out.push(tracedraw_core::TabStop::new(mm, tab_kind_of(*kind as u32)));
+        let mut stop = tracedraw_core::TabStop::new(mm, tab_kind_of(*kind as u32));
+        // The first number turns the stop's leader on (#5347: the dotted
+        // stop of an index, "1,1,508445", among stops of 0); its
+        // character is the paragraph's `tabLeaderChar`, a dot unless it
+        // says otherwise.
+        if nums.first().is_some_and(|f| *f != 0.0) {
+            stop.leader = Some('.');
+        }
+        out.push(stop);
         if out.len() >= TAB_ENTRY_STOPS * 4 {
             break;
         }
@@ -2476,6 +2496,35 @@ fn apply_style_object(s: &mut RunStyle, obj: &Json, depth: usize) {
 /// strikeout geometry keys are left out (their names would read as
 /// outline references).
 fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
+    // The leader character of the paragraph's stops (`tabLeaderChar`).
+    let mut leader: Option<char> = None;
+    apply_paragraph_members(s, items, &mut leader);
+    if let (Some(c), Some(tabs)) = (leader, s.tabs.as_mut()) {
+        for t in tabs.iter_mut().filter(|t| t.leader.is_some()) {
+            t.leader = Some(c);
+        }
+    }
+}
+
+/// The character of a `tabLeaderChar` member: its code as four
+/// little-endian bytes in hex ("2e000000" is a dot); `None` for anything
+/// else or a blank.
+pub(crate) fn leader_char_of(t: &str) -> Option<char> {
+    let t = t.trim();
+    if t.len() != 8 {
+        return None;
+    }
+    let n = u32::from_str_radix(t, 16).ok()?.swap_bytes();
+    char::from_u32(n).filter(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// The members of [`apply_paragraph_object`], the leader character kept
+/// in `leader`.
+fn apply_paragraph_members(
+    s: &mut RunStyle,
+    items: &[(String, Json)],
+    leader: &mut Option<char>,
+) {
     for (k, v) in items {
         let lk = k.to_ascii_lowercase();
         if matches!(v, Json::Obj(_) | Json::Arr(_)) {
@@ -2485,6 +2534,14 @@ fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
             if let Json::Str(t) = v {
                 if let Some(tabs) = parse_tabs_member(t) {
                     s.tabs = Some(tabs);
+                }
+            }
+            continue;
+        }
+        if lk == "tableaderchar" {
+            if let Json::Str(t) = v {
+                if let Some(c) = leader_char_of(t) {
+                    *leader = Some(c);
                 }
             }
             continue;
@@ -2566,6 +2623,28 @@ pub(crate) fn object_miter_limit(style: &str) -> Option<f64> {
                 *tracedraw_core::Stroke::MITER_LIMIT_RANGE.end(),
             )
         })
+}
+
+/// The vertical place of a paragraph text frame's lines in a version 16+
+/// style string: `frame.v_justify`, 0 top, 1 centre, 2 bottom and 3 the
+/// lines spread over the frame's height (#5423: table cells of a version 27
+/// file, each with its setting named in its text). `None` when the string
+/// does not give it.
+pub(crate) fn frame_v_justify(style: &str) -> Option<u32> {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
+        return None;
+    };
+    let Json::Obj(frame) = &items.iter().find(|(k, _)| k == "frame")?.1 else {
+        return None;
+    };
+    frame
+        .iter()
+        .find(|(k, _)| k == "v_justify")
+        .and_then(|(_, v)| v.num())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u32)
 }
 
 /// Whether an object's version 16+ style string fills it with the
@@ -3301,6 +3380,22 @@ mod tests {
         assert_eq!(parse_tabs_member("").expect("none"), Vec::new());
         assert!(parse_tabs_member("0,x,5").is_none());
         assert!(parse_tabs_member("0,1").is_none());
+        assert_eq!(t[0].leader, None);
+        // #5347: an index's dotted right stop ("1,1,...") among stops
+        // without a leader, its character from `tabLeaderChar`.
+        let s = parse_style_string(
+            r#"{"paragraph":{"tabLeaderChar": "2d000000","tabs": "0,0,126875|1,1,508445|0,0,762000"}}"#,
+        );
+        let t = s.tabs.expect("stops");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].leader, None);
+        assert_eq!(t[1].leader, Some('-'));
+        assert_eq!(t[1].kind, tracedraw_core::TabKind::Right);
+        assert_eq!(t[2].leader, None);
+        let t = parse_tabs_member("1,1,508445").expect("stops");
+        assert_eq!(t[0].leader, Some('.'));
+        assert_eq!(leader_char_of("2e000000"), Some('.'));
+        assert_eq!(leader_char_of("20000000"), None);
         // A code no file has shown reads as a left stop.
         assert_eq!(tab_kind_of(7), tracedraw_core::TabKind::Left);
         assert_eq!(tab_code(tracedraw_core::TabKind::Right), 1);
@@ -3531,6 +3626,30 @@ mod tests {
         assert_eq!(frame_width_units(two), Some(556846.0 * 2.0 + 127000.0));
         assert_eq!(frame_width_units(r#"{"frame":{"columns":"x"}}"#), None);
         assert_eq!(frame_width_units("not json"), None);
+    }
+
+    /// #5423: a version 27 table whose four cells name their vertical
+    /// placement in their text: each frame record's settings, pretty
+    /// printed as the file holds them, give 0 top, 1 centre, 2 bottom and
+    /// 3 the lines spread over the height.
+    #[test]
+    fn the_frame_settings_give_the_vertical_place_of_the_lines() {
+        let at = |v: &str| {
+            frame_v_justify(&format!(
+                "{{\n  \"frame\": {{\n    \"v_justify\": \"{v}\"\n  }}\n}}"
+            ))
+        };
+        assert_eq!(at("0"), Some(0));
+        assert_eq!(at("1"), Some(1));
+        assert_eq!(at("2"), Some(2));
+        assert_eq!(at("3"), Some(3));
+        assert_eq!(
+            frame_v_justify(r#"{"frame":{"baselineGridSpacing":"49389","v_justify":"0"}}"#),
+            Some(0)
+        );
+        assert_eq!(frame_v_justify(r#"{"frame":{}}"#), None);
+        assert_eq!(frame_v_justify(r#"{"paragraph":{"justify":"2"}}"#), None);
+        assert_eq!(frame_v_justify("not json"), None);
     }
 
     /// A version 24 run's own outline (#4055): 5000 units is 0.5 mm, the

@@ -28,9 +28,15 @@ pub enum Op {
 
 /// Flatten a path into closed contours (one per subpath).
 pub fn contours(path: &BezPath) -> Vec<Vec<[f64; 2]>> {
+    contours_within(path, TOL)
+}
+
+/// Flatten a path into closed contours like [`contours`], straight
+/// pieces staying within `tol` mm of the curves.
+fn contours_within(path: &BezPath, tol: f64) -> Vec<Vec<[f64; 2]>> {
     let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut cur: Vec<[f64; 2]> = Vec::new();
-    kurbo::flatten(path.elements().iter().copied(), TOL, &mut |el| match el {
+    kurbo::flatten(path.elements().iter().copied(), tol, &mut |el| match el {
         PathEl::MoveTo(p) => {
             if cur.len() >= 3 {
                 out.push(std::mem::take(&mut cur));
@@ -1428,6 +1434,32 @@ pub fn offset_filled(path: &BezPath, d: f64, join: Join, fill: FillRule) -> BezP
     fit_polygon_curves(&offset_polygon_with(path, d, join, fill), fit_tolerance(d))
 }
 
+/// One of a run of contour steps `spacing` mm apart: `path` offset like
+/// [`offset_filled`], kept within a tenth of the spacing of the true
+/// offset. With the fixed tolerances (a fiftieth of a millimetre to
+/// flatten, a twentieth to fit) a small ellipse with steps a twentieth
+/// of a millimetre apart had each step off by up to the spacing itself,
+/// each a little differently, so the steps wavered, bunched up and
+/// showed bands (#5351).
+pub fn offset_step(path: &BezPath, d: f64, spacing: f64, join: Join, fill: FillRule) -> BezPath {
+    if !(d.is_finite() && spacing.is_finite()) {
+        return BezPath::new();
+    }
+    // Never finer than a hundred-thousandth of the outline's size: far
+    // under what shows, and the outline's pieces stay few enough to
+    // offset quickly.
+    let size = {
+        let b = kurbo::Shape::bounding_box(path);
+        b.width().max(b.height())
+    };
+    let floor = (size / 100_000.0).max(STEP_TOL_MIN);
+    let tol = fit_tolerance(d).min(spacing.abs() / 10.0).max(floor);
+    fit_polygon_curves(&offset_polygon_within(path, d, join, fill, (tol / 2.0).min(TOL)), tol)
+}
+
+/// The finest tolerance a contour step is fitted with, mm.
+const STEP_TOL_MIN: f64 = 5e-4;
+
 /// The area `path` fills read with `fill`, as straight-sided contours
 /// with the outer ones turning one way and the holes the other (no
 /// contour crossing another): several such areas put in one path fill
@@ -1675,13 +1707,18 @@ pub fn offset_polygon(path: &BezPath, d: f64) -> BezPath {
 }
 
 fn offset_polygon_with(path: &BezPath, d: f64, join: Join, fill: FillRule) -> BezPath {
+    offset_polygon_within(path, d, join, fill, TOL)
+}
+
+/// [`offset_polygon_with`], `path` flattened within `tol` mm.
+fn offset_polygon_within(path: &BezPath, d: f64, join: Join, fill: FillRule, tol: f64) -> BezPath {
     use i_overlay::float::simplify::SimplifyShape;
     use i_overlay::mesh::float::outline::offset::OutlineOffset;
     use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
     if !d.is_finite() {
         return BezPath::new();
     }
-    let subj = contours(path);
+    let subj = contours_within(path, tol);
     // Simplify guarantees orientation (outer CCW, holes CW) and no self-intersections.
     let clean = subj.simplify_shape(match fill {
         FillRule::EvenOdd => IFill::EvenOdd,
@@ -2052,6 +2089,24 @@ fn simplify_points(points: &[Point], tol: f64) -> Vec<Point> {
 /// sweeps, each vertex the nib itself; the union of them is the outline
 /// (open subpaths get nib-shaped ends). `stretch` 1 is the round pen.
 pub fn calligraphic_band(path: &BezPath, width: f64, stretch: f64, nib_angle_deg: f64) -> BezPath {
+    calligraphic_band_capped(path, width, stretch, nib_angle_deg, crate::style::LineCap::Round)
+}
+
+/// [`calligraphic_band`] with the outline's line caps at the ends of open
+/// subpaths: round ones are the nib itself; butt ones end flat where the
+/// nib's edge passes the end point, and square ones as far again as the
+/// nib reaches along the line. A nib stretched along a line ended in
+/// points that ran past it by half the nib's width, whatever the caps
+/// (#5427: lines of a file, butt-ended there, came out longer and
+/// pointed).
+pub fn calligraphic_band_capped(
+    path: &BezPath,
+    width: f64,
+    stretch: f64,
+    nib_angle_deg: f64,
+    cap: crate::style::LineCap,
+) -> BezPath {
+    use crate::style::LineCap;
     if width <= 0.0 {
         return BezPath::new();
     }
@@ -2061,28 +2116,7 @@ pub fn calligraphic_band(path: &BezPath, width: f64, stretch: f64, nib_angle_deg
     let e1 = [ang.cos(), ang.sin()];
     let e2 = [-ang.sin(), ang.cos()];
     // Polylines of every subpath, closed ones with the first point repeated.
-    let mut lines: Vec<Vec<Point>> = Vec::new();
-    let mut cur: Vec<Point> = Vec::new();
-    kurbo::flatten(path.elements().iter().copied(), 0.05, &mut |el| match el {
-        PathEl::MoveTo(p) => {
-            if cur.len() >= 2 {
-                lines.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-            cur.push(p);
-        }
-        PathEl::LineTo(p) => cur.push(p),
-        PathEl::ClosePath => {
-            if let Some(f) = cur.first().copied() {
-                cur.push(f);
-            }
-        }
-        _ => {}
-    });
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
+    let lines = polylines(path, 0.05);
     let ellipse = |c: Point| -> Vec<[f64; 2]> {
         (0..48)
             .map(|i| {
@@ -2092,10 +2126,20 @@ pub fn calligraphic_band(path: &BezPath, width: f64, stretch: f64, nib_angle_deg
             })
             .collect()
     };
+    // Half the nib's reach along the unit direction `u`.
+    let reach = |u: [f64; 2]| -> f64 {
+        let (u1, u2) = (u[0] * e1[0] + u[1] * e1[1], u[0] * e2[0] + u[1] * e2[1]);
+        ((a * u1).powi(2) + (b * u2).powi(2)).sqrt()
+    };
+    let flat = cap != LineCap::Round;
     let mut polys: Vec<Vec<[f64; 2]>> = Vec::new();
-    for line in &lines {
+    for (line, closed) in &lines {
+        let last = line.len().saturating_sub(1);
         for (i, p) in line.iter().enumerate() {
-            polys.push(ellipse(*p));
+            let end = !*closed && (i == 0 || i == last);
+            if !(flat && end) {
+                polys.push(ellipse(*p));
+            }
             let Some(q) = line.get(i + 1) else {
                 continue;
             };
@@ -2121,6 +2165,18 @@ pub fn calligraphic_band(path: &BezPath, width: f64, stretch: f64, nib_angle_deg
                 (a * a * ne1 * e1[0] + b * b * ne2 * e2[0]) / h,
                 (a * a * ne1 * e1[1] + b * b * ne2 * e2[1]) / h,
             ];
+            // Square caps carry the open ends on by the nib's reach.
+            let (mut p, mut q) = (*p, *q);
+            if cap == LineCap::Square && !*closed {
+                let u = [d.x / len, d.y / len];
+                let r = reach(u);
+                if i == 0 {
+                    p -= Vec2::new(u[0] * r, u[1] * r);
+                }
+                if i + 1 == last {
+                    q += Vec2::new(u[0] * r, u[1] * r);
+                }
+            }
             polys.push(vec![
                 [p.x + o[0], p.y + o[1]],
                 [q.x + o[0], q.y + o[1]],
@@ -2268,13 +2324,16 @@ pub fn is_single_loop(path: &BezPath) -> bool {
 }
 
 /// The stretches of the flattened path `lines` (`total` long), from one
-/// width node to the next, that run along a straight side from a corner
-/// to a corner (or an end of an open subpath): no bend between them but
-/// within a hair of the nodes. As lengths along the whole path.
+/// width node to the next, made only of straight sides: no bend between
+/// the nodes but corners, wherever on the sides the nodes stand. On one
+/// closed loop (`closed`) the stretch from the last node across the seam
+/// to the first counts too, its end past `total`. As lengths along the
+/// whole path.
 fn straight_spans(
     lines: &[(Vec<Point>, bool)],
     nodes: &[crate::style::WidthNode],
     total: f64,
+    closed: bool,
 ) -> Vec<(f64, f64)> {
     // A turn past this (radians) is a corner, as for the joins.
     const CORNER: f64 = 0.5;
@@ -2326,19 +2385,37 @@ fn straight_spans(
     }
     let mut at: Vec<f64> = nodes.iter().map(|n| n.at.clamp(0.0, 1.0) * total).collect();
     at.sort_by(|a, b| a.total_cmp(b));
-    let on_corner = |s: f64| bends.iter().any(|(b, c)| *c && (b - s).abs() <= near);
-    at.windows(2)
-        .filter(|w| {
-            let (a, b) = (w[0], w[1]);
-            b - a > 2.0 * near
-                && on_corner(a)
-                && on_corner(b)
-                && bends
-                    .iter()
-                    .all(|(x, _)| *x <= a + near || *x >= b - near)
-        })
+    // Only corners between `a` and `b` (`b` past `total` across the
+    // seam): a gentle bend is a curve, where the reach eases. A corner
+    // must be among them or at a node: between two nodes partway along
+    // one straight side the reach still eases (#492).
+    let straight = |a: f64, b: f64| {
+        let mut corners = 0;
+        b - a > 2.0 * near
+            && bends.iter().all(|(x, corner)| {
+                let x = if *x < a - near { x + total } else { *x };
+                let x = if x > b + near { x - total } else { x };
+                if *corner && x >= a - near && x <= b + near {
+                    corners += 1;
+                }
+                *corner || x <= a + near || x >= b - near
+            })
+            && corners > 0
+    };
+    let mut spans: Vec<(f64, f64)> = at
+        .windows(2)
         .map(|w| (w[0], w[1]))
-        .collect()
+        .filter(|(a, b)| straight(*a, *b))
+        .collect();
+    // Corner nodes only were taken before: a node partway along a side,
+    // or a side between two nodes running on past a corner, or the side
+    // across the seam of a closed shape, still bowed (#5065).
+    if let (true, Some(&first), Some(&last)) = (closed, at.first(), at.last()) {
+        if straight(last, first + total) {
+            spans.push((last, first + total));
+        }
+    }
+    spans
 }
 
 /// The area of a variable-width outline: every segment of the flattened
@@ -2398,16 +2475,22 @@ pub fn variable_band_joined(
     // (#1322).
     let closed = is_single_loop(path);
     let eased = |s: f64| crate::style::width_around(base, nodes, s / total, closed);
-    let straight = straight_spans(&lines, nodes, total);
-    // Between two width nodes standing on corners of the path, along a
-    // straight side, the reach changes evenly, so the band's edges run
-    // straight from corner to corner; eased there they bowed in and out
-    // (#5065). Elsewhere it eases in and out (#492).
+    let straight = straight_spans(&lines, nodes, total, closed);
+    // Between two width nodes along straight sides the reach changes
+    // evenly, so the band's edges run straight; eased there they bowed in
+    // and out (#5065). Elsewhere it eases in and out (#492).
     let reach = |s: f64| {
-        match straight.iter().find(|(a, b)| s >= *a && s <= *b) {
-            Some(&(a, b)) if b - a > 1e-9 => {
-                let ((la, ra), (lb, rb)) = (eased(a), eased(b));
-                let u = (s - a) / (b - a);
+        let span = straight.iter().find_map(|&(a, b)| {
+            [s, s + total]
+                .into_iter()
+                .find(|t| *t >= a && *t <= b)
+                .map(|t| (a, b, t))
+        });
+        match span {
+            Some((a, b, t)) if b - a > 1e-9 => {
+                let wrap = |x: f64| if x > total { x - total } else { x };
+                let ((la, ra), (lb, rb)) = (eased(wrap(a)), eased(wrap(b)));
+                let u = (t - a) / (b - a);
                 (la + (lb - la) * u, ra + (rb - ra) * u)
             }
             _ => eased(s),
@@ -3043,11 +3126,12 @@ fn outline_band_uncached(
     }
     let hair = stroke.width <= Stroke::HAIRLINE + 1e-9;
     if stroke.stretch < 0.999 && !hair {
-        return Some(calligraphic_band(
+        return Some(calligraphic_band_capped(
             path,
             stroke.width * scale,
             stroke.stretch,
             stroke.nib_angle,
+            stroke.cap,
         ));
     }
     if hair || !stroke.width.is_finite() {
@@ -4719,6 +4803,36 @@ mod tests {
         assert!(!band.contains(Point::new(30.0, -4.05)));
     }
 
+    /// #5065: width nodes partway along the sides of a rectangle, the
+    /// stretches between them running past a corner (one across the
+    /// shape's closing point): the reach changes evenly along the sides,
+    /// so the band's edges are straight there too, not bowed.
+    #[test]
+    fn a_variable_band_runs_straight_between_nodes_along_the_sides() {
+        use crate::style::WidthNode;
+        let mut r = BezPath::new();
+        r.move_to((0.0, 0.0));
+        r.line_to((40.0, 0.0));
+        r.line_to((40.0, 20.0));
+        r.line_to((0.0, 20.0));
+        r.close_path();
+        let nodes = [
+            WidthNode::symmetric(20.0 / 120.0, 2.0),
+            WidthNode::symmetric(50.0 / 120.0, 10.0),
+            WidthNode::symmetric(80.0 / 120.0, 2.0),
+            WidthNode::symmetric(110.0 / 120.0, 10.0),
+        ];
+        let band = variable_band(&r, 2.0, &nodes);
+        // 10 of the 30 from the node at 20 to the one at 50: a reach of
+        // 1 + 4 / 3; eased it was about 2.04.
+        assert!(band.contains(Point::new(30.0, -2.28)));
+        assert!(!band.contains(Point::new(30.0, -2.39)));
+        // Across the closing point, 20 of the 30 from the node at 110 to
+        // the one at 20: 5 - 8 / 3.
+        assert!(band.contains(Point::new(10.0, -2.28)));
+        assert!(!band.contains(Point::new(10.0, -2.39)));
+    }
+
     #[test]
     fn a_variable_band_along_a_curve_has_no_cracks() {
         use super::variable_band;
@@ -5323,6 +5437,33 @@ mod tests {
                 assert!(band.contains(q), "{q:?} of the nib at {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn calligraphic_band_ends_flat_for_butt_caps_and_further_for_square_ones() {
+        use super::calligraphic_band_capped;
+        use crate::geometry::{BezPath, Point, Shape as _};
+        use crate::style::LineCap;
+        // A nib 5 mm wide along the line, 0.6 mm across it (#5427).
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(100.0, 0.0));
+        let band = |cap| calligraphic_band_capped(&line, 5.0, 0.12, 0.0, cap).bounding_box();
+        let butt = band(LineCap::Butt);
+        assert!(butt.x0.abs() < 1e-6 && (butt.x1 - 100.0).abs() < 1e-6, "{butt:?}");
+        assert!((butt.height() - 0.6).abs() < 0.01, "{butt:?}");
+        let square = band(LineCap::Square);
+        assert!((square.x0 + 2.5).abs() < 1e-6 && (square.x1 - 102.5).abs() < 1e-6, "{square:?}");
+        let round = band(LineCap::Round);
+        assert!((round.x0 + 2.5).abs() < 0.01 && (round.x1 - 102.5).abs() < 0.01, "{round:?}");
+        // A closed path has no ends to cap.
+        let mut ring = BezPath::new();
+        ring.move_to(Point::new(0.0, 0.0));
+        ring.line_to(Point::new(10.0, 0.0));
+        ring.line_to(Point::new(10.0, 10.0));
+        ring.close_path();
+        let closed = calligraphic_band_capped(&ring, 2.0, 0.5, 0.0, LineCap::Butt).bounding_box();
+        assert!((closed.x0 + 1.0).abs() < 0.01, "{closed:?}");
     }
 
     #[test]
@@ -6158,5 +6299,49 @@ mod contour_timing {
                 .len();
         }
         eprintln!("20 steps over 40 circles: {:?}, {n} elements", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod contour_step_tests {
+    use super::*;
+    use kurbo::{Ellipse, ParamCurve, Shape as _};
+
+    /// How far the worst point of each inward step of an ellipse strays
+    /// from its distance to the outline, mm.
+    fn worst_step_error(rx: f64, ry: f64, spacing: f64, steps: usize) -> f64 {
+        let base = Ellipse::new((0.0, 0.0), (rx, ry), 0.0).to_path(1e-6);
+        let outline: Vec<Point> = (0..8000)
+            .map(|k| {
+                let t = k as f64 / 8000.0 * std::f64::consts::TAU;
+                Point::new(rx * t.cos(), ry * t.sin())
+            })
+            .collect();
+        let mut worst: f64 = 0.0;
+        for i in 1..=steps {
+            let d = spacing * i as f64;
+            let q = offset_step(&base, -d, spacing, Join::Round, FillRule::NonZero);
+            assert!(!q.elements().is_empty(), "step {i} is missing");
+            for seg in q.segments() {
+                for s in 0..=6 {
+                    let p = seg.eval(s as f64 / 6.0);
+                    let m = outline.iter().map(|e| (*e - p).hypot()).fold(f64::MAX, f64::min);
+                    worst = worst.max((m - d).abs());
+                }
+            }
+        }
+        worst
+    }
+
+    /// Close contour steps on a small ellipse or circle keep their
+    /// spacing: each stays within a fifth of the gap of where it belongs,
+    /// instead of up to a whole gap off, so the steps no longer waver and
+    /// bunch into bands (#5351).
+    #[test]
+    fn close_contour_steps_on_small_ellipses_keep_their_spacing() {
+        let circle = worst_step_error(4.0, 4.0, 0.05, 70);
+        assert!(circle < 0.01, "circle steps off by {circle} mm");
+        let ellipse = worst_step_error(6.45, 1.5, 0.02, 70);
+        assert!(ellipse < 0.004, "ellipse steps off by {ellipse} mm");
     }
 }

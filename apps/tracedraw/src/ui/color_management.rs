@@ -198,6 +198,18 @@ fn profile_combo(
             {
                 *choice = Some(def);
             }
+            // The built-in grayscale profiles, whose dot gain greys can
+            // show with (#4561).
+            if space == Space::Gray {
+                for name in crate::new_document::GRAY_PROFILES {
+                    if name == default_name {
+                        continue;
+                    }
+                    if ui.selectable_label(shown == name, name).clicked() {
+                        *choice = Some(FoundOrName::Name(name.to_string()));
+                    }
+                }
+            }
             ui.label(RichText::new(tr("color_mgmt.other_profiles")).color(Tokens::ACCENT));
             if ui
                 .iselectable(false, "color_mgmt.load_profiles")
@@ -476,6 +488,13 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
                         set_names(d, p.rgb, p.cmyk, p.gray, &found);
                     }
                 }
+                if ui
+                    .selectable_label(d.preset == CM_OFF, tr(CM_OFF))
+                    .rich_tip(crate::ui::tips::pair(CM_OFF, "color_mgmt.preset_cm_off_tip"))
+                    .clicked()
+                {
+                    simulate_cm_off(d);
+                }
                 for name in &custom {
                     if ui
                         .selectable_label(&d.preset == name, name.as_str())
@@ -629,6 +648,8 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
                     .rich_tip(crate::ui::tips::keyed("color_mgmt.preserve_black"));
                 ui.checkbox(&mut d.map_gray_to_black, tr("color_mgmt.map_gray"))
                     .rich_tip(crate::ui::tips::keyed("color_mgmt.map_gray"));
+                ui.checkbox(&mut d.apply_gray_profile, tr("color_mgmt.apply_gray_profile"))
+                    .rich_tip(crate::ui::tips::keyed("color_mgmt.apply_gray_profile"));
                 ui.checkbox(&mut d.black_point_compensation, tr("dialog.black_point"))
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.black_point",
@@ -690,6 +711,32 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
         });
     // No Spot color definition: a spot ink is defined by its CMYK values
     // alone, so a choice of Lab or RGB values changed nothing.
+}
+
+/// The preset "Simulate color management off" (#5333).
+const CM_OFF: &str = "color_mgmt.preset_cm_off";
+
+/// "Simulate color management off" (#5333): colours keep the numbers
+/// they were given. The built-in formulas replace the ICC engine, opened
+/// and imported drawings keep their values (their profiles assigned, never
+/// converted), no mismatch or missing-profile question comes up and greys
+/// show at their own value. The profiles stay as they were, so a later
+/// preset brings colour management back; the choice is kept in the
+/// settings like any preset.
+pub(crate) fn simulate_cm_off(d: &mut ColorPrefs) {
+    d.preset = CM_OFF.to_string();
+    d.builtin_engine = true;
+    d.open_rgb = 1;
+    d.open_cmyk = 1;
+    d.open_gray = 1;
+    d.import_rgb = 1;
+    d.import_cmyk = 1;
+    d.import_gray = 1;
+    d.warn_open_mismatch = false;
+    d.warn_open_missing = false;
+    d.warn_import_mismatch = false;
+    d.warn_import_missing = false;
+    d.apply_gray_profile = false;
 }
 
 fn preset_label(key: &str) -> String {
@@ -761,6 +808,31 @@ fn apply(app: &mut App, st: &ColorManagementState) {
 mod tests {
     use super::*;
     use crate::ui::dialogs::Dialog;
+
+    #[test]
+    fn the_grayscale_profiles_dot_gain_applies_when_asked() {
+        let mut app = App::headless();
+        let mut md = app.doc().metadata.clone();
+        md.gray_profile = "Dot Gain 25%".into();
+        app.run(tracedraw_core::Command::SetMetadata { metadata: md });
+        // Off by default: greys keep their value.
+        assert!(!ColorPrefs::default().apply_gray_profile);
+        assert_eq!(app.gray_dot_gain(), 0.0);
+        app.settings.color.apply_gray_profile = true;
+        assert_eq!(app.gray_dot_gain(), 25.0);
+        // A drawing naming no profile takes the default one.
+        let mut md = app.doc().metadata.clone();
+        md.gray_profile.clear();
+        app.run(tracedraw_core::Command::SetMetadata { metadata: md });
+        app.settings.color.gray_profile = "Dot Gain 10%".into();
+        assert_eq!(app.gray_dot_gain(), 10.0);
+        app.settings.color.gray_profile = "Gray Gamma 2.2".into();
+        assert_eq!(app.gray_dot_gain(), 0.0);
+        // The built-in list offers the press's dot gains.
+        for g in ["Dot Gain 10%", "Dot Gain 15%", "Dot Gain 20%", "Dot Gain 25%", "Dot Gain 30%"] {
+            assert!(crate::new_document::GRAY_PROFILES.contains(&g), "{g}");
+        }
+    }
 
     fn frame(ctx: &Context, app: &mut App, enter: bool) {
         let mut input = egui::RawInput {
@@ -854,6 +926,21 @@ mod tests {
         assert_eq!(count(&tr("color_mgmt.grayscale")), 0, "{texts:?}");
         assert_eq!(count("CMYK:"), 2, "open and import: {texts:?}");
         assert_eq!(count(&tr("color_mgmt.spot_definition")), 0);
+    }
+
+    #[test]
+    fn simulate_color_management_off_keeps_every_value() {
+        let mut d = ColorPrefs::default();
+        let rgb = d.rgb_profile.clone();
+        simulate_cm_off(&mut d);
+        assert_eq!(d.preset, CM_OFF);
+        assert!(d.builtin_engine, "no ICC conversion on screen");
+        assert_eq!((d.open_rgb, d.open_cmyk, d.open_gray), (1, 1, 1));
+        assert_eq!((d.import_rgb, d.import_cmyk, d.import_gray), (1, 1, 1));
+        assert!(!d.warn_open_mismatch && !d.warn_import_mismatch);
+        assert!(!d.apply_gray_profile);
+        assert_eq!(d.rgb_profile, rgb, "the profiles stay");
+        assert_eq!(preset_label(CM_OFF), tr(CM_OFF));
     }
 
     #[test]

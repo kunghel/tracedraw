@@ -43,6 +43,10 @@ pub struct ParseReport {
     /// uninterpreted, with their counts (RIFF files only; see
     /// [`crate::open_bytes_keeping`] for the records themselves).
     pub unknown: tracedraw_cdr_format::raw::UnknownTags,
+    /// The embedded spreadsheets read as pictures: each picture group's
+    /// id with the workbook (`.xlsx` bytes) kept beside it, for the app
+    /// to turn into an editable table when asked (#5375).
+    pub workbooks: Vec<(tracedraw_core::ShapeId, Vec<u8>)>,
 }
 
 impl ParseReport {
@@ -75,6 +79,45 @@ pub static FREE_RAM: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_free_ram(bytes: u64) {
     FREE_RAM.store(bytes, Ordering::Relaxed);
+}
+
+/// The CMYK profile Colour Management names, for CMYK pictures in a file
+/// that carries none (#5450): set by the program before it opens a file.
+static FALLBACK_CMYK: std::sync::RwLock<Option<std::sync::Arc<Vec<u8>>>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_fallback_cmyk_profile(data: Option<Vec<u8>>) {
+    *FALLBACK_CMYK.write().unwrap_or_else(|e| e.into_inner()) = data.map(std::sync::Arc::new);
+}
+
+/// CMYK to RGB for the pictures of a file with no CMYK profile of its
+/// own: through Colour Management's profile when one is set, else the
+/// built-in press model the drawing's CMYK colours show with, so that a
+/// picture matches the objects round it. One minus the ink times one
+/// minus the black made them far brighter, golds a strong yellow and
+/// rich blacks flat (#5450).
+fn fallback_cmyk_lut() -> Option<tracedraw_core::icc::CmykLut> {
+    let data = FALLBACK_CMYK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let from_profile = data
+        .and_then(|b| tracedraw_core::icc::Profile::parse(&b).ok())
+        .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk)
+        .and_then(|p| {
+            let t = tracedraw_core::icc::Transform::new(
+                &p,
+                &tracedraw_core::icc::Profile::srgb(),
+                tracedraw_core::icc::Intent::default(),
+                false,
+            )?;
+            tracedraw_core::icc::CmykLut::new(&t)
+        });
+    from_profile.or_else(|| {
+        tracedraw_core::icc::CmykLut::with_points(tracedraw_core::icc::CmykLut::POINTS, |[c, m, y, k]| {
+            Some(tracedraw_core::Color::Cmyk { c, m, y, k }.to_rgb_f32_builtin())
+        })
+    })
 }
 
 /// Bytes the pictures of one file may take once decoded. `free_ram` 0
@@ -141,7 +184,7 @@ pub(crate) const KNOWN_CHUNKS: &[[u8; 4]] = &[
     *b"loda", *b"lobj", *b"trfd", *b"txsm", *b"flgs", *b"bbox", *b"spnd", *b"usdn", *b"ppdt",
     *b"vrsn", *b"mcfg", *b"fild", *b"fill", *b"outl", *b"stlt", *b"bmp ", *b"bmpf", *b"arrw",
     *b"arrx", *b"font", *b"ftbl", *b"ole2", *b"olel", *b"vpat", *b"imhd", *b"envd", *b"guid",
-    *b"ppid",
+    *b"ppid", *b"udfe", *b"udta", *b"udtd", *b"udid",
 ];
 
 /// The `loda` argument types this reader interprets, in any version.
@@ -506,8 +549,14 @@ enum ShadowOwner {
 /// (its default, 15, as the 1.5 mm a new shadow takes here).
 const DROP_SHADOW_FEATHER_MM: f64 = 0.1;
 /// Length of the contour record (argument 3000 of a contour's linked
-/// group) in the one layout seen, version 9.
+/// group) in the layout of version 9.
 const CONTOUR_RECORD_LEN: usize = 44;
+/// Length of the contour record in versions 19 and 24 (#5329): its own
+/// length less 8 (u32 177) after a u32, then the version 9 fields.
+const CONTOUR_RECORD_LEN_NEWER: usize = 185;
+/// Bit of the contour record's flags set for an inside contour (0xc7
+/// inside, 0xc3 outside in the files of #5329).
+const CONTOUR_FLAG_INSIDE: u16 = 0x04;
 
 /// Little-endian cursor over a chunk payload. `v16` selects the 16-bit
 /// layouts of versions before 6 for integers, coordinates and angles.
@@ -665,6 +714,11 @@ struct Ctx<'a> {
     /// The metafile pictures embedded objects were last drawn as, by
     /// storage name (`ole2` chunks), for those without a picture above.
     embedded_metafiles: HashMap<String, Vec<u8>>,
+    /// The cells of the workbooks kept beside the embedded objects'
+    /// pictures, by storage name (#5375).
+    embedded_workbooks: HashMap<String, Vec<String>>,
+    embedded_workbook_files: HashMap<String, Vec<u8>>,
+    pending_workbook: Option<String>,
     /// Labels of embedded packages (wrapped files with no picture), by
     /// storage name.
     embedded_packages: HashMap<String, String>,
@@ -704,6 +758,10 @@ struct Ctx<'a> {
     pending_inks: Option<tracedraw_core::picture_inks::PictureInks>,
     /// The palette of the 1-bit picture of the bitmap object just read.
     pending_mono: Option<[[u8; 3]; 2]>,
+    /// The 1-bit pictures already coloured, by the picture they came from
+    /// and the two colours: a picture placed many times is coloured once
+    /// (#5164).
+    mono_coloured: MonoColoured,
     /// Groups of `LIST clpt` by their `spnd` number: the contents of clip
     /// containers.
     clip_groups: HashMap<u32, &'a Chunk>,
@@ -826,6 +884,9 @@ impl<'a> Ctx<'a> {
             bitmaps: HashMap::new(),
             embedded: HashMap::new(),
             embedded_metafiles: HashMap::new(),
+            embedded_workbooks: HashMap::new(),
+            embedded_workbook_files: HashMap::new(),
+            pending_workbook: None,
             embedded_packages: HashMap::new(),
             embedded_package_files: HashMap::new(),
             embedded_any_files: HashMap::new(),
@@ -843,6 +904,7 @@ impl<'a> Ctx<'a> {
             pending_cmyk: false,
             pending_inks: None,
             pending_mono: None,
+            mono_coloured: HashMap::new(),
             clip_groups: HashMap::new(),
             pending_clip: None,
             symbol_defs: HashMap::new(),
@@ -922,6 +984,44 @@ pub(crate) fn parse_document_kept(
     )
 }
 
+/// Gives each object the Object Data the file holds for it under its
+/// static id (#5302): the fields TraceDraw kept itself come first, a Name
+/// value names an object without a name, and money and number fields
+/// show as the file formats them.
+fn give_object_data(
+    doc: &mut Document,
+    data: &crate::object_data::ObjectData,
+    ids: &HashMap<u32, tracedraw_core::ShapeId>,
+) {
+    let mut given = 0;
+    for (usdn, values) in &data.objects {
+        let Some(s) = ids.get(usdn).and_then(|&id| doc.find_shape_mut(id)) else {
+            continue;
+        };
+        for (k, v) in values {
+            if s.data.iter().any(|(have, _)| have == k) {
+                continue;
+            }
+            if k == "Name" && s.name.is_none() && !v.trim().is_empty() {
+                s.name = Some(v.clone());
+            }
+            s.data.push((k.clone(), v.clone()));
+        }
+        given += 1;
+    }
+    if given == 0 {
+        return;
+    }
+    for f in &data.fields {
+        if doc.metadata.data_formats.iter().any(|g| g.field == f.name) {
+            continue;
+        }
+        if let Some(format) = crate::object_data::field_format(&f.name, &f.format) {
+            doc.metadata.data_formats.push(format);
+        }
+    }
+}
+
 /// [`parse_document_kept`] that also gives objects back the data
 /// `kept_data` holds for them (see [`crate::kept_data`]).
 pub(crate) fn parse_document_kept_data(
@@ -937,7 +1037,13 @@ pub(crate) fn parse_document_kept_data(
     spread_previews: bool,
 ) -> (Document, ParseReport) {
     let mut ctx = Ctx::new(main, tree, version.0);
-    if !kept.is_empty() || !kept_effects.is_empty() || !kept_data.is_empty() {
+    // The program's own Object Data, by each object's static id (#5302).
+    let object_data = crate::object_data::read(tree, main);
+    if !kept.is_empty()
+        || !kept_effects.is_empty()
+        || !kept_data.is_empty()
+        || !object_data.is_empty()
+    {
         ctx.static_ids = Some(HashMap::new());
     }
     ctx.report.version = Some(version);
@@ -1007,6 +1113,10 @@ pub(crate) fn parse_document_kept_data(
             ctx.embedded.extend(pictures);
             let metafiles = crate::ole::embedded_metafiles(ctx.data(c));
             ctx.embedded_metafiles.extend(metafiles);
+            let workbooks = crate::ole::embedded_workbook_cells(ctx.data(c));
+            ctx.embedded_workbooks.extend(workbooks);
+            let books = crate::ole::embedded_workbooks(ctx.data(c));
+            ctx.embedded_workbook_files.extend(books);
             let packages = crate::ole::embedded_packages(ctx.data(c));
             ctx.embedded_packages.extend(packages);
             let drawings = crate::ole::embedded_package_files(ctx.data(c), |label| {
@@ -1378,6 +1488,7 @@ pub(crate) fn parse_document_kept_data(
             );
         }
         crate::kept_data::restore(&mut doc, kept_data, &ids);
+        give_object_data(&mut doc, &object_data, &ids);
     }
     if !ctx.library_inks.is_empty() {
         let n = ctx.library_inks.len();
@@ -3011,6 +3122,21 @@ impl<'a> Ctx<'a> {
                 para.columns = n;
                 para.gutter = gap * 25.4 / 254000.0;
             }
+            // Where the lines sit in the frame from top to bottom (#5423).
+            // The lines spread over the frame's height (3) have no
+            // setting of their own here and stay at the top.
+            let valign = parsed
+                .frame_style
+                .as_deref()
+                .and_then(text::frame_v_justify)
+                .map(|v| match v {
+                    1 => tracedraw_core::VerticalAlign::Center,
+                    2 => tracedraw_core::VerticalAlign::Bottom,
+                    _ => tracedraw_core::VerticalAlign::Top,
+                });
+            if let (Some(va), ShapeKind::Text { para, .. }) = (valign, &mut kind) {
+                para.vertical_align = va;
+            }
         }
         Some(kind)
     }
@@ -3120,7 +3246,7 @@ impl<'a> Ctx<'a> {
             };
             s.dash = dash;
             s.stretch = (stretch as f64 / 100.0).clamp(0.01, 1.0);
-            s.nib_angle = nib_angle;
+            s.nib_angle = crate::nib_angle_read(nib_angle, s.stretch);
             s.scale_with_object = line_type & 0x20 != 0;
             s.behind_fill = line_type & 0x10 != 0;
             s.start_arrow = self.marker_preset(markers.0, id);
@@ -3616,6 +3742,7 @@ impl<'a> Ctx<'a> {
             border: Option<Stroke>,
             text: Vec<TextSpan>,
             align: TextAlign,
+            valign: tracedraw_core::VerticalAlign,
             /// From the cell's edge to its text, left and top.
             inset: Option<(f64, f64)>,
         }
@@ -3667,6 +3794,7 @@ impl<'a> Ctx<'a> {
             // which is not a text left out.
             let mut text = Vec::new();
             let mut align = TextAlign::Left;
+            let mut valign = tracedraw_core::VerticalAlign::Top;
             let mut inset = None;
             if let Some(oc) = c.children.iter().find(|k| k.is(b"obj ")) {
                 let warned = self.report.warnings.len();
@@ -3694,7 +3822,7 @@ impl<'a> Ctx<'a> {
                     Some(Shape {
                         kind:
                             ShapeKind::Text {
-                                spans, align: a, ..
+                                spans, align: a, para, ..
                             },
                         ..
                     }) => {
@@ -3703,6 +3831,7 @@ impl<'a> Ctx<'a> {
                             text = spans;
                         }
                         align = a;
+                        valign = para.vertical_align;
                     }
                     Some(_) => {}
                     None => {
@@ -3724,6 +3853,7 @@ impl<'a> Ctx<'a> {
                 border,
                 text,
                 align,
+                valign,
                 inset,
             });
         }
@@ -3786,6 +3916,7 @@ impl<'a> Ctx<'a> {
             cell.col_span = (col_end - col) as u32;
             cell.text = c.text;
             cell.align = c.align;
+            cell.valign = c.valign;
             cell.fill = c.fill;
             if c.border != border {
                 let side = match c.border {
@@ -3979,6 +4110,20 @@ impl<'a> Ctx<'a> {
                 * Affine::scale_non_uniform(rect.width() / size.width, rect.height() / size.height);
             for s in &mut shapes {
                 s.absorb(fit);
+            }
+            // Question marks the picture's program drew for characters
+            // it could not show, read back from the workbook kept with
+            // the picture where one cell alone fits (#5375).
+            if let Some(cells) = self.embedded_workbooks.get(name) {
+                let mended = mend_question_marks(&mut shapes, cells);
+                if mended > 0 {
+                    self.report.warn(format!(
+                        "embedded spreadsheet \"{name}\": {mended} text(s) with question marks read from its workbook"
+                    ));
+                }
+            }
+            if self.embedded_workbook_files.contains_key(name) {
+                self.pending_workbook = Some(name.to_string());
             }
             self.pending_renumber = true;
             return Some(ShapeKind::Group { children: shapes });
@@ -4373,7 +4518,7 @@ impl<'a> Ctx<'a> {
             Stroke::hairline(color)
         };
         s.stretch = (stretch as f64 / 100.0).clamp(0.01, 1.0);
-        s.nib_angle = angle;
+        s.nib_angle = crate::nib_angle_read(angle, s.stretch);
         // Line caps at 32 and joins at 33 (0 butt or mitre, 1 round,
         // 2 square or bevel), then the start and end arrowhead ids (u32 at
         // 34 and 38, ids of the file's `arrw` chunks).
@@ -4821,13 +4966,17 @@ impl<'a> Ctx<'a> {
     }
 
     /// The offset (mm) of a contour's linked group (`LIST lnkg` whose own
-    /// `lgob` holds a `loda` of object type 15): the u32 at the start of
-    /// its argument of type 3000, in the units of the coordinates. The
-    /// argument is 44 bytes in the one file seen (version 9, #597): the
-    /// offset, the step count (u16), a u16 of flags whose bits are not
-    /// known yet (0x2f there) and three colours. `None` for other linked
-    /// groups and other layouts, whose steps then stay plain objects.
-    fn contour_record(&mut self, group: &Chunk) -> Option<f64> {
+    /// `lgob` holds a `loda` of object type 15), in the units of the
+    /// coordinates, and its side when the record tells it (`Some(true)`
+    /// inside). The argument of type 3000 is 44 bytes in the version 9
+    /// file of #597: the offset (u32), the step count (u16), a u16 of
+    /// flags (0x2f there) and three colours. In versions 19 and 24 (the
+    /// files of #5329) it is 185 bytes: a u32, the record's length less 8
+    /// (u32 177), then the offset, the step count and the flags, whose bit
+    /// 0x04 marks an inside contour, and the colours. `None` for other
+    /// linked groups and other layouts, whose steps then stay plain
+    /// objects.
+    fn contour_record(&mut self, group: &Chunk) -> Option<(f64, Option<bool>)> {
         let lgob = group.children.iter().find(|k| k.is(b"lgob"))?;
         let loda = lgob.children.iter().find(|k| k.is(b"loda"))?;
         let d = self.data(loda);
@@ -4836,12 +4985,24 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let arg = l.args.iter().find(|a| a.ty == ARG_BLEND_STEPS)?;
-        if arg.end.checked_sub(arg.off)? != CONTOUR_RECORD_LEN {
-            return None;
-        }
-        let raw = self.reader_at(d, arg.off).u32()?;
+        let (raw, side) = match arg.end.checked_sub(arg.off)? {
+            CONTOUR_RECORD_LEN => (self.reader_at(d, arg.off).u32()?, None),
+            // The argument may be padded to a multiple of 4 bytes.
+            CONTOUR_RECORD_LEN_NEWER..=188 => {
+                let mut r = self.reader_at(d, arg.off);
+                let _ = r.u32()?;
+                if r.u32()? as usize != CONTOUR_RECORD_LEN_NEWER - 8 {
+                    return None;
+                }
+                let raw = r.u32()?;
+                let _steps = r.u16()?;
+                let flags = r.u16()?;
+                (raw, Some(flags & CONTOUR_FLAG_INSIDE != 0))
+            }
+            _ => return None,
+        };
         let offset = raw as f64 * UNIT_MM;
-        (offset > 1e-4 && offset.is_finite()).then_some(offset)
+        (offset > 1e-4 && offset.is_finite()).then_some((offset, side))
     }
 
     /// Remember that the object list `c` was read as `shape`, by its
@@ -5435,6 +5596,11 @@ impl<'a> Ctx<'a> {
             apply_stop_opacity(f, &alphas);
         }
         shape.stroke = stroke;
+        // A calligraphic nib that scales with the object goes through the
+        // object's matrix, stretch and all (#5427).
+        if let Some(st) = shape.stroke.as_mut() {
+            crate::nib_on_page(st, shape.transform);
+        }
         // A drawn embedded object's objects carry their own colours.
         if matches!(shape.kind, ShapeKind::Group { .. }) {
             shape.fill = Fill::None;
@@ -5785,8 +5951,9 @@ impl<'a> Ctx<'a> {
         let first = out.len();
         let mut blends: Vec<(usize, u32, crate::blend_record::Settings, Option<u32>)> = Vec::new();
         // Contours found in this list: where their steps start and end
-        // among the objects read, and their offset (see `contour_record`).
-        let mut contours: Vec<(usize, usize, f64)> = Vec::new();
+        // among the objects read, their offset and the side the record
+        // gives (see `contour_record`).
+        let mut contours: Vec<(usize, usize, f64, Option<bool>)> = Vec::new();
         // Brush strokes: where their objects start and end, and
         // their linked group's number (see `crate::artistic`).
         let mut strokes: Vec<(usize, usize, u32)> = Vec::new();
@@ -5815,6 +5982,13 @@ impl<'a> Ctx<'a> {
                                 });
                             }
                         }
+                        // An embedded spreadsheet's picture: its workbook
+                        // kept for an editable table (#5375).
+                        if let Some(name) = self.pending_workbook.take() {
+                            if let Some(bytes) = self.embedded_workbook_files.get(&name) {
+                                self.report.workbooks.push((shape.id, bytes.clone()));
+                            }
+                        }
                         if std::mem::take(&mut self.pending_cmyk) {
                             shape.cmyk_bitmap = true;
                         }
@@ -5824,7 +5998,7 @@ impl<'a> Ctx<'a> {
                             }
                         }
                         if let Some(palette) = self.pending_mono.take() {
-                            colour_mono_bitmap(&mut shape, palette);
+                            colour_mono_bitmap(&mut shape, palette, &mut self.mono_coloured);
                         }
                         if let Some(crop) = self.pending_crop.take() {
                             shape = crop_to_clip_frame(shape, crop, ids);
@@ -6035,10 +6209,12 @@ impl<'a> Ctx<'a> {
                             .and_then(|n| self.blend_paths.get(&n).copied());
                         blends.push((before, steps, settings, path));
                     }
-                } else if let Some(offset) = self.contour_record(c) {
+                } else if let Some((offset, side)) = self.contour_record(c) {
                     // A contour keeps its steps as objects of its linked
-                    // group, which stands just before its object (#1031).
-                    contours.push((before, out.len(), offset));
+                    // group, which stands just before its object (#1031),
+                    // or just after it (an outside contour in versions 19
+                    // and 24, #5329).
+                    contours.push((before, out.len(), offset, side));
                 } else if let Some(number) = self.artistic_group(c) {
                     strokes.push((before, out.len(), number));
                 }
@@ -6135,7 +6311,7 @@ impl<'a> Ctx<'a> {
             });
         }
         self.mark_brush_strokes(out, first, &strokes);
-        self.make_contours_live(out, &contours);
+        self.make_contours_live(out, first, &contours);
     }
 
     /// Keep the number (`spnd`) and identity (`spid`) of the object list
@@ -6218,21 +6394,35 @@ impl<'a> Ctx<'a> {
     }
 
     /// Make each contour of `contours` live: the object right after its
-    /// steps gets the contour, and the steps the file keeps go (the
-    /// effect draws them). Taken from the last so the places of the
-    /// earlier ones stay right.
-    fn make_contours_live(&mut self, out: &mut Vec<Shape>, contours: &[(usize, usize, f64)]) {
-        for &(start, end, offset) in contours.iter().rev() {
-            let Some(effect) = out
+    /// steps gets the contour, else the one right before them (from
+    /// `first`, where this list's objects start: an outside contour in
+    /// versions 19 and 24 follows its object, #5329), and the steps the
+    /// file keeps go (the effect draws them). Taken from the last so the
+    /// places of the earlier ones stay right.
+    fn make_contours_live(
+        &mut self,
+        out: &mut Vec<Shape>,
+        first: usize,
+        contours: &[(usize, usize, f64, Option<bool>)],
+    ) {
+        for &(start, end, offset, side) in contours.iter().rev() {
+            let Some(steps) = out.get(start..end) else {
+                continue;
+            };
+            let after = out
                 .get(end)
-                .zip(out.get(start..end))
-                .and_then(|(object, steps)| contour_effect(object, steps, offset))
-            else {
+                .and_then(|object| contour_effect(object, steps, offset, side))
+                .map(|e| (end, e));
+            let before = || {
+                let i = start.checked_sub(1).filter(|i| *i >= first)?;
+                contour_effect(out.get(i)?, steps, offset, side).map(|e| (i, e))
+            };
+            let Some((owner, effect)) = after.or_else(before) else {
                 self.report
                     .warn("a contour whose object or steps were not found; kept as drawn");
                 continue;
             };
-            out[end].effects.push(effect);
+            out[owner].effects.push(effect);
             out.drain(start..end);
         }
     }
@@ -7015,9 +7205,8 @@ impl<'a> Ctx<'a> {
     /// `bmp `: embedded bitmap. Header fields are at fixed positions after
     /// a version dependent gap; pixels are a device-independent bitmap body
     /// (rows padded to 4 bytes, bottom-up). We re-encode as PNG.
-    /// `bmp ` chunks: embedded bitmaps, decoded side by side where the
-    /// platform has threads (opening a file with many large pictures
-    /// spends most of its time here).
+    /// A single queue admits pictures by CPU slots and estimated active
+    /// buffers, keeping the file order for duplicate image IDs and reports.
     fn read_bitmaps(&mut self, chunks: &[&Chunk]) {
         let v = self.v;
         let datas: Vec<&'a [u8]> = chunks.iter().map(|c| self.data(c)).collect();
@@ -7034,10 +7223,21 @@ impl<'a> Ctx<'a> {
                 )?;
                 tracedraw_core::icc::CmykLut::new(&t)
             });
+            if self.cmyk_profile.is_none() {
+                self.cmyk_lut = fallback_cmyk_lut();
+            }
         }
         let lut = self.cmyk_lut.as_ref();
-        let scale = plan_bitmap_scale(&datas, v, FREE_RAM.load(Ordering::Relaxed));
-        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, scale)) {
+        let available = FREE_RAM.load(Ordering::Relaxed);
+        let scale = plan_bitmap_scale(&datas, v, available);
+        for decoded in ordered_bitmap_queue(
+            &datas,
+            bitmap_worker_count(),
+            bitmap_parallel_bytes(available),
+            |d| bitmap_work_bytes(d, v, scale),
+            |d, row_workers| decode_bitmap(d, v, lut, scale, row_workers),
+            |_| Some(Err("bitmap decode worker failed".into())),
+        ) {
             match decoded {
                 Some(Ok((id, def))) => {
                     self.bitmaps.insert(id, def);
@@ -7111,6 +7311,66 @@ fn bitmap_header(d: &[u8], v: u16) -> Option<BitmapHeader> {
     })
 }
 
+fn bitmap_buffer(image_id: u32, bytes: usize, kind: &str) -> Result<Vec<u8>, String> {
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(bytes).map_err(|_| {
+        format!("bitmap {image_id}: could not allocate {bytes} bytes for {kind}; skipped")
+    })?;
+    pixels.resize(bytes, 0);
+    Ok(pixels)
+}
+
+#[test]
+fn bitmap_buffer_reports_refused_reservations() {
+    assert_eq!(bitmap_buffer(42, 8, "RGBA").expect("small buffer"), [0; 8]);
+    let warning = bitmap_buffer(42, usize::MAX, "CMYK").expect_err("capacity overflow");
+    assert!(warning.contains("bitmap 42") && warning.contains("CMYK"));
+}
+
+/// The decode and its queue must agree on output dimensions and whether
+/// full-size separation planes are needed. Width and height are nonzero.
+fn bitmap_output_size(width: u32, height: u32, scale: f64) -> (u32, u32, bool) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.min(1.0)
+    } else {
+        1.0
+    };
+    let full = scale >= 1.0;
+    let scaled = |side| ((f64::from(side) * scale).ceil() as u32).clamp(1, side);
+    (scaled(width), scaled(height), full)
+}
+
+/// An estimate of active decode memory, not the total document footprint.
+/// Charge pixels, full-size CMYK planes, row scratch and both forms of
+/// the PNG data: the growing compressed vector and the final PNG copy.
+fn bitmap_work_bytes(d: &[u8], v: u16, scale: f64) -> u64 {
+    let Some(h) = bitmap_header(d, v)
+        .filter(|h| h.width > 0 && h.height > 0 && matches!(h.bpp, 64 | 48 | 32 | 24 | 8 | 1))
+    else {
+        return 0;
+    };
+    let (width, height, full) = bitmap_output_size(h.width, h.height, scale);
+    let (w, h_out) = (u64::from(width), u64::from(height));
+    let rgba = w.saturating_mul(h_out).saturating_mul(4);
+    let cmyk = full && h.model == BITMAP_CMYK && h.bpp == 32;
+    let planes = if cmyk { rgba } else { 0 };
+    let png_work = |raw: u64, rows| {
+        let filtered = raw.saturating_add(rows);
+        // Allow for compression overhead and vector growth as well as the
+        // final copy. The CMYK encoder also keeps the color PNG live.
+        filtered
+            .saturating_add(filtered.div_ceil(8))
+            .saturating_add(64 << 10)
+            .saturating_mul(3)
+    };
+    let planes_png = if cmyk { png_work(planes, h_out * 4) } else { 0 };
+    rgba.saturating_add(planes)
+        .saturating_add(png_work(rgba, h_out))
+        .saturating_add(planes_png)
+        .saturating_add(w * (8 + std::mem::size_of::<usize>() as u64))
+        .saturating_add(512 << 10)
+}
+
 /// A `bmp ` chunk's picture as (image id, picture), a note on why it is
 /// left out, or `None` for a chunk too short to tell. Rows are padded to 4
 /// bytes and stored bottom-up; 64 and 48 bits are BGR(x) of 16 bits a
@@ -7122,6 +7382,7 @@ fn decode_bitmap(
     v: u16,
     lut: Option<&tracedraw_core::icc::CmykLut>,
     scale: f64,
+    row_workers: usize,
 ) -> Option<Result<(u32, BitmapDef), String>> {
     let h = bitmap_header(d, v)?;
     let (image_id, width, height, bpp) = (h.id, h.width, h.height, h.bpp);
@@ -7133,12 +7394,7 @@ fn decode_bitmap(
     // A scale under 1 samples the picture down as it is read, so a
     // 1600 mm scan does not allocate its full RGBA first. Large sources
     // are then allowed: the output is the smaller one.
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale.min(1.0)
-    } else {
-        1.0
-    };
-    let full = scale >= 1.0;
+    let (out_w, out_h, full) = bitmap_output_size(width, height, scale);
     if full && (width > 32_768 || height > 32_768) {
         return Some(Err(format!(
             "bitmap {image_id}: size {width}x{height} rejected"
@@ -7177,26 +7433,22 @@ fn decode_bitmap(
         )));
     }
     let cmyk = h.model == BITMAP_CMYK && bpp == 32;
-    let out_w = if full {
-        width
-    } else {
-        ((width as f64 * scale).ceil() as u32).clamp(1, width)
-    };
-    let out_h = if full {
-        height
-    } else {
-        ((height as f64 * scale).ceil() as u32).clamp(1, height)
-    };
     let step_x = width as f64 / out_w as f64;
     let step_y = height as f64 / out_h as f64;
     let (w_out, h_out) = (out_w as usize, out_h as usize);
     let total_px = w_out.checked_mul(h_out)?;
-    let mut rgba = vec![0u8; total_px.checked_mul(4)?];
+    let mut rgba = match bitmap_buffer(image_id, total_px.checked_mul(4)?, "RGBA") {
+        Ok(buffer) => buffer,
+        Err(warning) => return Some(Err(warning)),
+    };
     // A CMYK image's inks, plane after plane (cyan, magenta, yellow,
     // black), for separations (#1659). Sampled pictures skip the planes.
     let plane = (width as usize).checked_mul(height as usize)?;
     let mut planes = if cmyk && full {
-        vec![0u8; plane.checked_mul(4)?]
+        match bitmap_buffer(image_id, plane.checked_mul(4)?, "CMYK") {
+            Ok(buffer) => buffer,
+            Err(warning) => return Some(Err(warning)),
+        }
     } else {
         Vec::new()
     };
@@ -7266,49 +7518,71 @@ fn decode_bitmap(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let bands = if total_px >= 4_000_000 && h_out >= 4 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(4, 8)
-            .min(h_out)
+        row_workers.min(h_out)
     } else {
         1
     };
     #[cfg(target_arch = "wasm32")]
-    let bands = 1usize;
+    let _ = row_workers;
     #[cfg(not(target_arch = "wasm32"))]
     if bands > 1 {
         let band_rows = h_out.div_ceil(bands);
         let row_bytes = w_out * 4;
-        if cmyk && full {
+        let filled = if cmyk && full {
             let w_src = width as usize;
             let (cp, rest) = planes.split_at_mut(plane);
             let (mp, rest) = rest.split_at_mut(plane);
             let (yp, kp) = rest.split_at_mut(plane);
             std::thread::scope(|scope| {
-                for (bi, ((((r_band, c_band), m_band), y_band), k_band)) in rgba
+                let mut bands = rgba
                     .chunks_mut(band_rows * row_bytes)
                     .zip(cp.chunks_mut(band_rows * w_src))
                     .zip(mp.chunks_mut(band_rows * w_src))
                     .zip(yp.chunks_mut(band_rows * w_src))
                     .zip(kp.chunks_mut(band_rows * w_src))
-                    .enumerate()
-                {
-                    let y0 = bi * band_rows;
-                    scope.spawn(move || {
-                        fill_band(y0, r_band, Some([c_band, m_band, y_band, k_band]));
-                    });
+                    .enumerate();
+                let first = bands.next();
+                let tasks: Vec<_> = bands
+                    .map(|(bi, ((((r_band, c_band), m_band), y_band), k_band))| {
+                        let fill = &fill_band;
+                        tracedraw_core::workers::spawn_scoped(scope, move || {
+                            fill(bi * band_rows, r_band, Some([c_band, m_band, y_band, k_band]));
+                        })
+                    })
+                    .collect();
+                if let Some((_, ((((r_band, c_band), m_band), y_band), k_band))) = first {
+                    fill_band(0, r_band, Some([c_band, m_band, y_band, k_band]));
                 }
-            });
+                let mut filled = true;
+                for task in tasks {
+                    filled &= task.join().is_ok();
+                }
+                filled
+            })
         } else {
             std::thread::scope(|scope| {
-                for (bi, r_band) in rgba.chunks_mut(band_rows * row_bytes).enumerate() {
-                    let y0 = bi * band_rows;
-                    scope.spawn(move || {
-                        fill_band(y0, r_band, None);
-                    });
+                let mut bands = rgba.chunks_mut(band_rows * row_bytes).enumerate();
+                let first = bands.next();
+                let tasks: Vec<_> = bands
+                    .map(|(bi, r_band)| {
+                        let fill = &fill_band;
+                        tracedraw_core::workers::spawn_scoped(scope, move || {
+                            fill(bi * band_rows, r_band, None);
+                        })
+                    })
+                    .collect();
+                if let Some((_, r_band)) = first {
+                    fill_band(0, r_band, None);
                 }
-            });
+                let mut filled = true;
+                for task in tasks {
+                    filled &= task.join().is_ok();
+                }
+                filled
+            })
+        };
+        if !filled {
+            return Some(Err(format!("bitmap {image_id}: row decode worker failed; skipped")));
         }
     } else if cmyk && full {
         let (cp, rest) = planes.split_at_mut(plane);
@@ -7320,7 +7594,6 @@ fn decode_bitmap(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = bands;
         if cmyk && full {
             let (cp, rest) = planes.split_at_mut(plane);
             let (mp, rest) = rest.split_at_mut(plane);
@@ -7330,22 +7603,19 @@ fn decode_bitmap(
             fill_band(0, &mut rgba, None);
         }
     }
-    if full {
-        if let Some(alpha) = bitmap_mask(d, width, height) {
-            for (px, a) in rgba.chunks_exact_mut(4).zip(alpha) {
-                px[3] = a;
+    if let Some(alpha) = bitmap_mask(d, width, height) {
+        let row_bytes = out_w as usize * 4;
+        for (oy, out) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+            if full {
+                for (px, a) in out.chunks_exact_mut(4).zip(alpha.row(oy)) {
+                    px[3] = *a;
+                }
+                continue;
             }
-        }
-    } else if let Some(alpha) = bitmap_mask(d, width, height) {
-        for oy in 0..out_h as usize {
-            let sy = (oy as f64 * step_y) as usize;
-            for ox in 0..out_w as usize {
-                let x = (ox as f64 * step_x) as usize;
-                let at = (oy * out_w as usize + ox) * 4 + 3;
-                if let Some(a) = alpha.get(sy * width as usize + x) {
-                    if let Some(slot) = rgba.get_mut(at) {
-                        *slot = *a;
-                    }
+            let src = alpha.row((oy as f64 * step_y) as usize);
+            for (ox, px) in out.chunks_exact_mut(4).enumerate() {
+                if let Some(a) = src.get((ox as f64 * step_x) as usize) {
+                    px[3] = *a;
                 }
             }
         }
@@ -7381,7 +7651,12 @@ fn decode_bitmap(
 /// kept from the picture when not set. Neither is drawn as an outline
 /// or a fill of its own: a coloured 1-bit picture opened black, framed
 /// by an outline of the colour it had (#3410).
-fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2]) {
+///
+/// Each picture is coloured once for each pair of colours (`done`), and
+/// not at all when its colours stay: a drawing with large 1-bit pictures
+/// placed hundreds of times took minutes to open, each placing
+/// unpacking and packing its picture again (#5164).
+fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoColoured) {
     let ShapeKind::Bitmap { png, .. } = &mut shape.kind else {
         return;
     };
@@ -7405,6 +7680,14 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2]) {
     if let Some(c) = paper {
         to[1 - dark] = c;
     }
+    if to == palette {
+        return;
+    }
+    let key = (png.as_ptr() as usize, png.len(), to);
+    if let Some(made) = done.get(&key) {
+        *png = made.clone();
+        return;
+    }
     let Ok(pm) = tiny_skia::Pixmap::decode_png(png) else {
         return;
     };
@@ -7419,49 +7702,113 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2]) {
         rgba.extend_from_slice(&[to[i][0], to[i][1], to[i][2], c.alpha()]);
     }
     *png = encode_png(pm.width(), pm.height(), &rgba).into();
+    done.insert(key, png.clone());
 }
 
-/// `f` over `items` in order, on up to four threads where the platform
-/// has them (a browser does not).
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// 1-bit pictures coloured, by the picture's bytes (where they lie and
+/// how many) and the two colours.
+type MonoColoured = HashMap<(usize, usize, [[u8; 3]; 2]), tracedraw_core::SharedBytes>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bitmap_cpu_slots(logical: usize) -> usize {
+    // On more than two logical CPUs, leave one for interactive work.
+    if logical > 2 {
+        logical - 1
+    } else {
+        logical.max(1)
+    }
+}
+
+fn bitmap_worker_count() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(items.len());
-        if threads > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..threads)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(item) = items.get(i) else {
-                                    break;
-                                };
-                                out.push((i, f(item)));
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .flat_map(|w| w.join().unwrap_or_default())
-                    .collect()
-            });
-            if done.len() == items.len() {
-                done.sort_by_key(|(i, _)| *i);
-                return done.into_iter().map(|(_, r)| r).collect();
-            }
-            // A worker failed: do it all again in order.
+        bitmap_cpu_slots(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+}
+
+/// The pre-open snapshot also has to cover the archive and other users of
+/// RAM. This is a target for concurrent bitmap work, not a total RSS limit.
+fn bitmap_parallel_bytes(available: u64) -> u64 {
+    let bytes = if available == 0 {
+        256 << 20
+    } else {
+        available / 3
+    };
+    bytes.min(4 << 30).min(usize::MAX as u64 / 4)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bitmap_batch_len(weights: impl Iterator<Item = u64>, threads: usize, byte_limit: u64) -> usize {
+    let mut bytes = 0u64;
+    let mut count = 0;
+    for weight in weights.take(threads.max(1)) {
+        // One image may exceed the concurrency target. Decode it alone
+        // rather than changing its sampling or dropping it just for that.
+        if count != 0 && weight > byte_limit.saturating_sub(bytes) {
+            break;
+        }
+        count += 1;
+        bytes = bytes.saturating_add(weight);
+        if bytes > byte_limit {
+            break;
         }
     }
-    items.iter().map(f).collect()
+    count
+}
+
+/// One ordered queue per import. Several images use one CPU slot each,
+/// or one image uses the available slots for its rows. Those modes never
+/// overlap. The import worker itself uses the first slot.
+fn ordered_bitmap_queue<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    byte_limit: u64,
+    weight: impl Fn(&T) -> u64,
+    decode: impl Fn(&T, usize) -> R + Sync,
+    failed: impl Fn(&T) -> R,
+) -> Vec<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = threads.max(1);
+        let mut result = Vec::with_capacity(items.len());
+        let mut remaining = items;
+        while !remaining.is_empty() {
+            let count = bitmap_batch_len(remaining.iter().map(&weight), threads, byte_limit);
+            let (batch, tail) = remaining.split_at(count);
+            let Some((first, others)) = batch.split_first() else {
+                break;
+            };
+            if others.is_empty() {
+                result.push(decode(first, threads));
+            } else {
+                std::thread::scope(|scope| {
+                    let decode = &decode;
+                    let tasks: Vec<_> = others
+                        .iter()
+                        .map(|item| {
+                            let task = tracedraw_core::workers::spawn_scoped(scope, move || decode(item, 1));
+                            (item, task)
+                        })
+                        .collect();
+                    result.push(decode(first, 1));
+                    for (item, task) in tasks {
+                        result.push(task.join().unwrap_or_else(|_| failed(item)));
+                    }
+                });
+            }
+            remaining = tail;
+        }
+        result
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (threads, byte_limit, weight, failed);
+        items.iter().map(|item| decode(item, 1)).collect()
+    }
 }
 
 /// Text whose fonts all carry a leading `@` (the name a system gives the
@@ -7546,7 +7893,11 @@ fn unscaled_frame(transform: Affine, origin: Point, size: Size) -> Option<(Affin
 /// per pixel in rows padded to 4 bytes, bottom row first (seen in version
 /// 21 and 22 files: cut-out photos whose exports show the page through the
 /// zero values).
-fn bitmap_mask(d: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+///
+/// The rows are read where they lie in the chunk, not copied into a
+/// plane of their own first: a poster's photos sampled down as they were
+/// read still copied their full masks, hundreds of megabytes (#5003).
+fn bitmap_mask(d: &[u8], width: u32, height: u32) -> Option<MaskRows<'_>> {
     let u32_at = |at: usize| -> Option<u32> {
         d.get(at..at.checked_add(4)?)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -7571,12 +7922,28 @@ fn bitmap_mask(d: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     if pixels.len() < stride.checked_mul(h)? {
         return None;
     }
-    let mut out = Vec::with_capacity(w * h);
-    for row in 0..h {
-        let src = pixels.get((h - 1 - row) * stride..)?.get(..w)?;
-        out.extend_from_slice(src);
+    Some(MaskRows { pixels, stride, w, h })
+}
+
+/// The transparency rows of a `bmp ` chunk, where they lie in it
+/// ([`bitmap_mask`]).
+struct MaskRows<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+}
+
+impl MaskRows<'_> {
+    /// Row `y` counted from the top (the chunk keeps the bottom row
+    /// first); empty past the last.
+    fn row(&self, y: usize) -> &[u8] {
+        if y >= self.h {
+            return &[];
+        }
+        let at = (self.h - 1 - y) * self.stride;
+        self.pixels.get(at..at + self.w).unwrap_or(&[])
     }
-    Some(out)
 }
 
 /// The bitmap colour model of CMYK images.
@@ -8107,26 +8474,36 @@ fn fit_text(t: &mut Shape, curve: &Shape, fitted: &OnPathText) -> bool {
 
 /// The live contour of `object` whose steps the file keeps as `steps`
 /// (#1031), `offset` mm apart. The side comes from where the steps lie:
-/// all within the object's box, inside; all around it, outside. The
-/// end colours are those of the step farthest from the object (the
+/// all within the object's box, inside; all around it, outside; it must
+/// agree with `side` (`Some(true)` inside) when the record gives one.
+/// The end colours are those of the step farthest from the object (the
 /// program that wrote the file draws the last step in them; in the
 /// version 9 file of #597 the steps run evenly in RGB from the object's
 /// colours to them, as the effect draws them). `None` when the steps
 /// are on neither side, or are not plain curves, or the object is a
-/// group or a text.
+/// group, or a text whose side the record does not give. A text's box
+/// is only as close as its glyphs are known, so with a side from the
+/// record it is not checked against the steps (#5329).
 fn contour_effect(
     object: &Shape,
     steps: &[Shape],
     offset: f64,
+    side: Option<bool>,
 ) -> Option<tracedraw_core::live::Effect> {
+    let text = matches!(object.kind, ShapeKind::Text { .. });
     if steps.is_empty()
-        || matches!(
-            object.kind,
-            ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::Text { .. }
-        )
+        || matches!(object.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. })
+        || (text && side.is_none())
         || !steps
             .iter()
-            .all(|s| matches!(s.kind, ShapeKind::Path { closed: true, .. }))
+            .all(|s| {
+                matches!(
+                    s.kind,
+                    ShapeKind::Path { closed: true, .. }
+                        | ShapeKind::Rect { .. }
+                        | ShapeKind::Ellipse { .. }
+                )
+            })
     {
         return None;
     }
@@ -8145,14 +8522,13 @@ fn contour_effect(
             && inner.y1 <= outer.y1 + tol
     };
     let area = |r: &Rect| r.width() * r.height();
-    let (outside, farthest) = if within(all, own) {
-        let i = (0..boxes.len()).min_by(|a, b| area(&boxes[*a]).total_cmp(&area(&boxes[*b])))?;
-        (false, i)
-    } else if boxes.iter().all(|b| within(own, *b)) {
-        let i = (0..boxes.len()).max_by(|a, b| area(&boxes[*a]).total_cmp(&area(&boxes[*b])))?;
-        (true, i)
-    } else {
-        return None;
+    let smallest = || (0..boxes.len()).min_by(|a, b| area(&boxes[*a]).total_cmp(&area(&boxes[*b])));
+    let largest = || (0..boxes.len()).max_by(|a, b| area(&boxes[*a]).total_cmp(&area(&boxes[*b])));
+    let (outside, farthest) = match side {
+        Some(inside) if text => (!inside, if inside { smallest()? } else { largest()? }),
+        _ if within(all, own) && side != Some(false) => (false, smallest()?),
+        _ if boxes.iter().all(|b| within(own, *b)) && side != Some(true) => (true, largest()?),
+        _ => return None,
     };
     let last = steps.get(farthest)?;
     let fill_to = last
@@ -9365,6 +9741,10 @@ const SPINE_SLACK_MM: f64 = 0.01;
 /// its resolved style, the values of `base` where it says nothing.
 fn paragraph_spacing(style: &text::RunStyle, base: &ParagraphStyle) -> ParagraphStyle {
     let mut p = base.clone();
+    // The first line hangs from the frame top by the face's Windows
+    // ascent (#5143: a face whose line ascent is smaller set its text
+    // about a third of its size too high).
+    p.first_line_win_ascent = true;
     // The font's line height, which our leading counts in (taken as 1.15
     // times the size, as common text faces have it).
     let size_mm = style.size_pt.unwrap_or(12.0) * 25.4 / 72.0;
@@ -9691,7 +10071,7 @@ pub(crate) mod tests {
                 ..Default::default()
             });
             s.fill = fill;
-            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]]);
+            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], &mut HashMap::new());
             let ShapeKind::Bitmap { png, .. } = &s.kind else {
                 panic!("not a picture")
             };
@@ -9714,6 +10094,46 @@ pub(crate) mod tests {
         let (s, px) = picture(None, Fill::None);
         assert_eq!(px, vec![[0, 0, 0], [255, 255, 255]]);
         assert!(s.stroke.is_none());
+    }
+
+    /// #5164: a 1-bit picture placed many times in the same colours is
+    /// coloured once, every placing sharing the result; placings that keep
+    /// the picture's own colours share the picture itself.
+    #[test]
+    fn a_one_bit_picture_placed_again_is_coloured_once() {
+        let png: tracedraw_core::SharedBytes =
+            encode_png(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).into();
+        let mut done = HashMap::new();
+        let place = |done: &mut MonoColoured, ink: Option<Color>| {
+            let mut s = Shape::new(
+                tracedraw_core::ShapeId(1),
+                ShapeKind::Bitmap {
+                    rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+                    width_px: 2,
+                    height_px: 1,
+                    png: png.clone(),
+                    fx: None,
+                },
+            );
+            s.stroke = ink.map(|c| tracedraw_core::Stroke {
+                color: c,
+                ..Default::default()
+            });
+            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], done);
+            let ShapeKind::Bitmap { png, .. } = s.kind else {
+                panic!("not a picture")
+            };
+            png
+        };
+        let red = Some(Color::rgb8(200, 0, 0));
+        let (a, b) = (place(&mut done, red), place(&mut done, red));
+        assert!(tracedraw_core::SharedBytes::ptr_eq(&a, &b), "coloured once");
+        assert!(!tracedraw_core::SharedBytes::ptr_eq(&a, &png));
+        assert_eq!(done.len(), 1);
+        let plain = place(&mut done, None);
+        assert!(tracedraw_core::SharedBytes::ptr_eq(&plain, &png), "left as it is");
+        let black = place(&mut done, Some(Color::rgb8(0, 0, 0)));
+        assert!(tracedraw_core::SharedBytes::ptr_eq(&black, &png));
     }
 
     /// The indent record of #2669: left 1.5 mm, first line 1 mm from the
@@ -9739,6 +10159,8 @@ pub(crate) mod tests {
         st.indent_pt = Some((0.0, 3.0 * MM_PT, 0.0));
         let p = paragraph_spacing(&st, &ParagraphStyle::default());
         assert!((p.first_line_indent - 3.0).abs() < 1e-9, "{p:?}");
+        // The first line hangs by the face's Windows ascent (#5143).
+        assert!(p.first_line_win_ascent);
     }
 
     /// A paragraph's automatic hyphenation (`autoHyphenate` of the style
@@ -10133,6 +10555,87 @@ pub(crate) mod tests {
         // Page is 254 mm square; the rectangle sits at the centre.
         let p = s.transform * Point::ZERO;
         assert!((p.x - 127.0).abs() < 1e-9 && (p.y - 127.0).abs() < 1e-9);
+    }
+
+    /// The program's own Object Data (#5302): the fields of `LIST udaf`
+    /// and each object's values in `LIST udte`, found by the static id its
+    /// `udid` shares with the object's `usdn`; money shows as money.
+    #[test]
+    fn object_data_of_the_file_goes_to_its_object() {
+        fn wide(s: &str) -> Vec<u8> {
+            s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+        }
+        let field = |id: u32, name: &str, format: &str| {
+            let mut d = vec![0u8; 30];
+            d[..4].copy_from_slice(&id.to_le_bytes());
+            d.extend(wide(name));
+            d.extend(wide(format));
+            d.extend(wide("None"));
+            chunk(b"udfe", &d)
+        };
+        let text = |id: u32, v: &str| {
+            let mut d = id.to_le_bytes().to_vec();
+            d.extend([2, 0]);
+            d.extend(wide(v));
+            d.push(0);
+            chunk(b"udta", &d)
+        };
+        let number = |id: u32, v: f64| {
+            let mut d = id.to_le_bytes().to_vec();
+            d.extend([0; 8]);
+            d.extend(v.to_le_bytes());
+            chunk(b"udtd", &d)
+        };
+        let fields = list(
+            b"udaf",
+            &[
+                field(1, "Name", "General"),
+                field(2, "Cost", r##"$"$"#,##0.00"##),
+                field(3, "Quantity", "0"),
+                field(4, "CDRStaticID", "General"),
+            ]
+            .concat(),
+        );
+        let entry = list(
+            b"udte",
+            &[
+                text(1, "KEYHOLE SLOTS"),
+                number(2, 2.5),
+                number(3, 2.0),
+                chunk(b"udid", &u32s(&[42])),
+            ]
+            .concat(),
+        );
+        let obj = list(
+            b"obj ",
+            &[
+                chunk(b"usdn", &u32s(&[42])),
+                chunk(b"loda", &loda(OBJ_RECT, &[(ARG_COORDS, i32s(&[254000, 127000, 0]))])),
+            ]
+            .concat(),
+        );
+        let body = [
+            chunk(b"vrsn", &u16s(&[900])),
+            chunk(b"mcfg", &mcfg(9, 2_540_000, 2_540_000)),
+            list(b"doc ", &[fields, list(b"udat", &entry)].concat()),
+            list(b"page", &list(b"layr", &obj)),
+        ]
+        .concat();
+        let (doc, rep) = crate::open_bytes(&riff(b"CDR9", &body), "t").expect("opens");
+        let s = &doc.pages[0].layers[0].shapes[0];
+        assert_eq!(
+            s.data,
+            vec![
+                ("Name".to_string(), "KEYHOLE SLOTS".to_string()),
+                ("Cost".to_string(), "2.5".to_string()),
+                ("Quantity".to_string(), "2".to_string()),
+            ]
+        );
+        assert_eq!(s.name.as_deref(), Some("KEYHOLE SLOTS"));
+        let cost = doc.metadata.data_formats.iter().find(|f| f.field == "Cost").expect("cost");
+        assert_eq!(cost.kind, tracedraw_core::data_format::DataKind::Currency);
+        assert_eq!((cost.symbol.as_str(), cost.decimals), ("$", 2));
+        assert!(!rep.unknown.lines().iter().any(|l| l.contains("udta")), "{:?}", rep.unknown.lines());
     }
 
     /// What the reader does not interpret is kept by object and listed in
@@ -10831,7 +11334,9 @@ pub(crate) mod tests {
         assert_eq!(s.join, LineJoin::Bevel);
         assert_eq!(s.dash, vec![3.0, 1.0, 1.0, 1.0]);
         assert!((s.stretch - 0.5).abs() < 1e-9);
-        assert!((s.nib_angle - 30.0).abs() < 1e-9);
+        // 30 degrees for the narrow side: the full width points at 120,
+        // the same as -60 (#5427).
+        assert!((s.nib_angle + 60.0).abs() < 1e-9);
         assert!(s.scale_with_object);
     }
 
@@ -12469,7 +12974,7 @@ pub(crate) mod tests {
         let ink: Vec<u8> = (0..100u8).map(|i| i | 1).collect();
         bmp.splice(40..40, ink);
         bmp[20..24].copy_from_slice(&(32u32 + 100).to_le_bytes());
-        match decode_bitmap(&bmp, 20, None, 1.0) {
+        match decode_bitmap(&bmp, 20, None, 1.0, 1) {
             Some(Ok((id, def))) => {
                 assert_eq!(id, 34);
                 assert_eq!((def.width_px, def.height_px), (2, 2));
@@ -12493,7 +12998,7 @@ pub(crate) mod tests {
         // Red (189, 14, 21) then blue, each channel as value * 257.
         bmp.extend_from_slice(&[0x15, 0x15, 0x0e, 0x0e, 0xbd, 0xbd]);
         bmp.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
-        match decode_bitmap(&bmp, 27, None, 1.0) {
+        match decode_bitmap(&bmp, 27, None, 1.0, 1) {
             Some(Ok((id, def))) => {
                 assert_eq!(id, 69);
                 assert_eq!((def.width_px, def.height_px), (2, 1));
@@ -12633,6 +13138,13 @@ pub(crate) mod tests {
             [raw[4], raw[8], raw[13], raw[17]]
         };
         assert_eq!(alpha(&bmp), [0, 128, 255, 0]);
+        // Sampled down as it is read, the mask is read from its rows in
+        // the chunk (#5003): every other pixel of every other row.
+        let Some(Ok((_, small))) = decode_bitmap(&bmp, 13, None, 0.5, 1) else {
+            panic!("a smaller bitmap");
+        };
+        assert_eq!((small.width_px, small.height_px), (1, 1));
+        assert_eq!(raw_rows(&small.png)[4], 0, "the top left pixel's alpha");
         // A mask that does not match the image is ignored.
         let mut odd = bmp.clone();
         odd[mask_at + 22] = 3; // width 3
@@ -12676,9 +13188,25 @@ pub(crate) mod tests {
             panic!("a bitmap");
         };
         let raw = raw_rows(png);
-        // Without a profile: one minus the ink, times one minus the black.
-        assert_eq!(&raw[1..5], &[0, 255, 255, 255]);
-        assert_eq!(&raw[5..9], &[127, 127, 127, 255]);
+        // Without a profile: as the drawing's CMYK colours show, through
+        // the built-in press model; one minus the ink times one minus the
+        // black made a full cyan (0, 255, 255) and pictures far brighter
+        // than the objects round them (#5450).
+        let press = |c: f32, k: f32| {
+            tracedraw_core::Color::Cmyk { c, m: 0.0, y: 0.0, k }
+                .to_rgb_f32_builtin()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
+        };
+        let near = |got: &[u8], want: [i32; 3]| {
+            got[..3]
+                .iter()
+                .zip(want)
+                .all(|(g, w)| (*g as i32 - w).abs() <= 2)
+                && got[3] == 255
+        };
+        assert!(near(&raw[1..5], press(1.0, 0.0)), "{:?} {:?}", &raw[1..5], press(1.0, 0.0));
+        assert!(near(&raw[5..9], press(0.0, 128.0 / 255.0)), "{:?}", &raw[5..9]);
+        assert_ne!(&raw[1..5], &[0, 255, 255, 255]);
         // The ink bytes are kept for separations (#1659): one grey plane
         // per ink, cyan, magenta, yellow, black, fitting the pixels.
         let inks = first_shape(&doc).picture_inks.clone().expect("inks kept");
@@ -12717,9 +13245,19 @@ pub(crate) mod tests {
             Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), 1.0 - k])
         })
         .unwrap();
-        let (_, def) = decode_bitmap(&bmp, 13, Some(&lut), 1.0)
+        let (_, def) = decode_bitmap(&bmp, 13, Some(&lut), 1.0, 4)
             .expect("header")
             .expect("decoded");
+        let (_, serial) = decode_bitmap(&bmp, 13, Some(&lut), 1.0, 1)
+            .expect("header")
+            .expect("decoded serially");
+        assert_eq!(serial.png, def.png);
+        assert_eq!(
+            serial.inks.as_ref().map(|ink| &ink.png),
+            def.inks.as_ref().map(|ink| &ink.png)
+        );
+        assert!(bitmap_work_bytes(&bmp, 13, 1.0) > (byte_len * 2) as u64);
+        assert!(bitmap_work_bytes(&bmp, 13, 0.5) < bitmap_work_bytes(&bmp, 13, 1.0));
         assert_eq!((def.width_px, def.height_px), (w, h));
         let inks = def.inks.as_ref().expect("inks kept");
         assert!(inks.fits(&def.png));
@@ -13990,6 +14528,74 @@ pub(crate) mod tests {
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 4);
         assert!(shapes.iter().all(|s| s.effects.is_empty()));
+    }
+
+    /// A contour as versions 19 and 24 store it (#5329): a 185-byte
+    /// record (a u32, its length less 8, then the offset, the step count
+    /// and flags whose bit 0x04 marks an inside contour), and an outside
+    /// contour's linked group standing just after its object. The object
+    /// before the group gets the live contour and the step goes; flags
+    /// saying inside for steps that lie around the object keep them.
+    #[test]
+    fn a_newer_contour_group_after_its_object_becomes_its_contour() {
+        let v = 9u16;
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let square = |a: i32, b: i32| {
+            let mut c = u32s(&[5]);
+            c.extend_from_slice(&i32s(&[a, a, b, a, b, b, a, b, a, a]));
+            c.extend_from_slice(&[0x08, 0x40, 0x40, 0x40, 0x48]);
+            list(
+                b"obj ",
+                &[
+                    chunk(b"loda", &loda(OBJ_CURVE, &[(ARG_COORDS, c)])),
+                    chunk(b"trfd", &trfd(v, identity)),
+                ]
+                .concat(),
+            )
+        };
+        let step = 12_000; // 1.2 mm
+        let read = |flags: u16| {
+            let mut record = u32s(&[0x514, 177, step as u32]);
+            record.extend_from_slice(&u16s(&[1, flags]));
+            record.resize(CONTOUR_RECORD_LEN_NEWER, 0);
+            let group = list(
+                b"lnkg",
+                &[
+                    list(
+                        b"lgob",
+                        &chunk(
+                            b"loda",
+                            &loda(15, &[(19120, i32s(&[0, 0, 0, 0])), (ARG_BLEND_STEPS, record)]),
+                        ),
+                    ),
+                    square(-step, 400_000 + step),
+                ]
+                .concat(),
+            );
+            let body = [
+                chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+                list(
+                    b"page",
+                    &list(b"layr", &[square(0, 400_000), group].concat()),
+                ),
+            ]
+            .concat();
+            parse(&riff(b"CDRD", &body), v).0
+        };
+        let doc = read(0xc3);
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        match shapes[0].effects.as_slice() {
+            [tracedraw_core::live::Effect::Contour {
+                steps: 1,
+                offset,
+                outside: true,
+                ..
+            }] => assert!((offset - 1.2).abs() < 1e-9, "{offset}"),
+            other => panic!("{other:?}"),
+        }
+        let doc = read(0xc7);
+        assert_eq!(doc.pages[0].layers[0].shapes.len(), 2);
     }
 
     /// A brush stroke as the version 27 file of #3680 keeps it:
@@ -15986,9 +16592,29 @@ pub(crate) mod tests {
     #[test]
     fn work_shared_between_threads_comes_back_in_order() {
         let items: Vec<u64> = (0..257).collect();
-        let squares = parallel_map(&items, |x| x * x);
+        let squares = ordered_bitmap_queue(&items, 4, 32, |_| 8, |x, _| x * x, |_| 0);
         assert_eq!(squares, items.iter().map(|x| x * x).collect::<Vec<_>>());
-        assert!(parallel_map(&[] as &[u8], |x| *x).is_empty());
+        assert!(ordered_bitmap_queue(&[] as &[u8], 4, 32, |_| 8, |x, _| *x, |_| 0).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bitmap_queue_uses_the_detected_cpu_count_and_one_memory_budget() {
+        assert_eq!([0, 1, 2, 4, 16, 32].map(bitmap_cpu_slots), [1, 1, 2, 3, 15, 31]);
+        assert_eq!(bitmap_batch_len([60, 50, 10].into_iter(), 4, 100), 1);
+        assert_eq!(bitmap_batch_len([50, 50, 10].into_iter(), 4, 100), 2);
+        assert_eq!(bitmap_batch_len([10, 10, 10].into_iter(), 2, 100), 2);
+        assert_eq!(bitmap_batch_len([u64::MAX, 1].into_iter(), 4, u64::MAX), 1);
+        assert_eq!(bitmap_batch_len([101, 0].into_iter(), 4, 100), 1);
+        assert!(bitmap_parallel_bytes(64 << 20) < bitmap_parallel_bytes(0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bitmap_queue_uses_row_workers_only_for_an_exclusive_job() {
+        let weights = [10, 80, 95, 110, 0, 0];
+        let slots = ordered_bitmap_queue(&weights, 4, 100, |w| *w, |_, slots| slots, |_| 0);
+        assert_eq!(slots, [1, 1, 4, 4, 1, 1]);
     }
 
     #[test]
@@ -19830,5 +20456,108 @@ pub(crate) mod tests {
             });
             assert!(placed, "{style}: {:?}", s.effects);
         }
+    }
+}
+
+/// The texts of `shapes` (groups opened) that show a question mark, each
+/// given the one cell of `cells` it matches, the same length with the
+/// same character everywhere but where the picture has a question mark;
+/// a text more than one cell matches is left as drawn, nothing guessed
+/// (#5375). The number of texts mended.
+pub(crate) fn mend_question_marks(shapes: &mut [Shape], cells: &[String]) -> usize {
+    let fits = |shown: &[char], cell: &str| {
+        let c: Vec<char> = cell.chars().collect();
+        c.len() == shown.len()
+            && c.iter().zip(shown).all(|(a, b)| *b == '?' || a == b)
+            && c.iter().zip(shown).any(|(a, b)| *b == '?' && *a != '?')
+    };
+    let mut mended = 0;
+    for s in shapes.iter_mut() {
+        match &mut s.kind {
+            ShapeKind::Group { children } => mended += mend_question_marks(children, cells),
+            ShapeKind::Text { spans, .. } => {
+                let shown: Vec<char> = spans.iter().flat_map(|sp| sp.text.chars()).collect();
+                if !shown.contains(&'?') {
+                    continue;
+                }
+                // The same value in two cells is still one reading.
+                let mut found = cells.iter().filter(|c| fits(&shown, c));
+                let Some(first) = found.next() else {
+                    continue;
+                };
+                if found.any(|c| c != first) {
+                    continue;
+                }
+                let mut chars = first.chars();
+                for sp in spans.iter_mut() {
+                    let n = sp.text.chars().count();
+                    sp.text = chars.by_ref().take(n).collect();
+                }
+                mended += 1;
+            }
+            _ => {}
+        }
+    }
+    mended
+}
+
+#[cfg(test)]
+mod mend_tests {
+    use super::*;
+
+    fn text(parts: &[&str]) -> Shape {
+        Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Text {
+                spans: parts.iter().map(|p| TextSpan::new(*p, "Arial", 10.0)).collect(),
+                origin: Point::ZERO,
+                frame: None,
+                align: TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            },
+        )
+    }
+
+    fn shown(s: &Shape) -> String {
+        match &s.kind {
+            ShapeKind::Text { spans, .. } => spans.iter().map(|sp| sp.text.as_str()).collect(),
+            ShapeKind::Group { children } => children.iter().map(shown).collect::<Vec<_>>().join("|"),
+            _ => String::new(),
+        }
+    }
+
+    /// #5375: a text the picture drew with question marks takes the one
+    /// cell of the workbook it matches, across its runs and inside
+    /// groups; one more than one cell matches, or none, stays as drawn.
+    #[test]
+    fn question_marks_are_read_from_the_one_matching_cell() {
+        let cells: Vec<String> = ["\u{42f} 7 10", "x 1", "y 1", "00042", "\u{42f} 7 10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut shapes = vec![
+            text(&["? 7 ", "?0"]),
+            Shape::new(
+                tracedraw_core::ShapeId(2),
+                ShapeKind::Group {
+                    children: vec![text(&["? 1"]), text(&["00042"]), text(&["?? 9"])],
+                },
+            ),
+        ];
+        assert_eq!(mend_question_marks(&mut shapes, &cells), 1);
+        assert_eq!(shown(&shapes[0]), "\u{42f} 7 10");
+        match &shapes[0].kind {
+            ShapeKind::Text { spans, .. } => {
+                assert_eq!(spans[0].text, "\u{42f} 7 ");
+                assert_eq!(spans[1].text, "10");
+            }
+            _ => unreachable!(),
+        }
+        // "? 1" fits two cells: left as drawn; no question mark: as is.
+        assert_eq!(shown(&shapes[1]), "? 1|00042|?? 9");
+        // A cell that has the question mark itself is not a mending.
+        let mut q = vec![text(&["a?"])];
+        assert_eq!(mend_question_marks(&mut q, &["a?".to_string()]), 0);
     }
 }

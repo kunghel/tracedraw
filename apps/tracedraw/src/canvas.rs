@@ -372,7 +372,8 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
             Tool::ThreePointEllipse => mods.ctrl || mods.command,
             _ => false,
         };
-        let preview = three_point_preview(app.tool, a, b, c, arc);
+        let preview =
+            three_point_preview(app.tool, a, b, c, arc, app.settings.curves.three_point_round);
         for (pts, closed) in flatten(&preview, view) {
             if pts.len() > 1 {
                 haloed_polyline(painter, &pts, closed, Color32::BLACK);
@@ -417,14 +418,8 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
             if app.settings.live_draw_size {
                 let page_rect = App::box_rect(*start, *current, *from_center);
                 let r = view.rect_to_screen(page_rect);
-                let at = egui::pos2(r.center().x, r.bottom() + 18.0);
-                let text = live_size_text(app, page_rect);
-                let font = egui::FontId::proportional(11.0);
-                let w = painter
-                    .layout_no_wrap(text.clone(), font, Color32::BLACK)
-                    .size()
-                    .x;
-                haloed_text(painter, at - egui::vec2(w / 2.0, 0.0), text, Color32::BLACK, false);
+                let at = egui::pos2(r.center().x, r.bottom() + 6.0);
+                size_tag(painter, at, live_size_text(app, page_rect));
             }
         }
         Drag::Marquee { start, current, .. } => {
@@ -654,8 +649,40 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
                     EStroke::NONE,
                 ));
             }
+            draw_misspelled(painter, view, &app.misspelled_marks());
             draw_text_caret(painter, view.to_screen(top), view.to_screen(bottom));
             ime_at_caret(app, painter, view.to_screen(top), view.to_screen(bottom));
+        }
+    }
+}
+
+/// The red wavy underline under the words the dictionaries do not know,
+/// in the text being typed (Options > Text > Spelling > Underline
+/// misspelled words, #4539): plain line segments, a zigzag whose step
+/// follows the line's height on screen.
+fn draw_misspelled(painter: &Painter, view: &View, marks: &[(Point, Point, f64)]) {
+    const RED: Color32 = Color32::from_rgb(220, 30, 30);
+    for (from, to, height) in marks {
+        let a = view.to_screen(*from);
+        let b = view.to_screen(*to);
+        let d = b - a;
+        let len = d.length();
+        if len < 1.0 {
+            continue;
+        }
+        let dir = d / len;
+        let n = egui::vec2(-dir.y, dir.x);
+        let h = (*height as f32 * view.zoom).max(4.0);
+        let amp = (h * 0.04).clamp(1.0, 2.5);
+        let step = amp * 2.0;
+        let count = ((len / step).ceil() as usize).clamp(1, 2000);
+        let at = |i: usize| {
+            let t = (i as f32 * step).min(len);
+            let side = if i % 2 == 0 { -amp } else { amp };
+            a + dir * t + n * side
+        };
+        for i in 0..count {
+            painter.line_segment([at(i), at(i + 1)], EStroke::new(1.0, RED));
         }
     }
 }
@@ -934,7 +961,7 @@ fn paint_border_and_bleed(app: &App, painter: &Painter, paper: ERect, shown: Rec
 /// moves the selection while it is dragged).
 fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>) {
     let view = &app.view;
-    let clean_sheet = app.symbol_edit_index().is_some();
+    let clean_sheet = app.symbol_clean_sheet();
     painter.rect_filled(
         rect,
         0.0,
@@ -959,11 +986,15 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     let without_picture = app.pixel_edit_doc();
     // View > Separations: the page as one ink prints it.
     let one_ink = app.separation_view_doc();
+    // A symbol edited in place: its other instances follow each change
+    // (#5088).
+    let symbol_live = app.symbol_in_place_doc();
     // Text being typed in place (#3904): the page beneath it stays at its
     // clean revision while the edited text shape draws as a small overlay.
     let text_bg = if without_picture.is_none()
         && without_copies.is_none()
         && one_ink.is_none()
+        && symbol_live.is_none()
         && preview.is_none()
         && app.node_drag_revision().is_none()
     {
@@ -978,6 +1009,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         .or(without_picture.as_deref())
         .or(without_copies.as_deref())
         .or(one_ink.as_deref())
+        .or(symbol_live.as_deref())
         .unwrap_or(app.doc());
     // Nodes being dragged: the drawing as it was before the drag, its
     // picture already made, until the button is released (#1259).
@@ -993,6 +1025,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         }
         ^ if without_picture.is_some() {
             1u64 << 61
+        } else {
+            0
+        }
+        ^ if symbol_live.is_some() {
+            1u64 << 59
         } else {
             0
         }
@@ -1047,9 +1084,19 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         tracedraw_render::set_sharpen_reduced(app.settings.sharpen_reduced);
         app.raster.borrow_mut().invalidate();
     }
+    // Enlarged pictures smoothed or with square pixels (#4989).
+    if tracedraw_render::smooth_bitmaps() != app.settings.smooth_bitmaps {
+        tracedraw_render::set_smooth_bitmaps(app.settings.smooth_bitmaps);
+        app.raster.borrow_mut().invalidate();
+    }
     // Tiny text drawn as lines while the view moves (#4949).
     if tracedraw_render::tiny_text_strips() != app.settings.tiny_text_strips {
         tracedraw_render::set_tiny_text_strips(app.settings.tiny_text_strips);
+        app.raster.borrow_mut().invalidate();
+    }
+    // Long curves drawn simplified while the view moves (#4925).
+    if tracedraw_render::quick_curves() != app.settings.quick_curves {
+        tracedraw_render::set_quick_curves(app.settings.quick_curves);
         app.raster.borrow_mut().invalidate();
     }
     {
@@ -1181,11 +1228,19 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     if !clean_sheet && app.show_baseline_grid {
         draw_baseline_grid(app, painter, rect, paper);
     }
-    if others {
-        crate::multipage::draw_other_pages(app, painter, rect, started, main_rendered);
-    }
+    let over_page = if others {
+        crate::multipage::draw_other_pages(app, painter, rect, started, main_rendered)
+    } else {
+        Vec::new()
+    };
 
+    // The page border under the drawing goes over the picture again
+    // while the picture is shown scaled or the backdrop fills round it:
+    // their paper, smoothed over a pixel or two, covered the border, so
+    // it went away while the view zoomed (#5346).
     if let Some((tex, at)) = main {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut cover_border = !app.raster.borrow().picture_at_zoom(view.zoom);
         // The bands of the new picture done so far, sharp over the last
         // one while it is shown scaled after a zoom (#2389). Under them
         // the last picture is left out: both are see-through, and a
@@ -1204,6 +1259,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((back, back_at)) = backdrop {
             for part in backdrop_parts(rect, at, back_at) {
+                cover_border = true;
                 for part in outside(part, covered) {
                     painter
                         .with_clip_rect(part)
@@ -1223,6 +1279,10 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((bands, bands_at, _)) = incoming {
             painter.image(bands, bands_at, full, Color32::WHITE);
+        }
+        crate::multipage::paint_over_current_page(painter, paper, &over_page);
+        if cover_border && !clean_sheet && app.show_page_border && !app.settings.page_border_above {
+            page_frame(painter, paper, page_border_stroke(app));
         }
         app.paint_edited_text_overlay(painter, rect);
     }
@@ -1257,6 +1317,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     draw_pixel_grid(app, painter, rect);
     draw_empty_clip_frames(app, painter);
     draw_edited_clip_frame(app, painter);
+    draw_symbol_in_place_box(app, painter);
     crate::cut_tools::paint_grid_preview(app, painter);
     crate::dialog_preview::paint(app, painter);
 }
@@ -1389,13 +1450,13 @@ fn mask_outside_pages(app: &App, painter: &Painter, rect: ERect, paper: ERect) {
     for r in outside(rect, &pages) {
         painter.rect_filled(r, 0.0, mask);
     }
-    for p in &pages {
-        painter.rect_stroke(
-            *p,
-            0.0,
-            EStroke::new(1.0, Tokens::page_border()),
-            epaint::StrokeKind::Outside,
-        );
+    // The page border as View > Page Border and Options set it: it was
+    // drawn here always, so turning it off left it on over the mask
+    // (#5346).
+    if app.show_page_border {
+        for p in &pages {
+            page_frame(painter, *p, page_border_stroke(app));
+        }
     }
     let stroke = EStroke::new(1.0, Tokens::SELECTION);
     let view = &app.view;
@@ -1638,6 +1699,7 @@ fn three_point_preview(
     b: Point,
     c: Point,
     arc: bool,
+    round: bool,
 ) -> tracedraw_core::geometry::BezPath {
     use tracedraw_core::geometry::Vec2;
     let base = b - a;
@@ -1649,7 +1711,7 @@ fn three_point_preview(
         height = crate::app::circle_on_base_height(len, height);
     }
     match tool {
-        Tool::ThreePointCurve => crate::app::three_point_curve(a, b, c, arc),
+        Tool::ThreePointCurve => crate::app::three_point_curve(a, b, c, arc, round),
         _ => {
             let local = crate::app::three_point_box(tool, len, height);
             let t = Affine::translate(a.to_vec2()) * Affine::rotate(base.atan2());
@@ -2941,6 +3003,7 @@ fn draw_along_path(app: &App, painter: &Painter, start: Point, current: Point) {
 /// drag colour, with a word by the pointer saying what a click does.
 fn draw_text_tool_path_hover(app: &App, painter: &Painter, p: Point) {
     let Some(id) = app.text_tool_path_at(p) else {
+        draw_text_tool_inside_hover(app, painter, p);
         return;
     };
     let Some(s) = app.doc().find_shape(id) else {
@@ -2956,6 +3019,30 @@ fn draw_text_tool_path_hover(app: &App, painter: &Painter, p: Point) {
         app.view.to_screen(p) + egui::vec2(12.0, 14.0),
         egui::Align2::LEFT_TOP,
         crate::i18n::tr("canvas.type_along_path"),
+        egui::FontId::proportional(11.0),
+        Tokens::DRAG_OUTLINE,
+    );
+}
+
+/// The closed shape a Text tool click would type inside (D#3238, with
+/// the option on), outlined in the drag colour, with a word by the
+/// pointer saying so.
+fn draw_text_tool_inside_hover(app: &App, painter: &Painter, p: Point) {
+    let Some(id) = app.text_tool_inside_at(p) else {
+        return;
+    };
+    let Some(s) = app.doc().find_shape(id) else {
+        return;
+    };
+    for (pts, closed) in flatten(&s.page_path(), &app.view) {
+        if pts.len() > 1 {
+            haloed_polyline(painter, &pts, closed, Tokens::DRAG_OUTLINE);
+        }
+    }
+    painter.text(
+        app.view.to_screen(p) + egui::vec2(12.0, 14.0),
+        egui::Align2::LEFT_TOP,
+        crate::i18n::tr("canvas.type_inside_shape"),
         egui::FontId::proportional(11.0),
         Tokens::DRAG_OUTLINE,
     );
@@ -3087,6 +3174,18 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
         draw_nodes(app, painter);
         return;
     }
+    // The key object (#5033): a second, heavier box just outside it.
+    if preview.is_none() && app.tool == Tool::Pick {
+        if let Some(s) = app.key_object_in_selection().and_then(|k| app.doc().find_shape(k)) {
+            let kr = view.rect_to_screen(app.align_box(s)).expand(3.0);
+            painter.rect_stroke(
+                kr,
+                0.0,
+                EStroke::new(2.0, Tokens::SELECTION),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
     // The Common Shapes tool shows the handles of the selected shapes it
     // drew, which it drags as the Shape tool does (#4045).
     if app.tool == Tool::CommonShapes && app.text_edit.is_none() {
@@ -3170,8 +3269,9 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
         painter.circle_filled(c, 3.0, Color32::WHITE);
         painter.circle_stroke(c, 8.0, EStroke::new(2.0, Color32::BLACK));
         painter.circle_filled(c, 2.0, Color32::BLACK);
+        let ink = handle_ink(app, &shapes);
         for (h, p) in app.handle_positions(bounds) {
-            draw_rotate_handle(painter, p, h);
+            draw_rotate_handle(painter, p, h, ink);
         }
     } else {
         // Eight square handles just outside the selection box, which has
@@ -3181,14 +3281,15 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
         let size = app.handle_size();
         // Black with a white edge, so they show on a dark drawing (#670).
         let edge = EStroke::new(1.0, Color32::WHITE);
+        let ink = handle_ink(app, &shapes);
         for (_, p) in app.handle_positions(bounds) {
             if nested {
-                painter.circle(p, size / 2.0 + 0.5, Color32::BLACK, edge);
+                painter.circle(p, size / 2.0 + 0.5, ink, edge);
             } else {
                 painter.rect(
                     ERect::from_center_size(p, egui::vec2(size, size)),
                     0.0,
-                    Color32::BLACK,
+                    ink,
                     edge,
                     epaint::StrokeKind::Outside,
                 );
@@ -3342,7 +3443,7 @@ pub(crate) fn pick_node_marks_first(shapes: &[tracedraw_core::Shape]) -> Vec<Poi
 /// and bottom, up and down at the left and right). Black, 2 points thick,
 /// with solid heads, over a white edge so it shows on a dark drawing
 /// (#1664).
-fn draw_rotate_handle(painter: &Painter, p: Pos2, h: Handle) {
+fn draw_rotate_handle(painter: &Painter, p: Pos2, h: Handle, ink: Color32) {
     draw_rotate_arrows(
         painter,
         p,
@@ -3351,7 +3452,26 @@ fn draw_rotate_handle(painter: &Painter, p: Pos2, h: Handle) {
         4.0,
         EStroke::new(1.5, Color32::WHITE),
     );
-    draw_rotate_arrows(painter, p, h, Color32::BLACK, 2.0, EStroke::NONE);
+    draw_rotate_arrows(painter, p, h, ink, 2.0, EStroke::NONE);
+}
+
+/// The blue of the selection handles of symbol instances (#5163).
+pub(crate) const SYMBOL_HANDLE: Color32 = Color32::from_rgb(0, 102, 204);
+
+/// The colour of the selection handles: black, or blue when every
+/// selected object is a symbol instance and Customization > Appearance asks for
+/// it (#5163), so a symbol is told apart from a plain object at a glance.
+fn handle_ink(app: &App, shapes: &[tracedraw_core::Shape]) -> Color32 {
+    let symbols = app.settings.symbol_handles_blue
+        && !shapes.is_empty()
+        && shapes
+            .iter()
+            .all(|s| matches!(s.kind, ShapeKind::SymbolInstance { .. }));
+    if symbols {
+        SYMBOL_HANDLE
+    } else {
+        Color32::BLACK
+    }
 }
 
 /// One pass of [`draw_rotate_handle`]: its arrows in `ink`, `width` thick,
@@ -3532,7 +3652,13 @@ fn draw_text_frames(app: &App, painter: &Painter, preview: Option<Affine>) {
     // A text that does not fit: red, with a tab holding a down arrow
     // below the frame's middle.
     let red = OVERFLOW_RED;
-    for f in app.shown_text_frames(preview) {
+    // Only the frames the window shows, with room for their flow tabs
+    // and the empty frame's hint (#5466).
+    let reach = 3.0 * app.handle_size() + 24.0;
+    let seen = app
+        .view
+        .visible_page_rect(painter.clip_rect().expand(reach));
+    for f in app.shown_text_frames_in(preview, Some(seen)) {
         let mut pts: Vec<Pos2> = f.corners.iter().map(|p| app.view.to_screen(*p)).collect();
         pts.push(pts[0]);
         let color = text_frame_color(&f);
@@ -3621,6 +3747,35 @@ fn draw_edited_clip_frame(app: &App, painter: &Painter) {
     }
 }
 
+/// A symbol edited in place: a box around its objects, so the one being
+/// edited reads apart from its other instances (#5088).
+fn draw_symbol_in_place_box(app: &App, painter: &Painter) {
+    if !app.symbol_edit_in_place() {
+        return;
+    }
+    let Some(b) = app
+        .clip_edit_contents()
+        .iter()
+        .filter_map(|id| app.doc().find_shape(*id).map(|s| s.bounds()))
+        .reduce(|a, b| a.union(b))
+    else {
+        return;
+    };
+    let pad = 6.0 / app.view.zoom.max(0.01) as f64;
+    let b = b.inflate(pad, pad);
+    let corners = [
+        Point::new(b.x0, b.y0),
+        Point::new(b.x1, b.y0),
+        Point::new(b.x1, b.y1),
+        Point::new(b.x0, b.y1),
+        Point::new(b.x0, b.y0),
+    ];
+    let pts: Vec<Pos2> = corners.iter().map(|p| app.view.to_screen(*p)).collect();
+    let orange = Color32::from_rgb(0xFF, 0x7A, 0x00);
+    painter.add(egui::Shape::line(pts.clone(), EStroke::new(3.0, Color32::WHITE)));
+    painter.extend(egui::Shape::dashed_line(&pts, EStroke::new(1.5, orange), 6.0, 4.0));
+}
+
 /// Positions in an immutable document revision, not copies of the shapes.
 #[derive(Default)]
 pub(crate) struct CanvasMarkers {
@@ -3670,7 +3825,7 @@ fn draw_empty_clip_frames(app: &App, painter: &Painter) {
         return;
     }
     let stroke = EStroke::new(1.0, Color32::from_gray(160));
-    let isolated = app.symbol_edit_index().is_some();
+    let isolated = app.symbol_clean_sheet();
     app.for_canvas_marker(false, |s| {
         if isolated && app.outside_clip_edit(s.id) {
             return;
@@ -4438,7 +4593,10 @@ fn draw_node_marquees(app: &App, painter: &Painter) {
 /// curve larger, handles of the selected nodes, and the first and last
 /// nodes turned along the curve to show its direction (#3038).
 fn draw_nodes(app: &App, painter: &Painter) {
-    use tracedraw_core::nodes;
+    use tracedraw_core::{
+        geometry::{ParamCurve, PathSeg},
+        nodes,
+    };
     let view = &app.view;
     let prefs = app.settings.nodes;
     let [r, g, b] = prefs.main_rgb;
@@ -4449,23 +4607,16 @@ fn draw_nodes(app: &App, painter: &Painter) {
     if let Some((id, index)) = chosen_segment {
         if let Some(s) = app.doc().shape_on_page(id) {
             if let ShapeKind::Path { path, .. } = &s.kind {
-                let pts: Vec<Pos2> = (0..=32)
-                    .filter_map(|k| nodes::point_on_segment(path, index, k as f64 / 32.0))
-                    .map(|q| view.to_screen(s.transform * q))
-                    .collect();
-                painter.add(egui::Shape::line(pts, EStroke::new(3.0, main)));
-                if let Some(PathEl::CurveTo(c1, c2, _)) =
-                    nodes::normalize(path).elements().get(index).copied()
-                {
-                    let ends = (
-                        nodes::point_on_segment(path, index, 0.0),
-                        nodes::point_on_segment(path, index, 1.0),
-                    );
-                    if let (Some(a), Some(b)) = ends {
-                        let sp = |q| view.to_screen(s.transform * q);
+                if let Some(segment) = nodes::segment_ending_at(path, index) {
+                    let sp = |q| view.to_screen(s.transform * q);
+                    let pts: Vec<Pos2> = (0..=32)
+                        .map(|k| sp(segment.eval(f64::from(k) / 32.0)))
+                        .collect();
+                    painter.add(egui::Shape::line(pts, EStroke::new(3.0, main)));
+                    if let PathSeg::Cubic(cubic) = segment {
                         let head = prefs.control_head();
-                        draw_control_handle(painter, sp(a), sp(c1), main, head);
-                        draw_control_handle(painter, sp(b), sp(c2), main, head);
+                        draw_control_handle(painter, sp(cubic.eval(0.0)), sp(cubic.p1), main, head);
+                        draw_control_handle(painter, sp(cubic.eval(1.0)), sp(cubic.p2), main, head);
                     }
                 }
             }
@@ -5036,7 +5187,7 @@ fn draw_guide_line(
 /// selected ones red, one being dragged where it would go, the rotation
 /// handles of a guideline in rotate mode.
 pub fn draw_guides(app: &App, painter: &Painter, rect: ERect) {
-    if !app.show_guides || app.symbol_edit_index().is_some() {
+    if !app.show_guides || app.symbol_clean_sheet() {
         return;
     }
     if app.doc().page(app.page).is_err() {
@@ -5379,6 +5530,26 @@ pub fn live_size_text(app: &App, r: Rect) -> String {
         u.world_from_mm(r.height().abs()),
         u.short()
     )
+}
+
+/// The colour of the backing under the size shown while drawing.
+const SIZE_TAG_BACK: Color32 = Color32::from_rgba_premultiplied(30, 30, 34, 230);
+
+/// The size shown while drawing (#4701): white text on a dark rounded
+/// backing, centred under `top` (the middle of its top edge), so it
+/// reads the same over the white page, the dark area around it and
+/// coloured objects (#5256). Gives the backing's rectangle.
+fn size_tag(painter: &Painter, top: Pos2, text: String) -> ERect {
+    let font = egui::FontId::proportional(11.0);
+    let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
+    let pad = egui::vec2(6.0, 3.0);
+    let back = ERect::from_min_size(
+        egui::pos2(top.x - galley.size().x / 2.0 - pad.x, top.y),
+        galley.size() + pad * 2.0,
+    );
+    painter.rect_filled(back, 4.0, SIZE_TAG_BACK);
+    painter.galley(back.min + pad, galley, Color32::WHITE);
+    back
 }
 
 /// Text haloed in white, so it reads on any drawing; `at` is its bottom
@@ -5843,6 +6014,37 @@ pub fn draw_effect_nodes(app: &App, painter: &Painter) {
 mod node_look_tests {
     use super::*;
 
+    /// The size shown while drawing is white text on a dark rounded
+    /// backing under the box, the same over the page and the dark area
+    /// around it (#5256).
+    #[test]
+    fn the_size_while_drawing_sits_on_a_dark_backing() {
+        let ctx = crate::theme::ui_context();
+        let mut back = ERect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            back = size_tag(ui.painter(), egui::pos2(200.0, 100.0), "40.00 \u{00D7} 25.50 mm".into());
+        });
+        assert!((back.center().x - 200.0).abs() < 0.5, "{back:?}");
+        assert_eq!(back.top(), 100.0);
+        let mut filled = None;
+        let mut ink = None;
+        for c in &out.shapes {
+            match &c.shape {
+                egui::epaint::Shape::Rect(r) => filled = Some((r.rect, r.fill)),
+                egui::epaint::Shape::Text(t) => ink = Some((t.pos, t.fallback_color)),
+                _ => {}
+            }
+        }
+        let (rect, fill) = filled.expect("a backing");
+        assert_eq!(rect, back);
+        let luma = |c: Color32| 0.3 * c.r() as f32 + 0.59 * c.g() as f32 + 0.11 * c.b() as f32;
+        assert!(luma(fill) < 60.0 && fill.a() > 200, "dark and nearly solid: {fill:?}");
+        let (pos, color) = ink.expect("the text");
+        assert_eq!(color, Color32::WHITE);
+        assert!(back.contains(pos));
+        out.textures_delta.clear();
+    }
+
     /// The size a shape being drawn shows, in the drawing units (#4701).
     #[test]
     fn the_size_while_drawing_reads_in_the_drawing_units() {
@@ -6214,6 +6416,28 @@ mod tests {
         assert!(!holds_a_symbol(&plain));
     }
 
+    /// #5163: the handles are black, and blue when the option is on and
+    /// every selected object is a symbol instance.
+    #[test]
+    fn symbol_handles_are_blue_only_with_the_option() {
+        use tracedraw_core::{Rect, Shape, ShapeId};
+        let mut app = App::headless();
+        let inst = Shape::new(ShapeId(1), ShapeKind::SymbolInstance { index: 0 });
+        let plain = Shape::new(
+            ShapeId(2),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        assert_eq!(handle_ink(&app, std::slice::from_ref(&inst)), Color32::BLACK);
+        app.settings.symbol_handles_blue = true;
+        assert_eq!(handle_ink(&app, std::slice::from_ref(&inst)), SYMBOL_HANDLE);
+        assert_eq!(handle_ink(&app, &[inst, plain.clone()]), Color32::BLACK);
+        assert_eq!(handle_ink(&app, &[plain]), Color32::BLACK);
+    }
+
     /// #4474: the drag outline of a symbol instance, alone or nested two
     /// groups deep with offsets, is the symbol's 50 x 30 rectangle where
     /// it will drop, not a 10 x 10 stand-in.
@@ -6421,6 +6645,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         };
         let t = app.preview_transform_of(&app.drag).expect("a preview");
         // The objects go to the new size...
@@ -7480,6 +7705,49 @@ mod tests {
         let old: crate::settings::ViewPrefs =
             serde_json::from_str(r#"{"page_border": false}"#).expect("old");
         assert!(!old.page_border && old.page_shadow);
+    }
+
+    /// #5346: with Mask Outside Page on, the page border follows View >
+    /// Page Border too: turned off, no line stays round the page over
+    /// the mask (it was drawn there always).
+    #[test]
+    fn the_mask_outside_the_page_keeps_the_border_off_when_it_is_off() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.mask_outside_page = true;
+        let edged = |app: &mut App| -> bool {
+            let mut seen = false;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(ERect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+                out.textures_delta.clear();
+                let r = app.view.rect_to_screen(app.page_rect());
+                let paper = ERect::from_min_max(r.min.round(), r.max.round());
+                fn walk(s: &egui::Shape, paper: ERect, seen: &mut bool) {
+                    match s {
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, paper, seen)),
+                        egui::Shape::Rect(r) => {
+                            *seen |= border_band(r, paper)
+                                .is_some_and(|b| b.color == Tokens::page_border());
+                            *seen |= r.rect == paper
+                                && r.stroke.width > 0.0
+                                && r.stroke.color == Tokens::page_border();
+                        }
+                        _ => {}
+                    }
+                }
+                seen = false;
+                out.shapes.iter().for_each(|c| walk(&c.shape, paper, &mut seen));
+            }
+            seen
+        };
+        assert!(edged(&mut app), "the border over the mask when it is on");
+        app.show_page_border = false;
+        assert!(!edged(&mut app), "no border over the mask when it is off");
     }
 
     /// #3078: the page's shadow and border take the colour, offset,

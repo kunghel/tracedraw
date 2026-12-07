@@ -143,6 +143,37 @@ pub(crate) fn menu_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
         }
         object_menu(app, ui, close);
     }
+    if matches!(location, "canvas_object" | "canvas_page") {
+        macro_rows(app, ui, close);
+    }
+}
+
+/// The macros Options > Customization > Context Menus adds at the end of
+/// the drawing's right-click menu (#5024, #4820): one row each, named
+/// "Module.Macro", that runs it. Macros no longer loaded are left out.
+fn macro_rows(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    let rows: Vec<(String, (usize, String, String))> = app
+        .settings
+        .context_macros
+        .iter()
+        .filter_map(|key| {
+            crate::macros::macro_of_key(&app.macros.projects, key).map(|m| (key.clone(), m))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    ui.separator();
+    let running = app.macros.run.is_some();
+    for (_key, (project, module, name)) in rows {
+        if ui
+            .add_enabled(!running, egui::Button::new(format!("{module}.{name}")))
+            .clicked()
+        {
+            app.request_macro(project, &module, &name);
+            *close = true;
+        }
+    }
 }
 
 /// The Shape Builder's colours (#4744), at the top of its right-click
@@ -304,9 +335,44 @@ fn guide_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
     }
 }
 
+/// A misspelled word under the right click of a text being typed, with
+/// Underline misspelled words on (#4539): the dictionaries' suggestions,
+/// each replacing the word, then Add to Dictionary.
+fn spelling_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    let p = app.context_menu.map(|(_, p)| p);
+    let Some((a, b, word)) = app.misspelled_word_under(p) else {
+        return;
+    };
+    let suggestions = crate::spell::suggest(&word);
+    if suggestions.is_empty() {
+        ui.add_enabled(
+            false,
+            egui::Button::new(crate::i18n::tr("writing.no_suggestions")).frame(false),
+        );
+    }
+    for s in suggestions.iter().take(6) {
+        if ui
+            .add(egui::Button::new(egui::RichText::new(s).strong()).frame(false))
+            .clicked()
+        {
+            app.replace_typed_word(a, b, s);
+            *close = true;
+        }
+    }
+    if ui
+        .add(egui::Button::new(crate::i18n::tr("dialog.add_to_dictionary")).frame(false))
+        .clicked()
+    {
+        crate::spell::add_user_word(&word);
+        *close = true;
+    }
+    sep(ui);
+}
+
 /// Right-click while a text is being edited: the editing commands act on
 /// its characters (#1377), and the Properties docker.
 pub(crate) fn text_edit_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    spelling_items(app, ui, close);
     let picked = app.text_selection_active();
     crate::ui::context_menu_filter::ordered_menu! { ui;
         "menu.edit.undo" => {

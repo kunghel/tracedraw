@@ -263,18 +263,18 @@ pub fn render_text(
     let layout = fonts.outline(std::slice::from_ref(&span));
     let line = layout.lines.first()?;
     let scale = f64::from(em_px) / 25.4;
-    let ascent = line.ascent.abs().max(layout.bounds.y1.max(0.0));
-    let descent = line.descent.abs().max((-layout.bounds.y0).max(0.0));
-    let advance = line
-        .edges
-        .last()
-        .copied()
-        .unwrap_or(0.0)
-        .max(layout.bounds.x1);
+    // The ink's own box: the layout's bounds are the logical ones (they
+    // start at the pen, x = 0, and stop at the line's ascent), so a mark
+    // drawn left of its origin or far above the letters was cut off
+    // (#5241).
+    let ink = kurbo::Shape::bounding_box(&layout.path).union(layout.bounds);
+    let ascent = line.ascent.abs().max(ink.y1.max(0.0));
+    let descent = line.descent.abs().max((-ink.y0).max(0.0));
+    let advance = line.edges.last().copied().unwrap_or(0.0).max(ink.x1);
     // Ink left of the pen's start (a vowel sign drawn before the letter
     // it follows in a legacy font, #3906) widens the picture to the left
     // instead of being cut off.
-    let left = (-layout.bounds.x0).max(0.0);
+    let left = (-ink.x0).max(0.0);
     let pad = 1.0;
     let w = (((advance.max(0.0) + left) * scale).ceil() + 2.0 * pad).clamp(1.0, 2048.0) as u32;
     let h = (((ascent + descent) * scale).ceil() + 2.0 * pad).clamp(1.0, 1024.0) as u32;
@@ -841,6 +841,12 @@ fn font_list_with(
     (pick, live)
 }
 
+/// Who owns a font preview: the list `id_salt` in this place of the
+/// window, so two bars showing the same list never end each other's.
+fn list_owner(ui: &Ui, id_salt: &str) -> String {
+    format!("{id_salt}#{:?}", ui.make_persistent_id(("font_list", id_salt)))
+}
+
 /// A font list for the text settings (`app.text_font`, bold and
 /// italic); true when they changed. While it is open, the selected text
 /// shows the family under the pointer (#370).
@@ -851,8 +857,11 @@ pub fn text_font_list(app: &mut App, ui: &mut Ui, id_salt: &str, width: f32) -> 
     let wheel = app.has_text_target() || id_salt == "options_default_font";
     let (pick, live) = font_list_with(app, ui, id_salt, &current, width, wheel);
     // Only the lists that set the text's font preview it; the one that
-    // owns the preview ends it when it closes.
-    let owner = id_salt.to_string();
+    // owns the preview ends it when it closes. The owner is this list
+    // where it stands: the property bar and the Text toolbar both show
+    // "propbar_font", and the closed one ended the open one's preview at
+    // every frame, so the text flickered between the two fonts (#5166).
+    let owner = list_owner(ui, id_salt);
     // The default font in Options is a setting, not the selection's.
     let live = live.filter(|_| id_salt != "options_default_font");
     if pick.is_some() {
@@ -1926,6 +1935,28 @@ mod tests {
         assert!(render_text(&family, "", (false, false), 24.0).is_none());
     }
 
+    /// A glyph drawn left of its origin (a mark with no advance, as legacy
+    /// script fonts have) or far above the letters shows whole in its
+    /// picture, as much ink as the same glyph drawn where it belongs
+    /// (#5241). The two test fonts are the same but for that: in
+    /// TestLeftMark "B" sits left of its origin and "C" high above.
+    #[test]
+    fn a_glyph_beside_or_above_its_origin_is_drawn_whole() {
+        let _ = tracedraw_text::fonts().add_fonts(vec![
+            include_bytes!("../../../../crates/text/testdata/TestSymbol.ttf").to_vec(),
+            include_bytes!("../../../../crates/text/testdata/TestLeftMark.ttf").to_vec(),
+        ]);
+        let ink = |family: &str, t: &str| -> f32 {
+            let (image, _) = render_text(family, t, (false, false), 40.0).expect("drawn");
+            image.pixels.iter().map(|p| f32::from(p.a())).sum::<f32>()
+        };
+        for t in ["B", "C"] {
+            let (moved, home) = (ink("TestLeftMark", t), ink("TestSymbol", t));
+            assert!(home > 1000.0, "{t}: {home}");
+            assert!((moved - home).abs() / home < 0.05, "{t}: {moved} vs {home}");
+        }
+    }
+
     /// The names in the list are drawn in the theme's text colour, light
     /// on the dark themes, not dark on the dark popup (#660).
     #[test]
@@ -2835,5 +2866,61 @@ mod live_tests {
         app.preview_text("propbar_font", Some(LiveText::Font(pick)));
         assert!(app.live_font.is_none());
         assert_eq!(text_of(&app, id).0, font);
+    }
+
+    /// The property bar and the Text toolbar both show the font list: the
+    /// closed one leaves the preview of the open one alone, where it ended
+    /// it at every frame and the text flickered between the fonts (#5166).
+    #[test]
+    fn a_closed_font_list_leaves_the_open_ones_preview() {
+        let mut app = App::headless();
+        app.start_text(Point::new(20.0, 50.0), None);
+        app.text_insert("Preview");
+        app.finish_text();
+        let id = *app.selection.first().expect("text");
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        let mut owners = Vec::new();
+        let mut frame = |app: &mut App, bars: &[(&str, f32)], owners: &mut Vec<String>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (bar, y) in bars {
+                        egui::Area::new(egui::Id::new(bar))
+                            .fixed_pos(egui::pos2(10.0, *y))
+                            .show(ui.ctx(), |ui| {
+                                owners.push(list_owner(ui, "propbar_font"));
+                                text_font_list(app, ui, "propbar_font", 180.0);
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let both = [("property_bar", 10.0), ("text_toolbar", 60.0)];
+        frame(&mut app, &both, &mut owners);
+        assert_eq!(owners.len(), 2);
+        assert_ne!(owners[0], owners[1], "each bar's list owns its preview");
+        // The property bar's list points at a family.
+        let pick = FontPick {
+            family: "Preview Family".into(),
+            style: None,
+        };
+        app.preview_text(&owners[0], Some(LiveText::Font(pick)));
+        assert_eq!(text_of(&app, id).0, "Preview Family");
+        // A frame of the Text toolbar, whose list stays closed: the
+        // preview is still there.
+        let mut ignored = Vec::new();
+        frame(&mut app, &both[1..], &mut ignored);
+        assert_eq!(text_of(&app, id).0, "Preview Family");
+        // The property bar's own list, closed, ends it.
+        frame(&mut app, &both[..1], &mut ignored);
+        assert!(app.live_font.is_none());
     }
 }

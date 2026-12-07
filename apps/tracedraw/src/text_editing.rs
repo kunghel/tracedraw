@@ -194,6 +194,24 @@ pub enum CaretMove {
 }
 
 impl App {
+    /// Ctrl+6 and Ctrl+4 (the keypad's right and left with Num Lock on):
+    /// the selected text, or the text being edited, at the next or the
+    /// previous size of the font size list (#5203).
+    pub fn step_text_size_list(&mut self, up: bool) {
+        use crate::ui::toolbar::TEXT_SIZES;
+        let now = self.text_size_pt;
+        let next = if up {
+            TEXT_SIZES.iter().copied().find(|v| *v > now + 1e-6)
+        } else {
+            TEXT_SIZES.iter().rev().copied().find(|v| *v < now - 1e-6)
+        };
+        let Some(size) = next else {
+            return;
+        };
+        self.text_size_pt = size;
+        self.apply_text_style();
+    }
+
     /// The spans of the text being edited.
     pub fn edit_spans(&self) -> Option<Vec<TextSpan>> {
         let te = self.text_edit.as_ref()?;
@@ -442,6 +460,18 @@ impl App {
         {
             align = tracedraw_core::TextAlign::Right;
         }
+        // Options > Text > Frames grow with their text (#5339): the frame
+        // takes the height of its lines, its top edge kept.
+        let (origin, frame) = match frame {
+            Some(f)
+                if self.settings.text_frames_grow
+                    && !self.is_linked_frame(te.shape) =>
+            {
+                crate::text_frames::grown_frame(&spans, origin, f, align, &para)
+                    .map_or((origin, frame), |(o, f)| (o, Some(f)))
+            }
+            _ => (origin, frame),
+        };
         // The text keeps its own hyphenation: typing took the setting for
         // new text, turning it on or off for the text edited (#470).
         let kind = ShapeKind::Text {
@@ -658,6 +688,8 @@ impl App {
                     match key {
                         Key::Num8 if ctrl => self.step_text_size(true),
                         Key::Num2 if ctrl => self.step_text_size(false),
+                        Key::Num6 if ctrl => self.step_text_size_list(true),
+                        Key::Num4 if ctrl => self.step_text_size_list(false),
                         Key::Period if ctrl && shift => {
                             self.step_char_spacing(true);
                         }
@@ -1545,6 +1577,91 @@ impl App {
     }
 }
 
+impl App {
+    /// The underlines of the misspelled words of the text being typed,
+    /// with Options > Text > Spelling > Underline misspelled words on
+    /// (#4539): for each word, one line per line of text it sits on, a
+    /// little under the baseline, with the line's height (page units).
+    /// None with the option off or no text edited.
+    pub fn misspelled_marks(&self) -> Vec<(Point, Point, f64)> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled {
+            return Vec::new();
+        }
+        let Some(te) = self.text_edit.as_ref() else {
+            return Vec::new();
+        };
+        let text = self.edit_text();
+        let ranges =
+            crate::spell::misspelled_ranges(&text, prefs.ignore_digits, prefs.ignore_capitals);
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let Some((layout, to_page)) = self.text_layout_of(te.shape) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut line = |x0: f64, x1: f64, base: f64, desc: f64, asc: f64| {
+            let y = base - desc * 0.45;
+            let from = to_page * layout.placed(Point::new(x0, y));
+            let to = to_page * layout.placed(Point::new(x1, y));
+            let top = to_page * layout.placed(Point::new(x0, base + asc));
+            let bottom = to_page * layout.placed(Point::new(x0, base - desc));
+            out.push((from, to, (top - bottom).hypot()));
+        };
+        for (a, b) in ranges {
+            let Some((mut x0, mut base, mut asc, mut desc)) = layout.caret(a) else {
+                continue;
+            };
+            let mut x1 = x0;
+            for k in a + 1..=b {
+                let Some((x, bk, ak, dk)) = layout.caret(k) else {
+                    break;
+                };
+                if (bk - base).abs() < 1e-9 {
+                    x1 = x;
+                } else {
+                    // The word goes on on the next line.
+                    line(x0, x1, base, desc, asc);
+                    (x0, x1, base, asc, desc) = (x, x, bk, ak, dk);
+                }
+            }
+            line(x0, x1, base, desc, asc);
+        }
+        out
+    }
+
+    /// The misspelled word of the text being typed under the page point
+    /// `p` (else at the caret), with its character range, for the right
+    /// click's suggestions (#4539); `None` with the option off.
+    pub fn misspelled_word_under(&self, p: Option<Point>) -> Option<(usize, usize, String)> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled {
+            return None;
+        }
+        let te = self.text_edit.as_ref()?;
+        let at = p.and_then(|p| self.text_hit_char(p)).unwrap_or(te.caret);
+        crate::spell::misspelled_word_at(
+            &self.edit_text(),
+            at,
+            prefs.ignore_digits,
+            prefs.ignore_capitals,
+        )
+    }
+
+    /// Put `replacement` in place of the characters `[a, b)` of the text
+    /// being typed, as typing it over them would (#4539).
+    pub fn replace_typed_word(&mut self, a: usize, b: usize, replacement: &str) {
+        let Some(te) = self.text_edit.as_mut() else {
+            return;
+        };
+        te.anchor = a;
+        te.caret = b;
+        te.typing = None;
+        self.text_insert(replacement);
+    }
+}
+
 /// Layout of a text shape (any `ShapeKind::Text`, placed under `parent`)
 /// and the transform from layout space to the page. The layout is the
 /// font system's shared one: the caret, the marks of non-printing
@@ -1732,6 +1849,39 @@ pub fn alt_code_char(code: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5203: Ctrl+6 and Ctrl+4 step the selected text through the font
+    /// size list, up and down, and stop at its ends.
+    #[test]
+    fn ctrl_4_and_6_step_through_the_size_list() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("name", "Latha", 13.0)],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.select(vec![id]);
+        app.text_size_pt = 13.0;
+        let size = |app: &App| match app.doc().find_shape(id).map(|s| &s.kind) {
+            Some(ShapeKind::Text { spans, .. }) => spans[0].size_pt,
+            _ => 0.0,
+        };
+        app.step_text_size_list(true);
+        assert_eq!(size(&app), 14.0);
+        app.step_text_size_list(true);
+        assert_eq!(size(&app), 16.0);
+        app.step_text_size_list(false);
+        app.step_text_size_list(false);
+        assert_eq!(size(&app), 12.0);
+        app.text_size_pt = 288.0;
+        app.step_text_size_list(true);
+        assert_eq!(app.text_size_pt, 288.0);
+    }
 
     /// A font chosen on the bar with the caret alone in a text goes to
     /// what is typed next there, not to the whole text: "S. " typed in
@@ -2546,6 +2696,36 @@ mod tests {
         app.text_move(CaretMove::LineEnd, false);
         assert_eq!(app.text_selection_fill(), None);
         assert_eq!(app.text_selection_span(), None);
+    }
+
+    /// The status bar shows the colour of characters that have their own
+    /// (#5317): the selected ones while editing, and a whole text whose
+    /// characters were all coloured once it is picked.
+    #[test]
+    fn the_status_bar_shows_the_characters_own_colour() {
+        let mut app = text_with_cd_selected();
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        assert!(app.text_apply_fill(red.clone()));
+        assert_eq!(app.status_paint().map(|p| p.0), Some(red.clone()));
+        // All characters coloured, the text picked as an object.
+        app.text_select_all();
+        let green = Fill::Solid(Color::rgb8(0, 160, 0));
+        let stroke = Stroke::new(Color::rgb8(0, 0, 200), 0.5);
+        assert!(app.text_apply_fill(green.clone()));
+        assert!(app.text_apply_outline(Some(stroke.clone())));
+        let id = edited_shape(&app).id;
+        app.finish_text();
+        app.select(vec![id]);
+        assert_ne!(app.doc().find_shape(id).map(|s| s.fill.clone()), Some(green.clone()));
+        assert_eq!(app.status_paint(), Some((green, Some(stroke))));
+        // Characters of different colours: the object's own shows.
+        let mut app = text_with_cd_selected();
+        assert!(app.text_apply_fill(red));
+        let object_fill = edited_shape(&app).fill.clone();
+        let id = edited_shape(&app).id;
+        app.finish_text();
+        app.select(vec![id]);
+        assert_eq!(app.status_paint().map(|p| p.0), Some(object_fill));
     }
 
     #[test]
@@ -3938,6 +4118,7 @@ impl App {
             draft: true,
             focus: (!interim).then(|| (vec![shape], 0.0)),
             paper: false,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
         let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
             return;

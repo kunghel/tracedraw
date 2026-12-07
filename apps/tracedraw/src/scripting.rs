@@ -61,6 +61,9 @@ struct HostInner {
     /// The view steps a script asked for (#4020), taken once its objects
     /// are in the drawing.
     view_steps: Vec<crate::view_steps::Taken>,
+    /// The macro's project as it changed it through `Application.VBE`
+    /// (#5175), for the app to keep.
+    vbe: Option<Value>,
     /// What a macro's `Copy` or `Cut` took, for its `Paste`: the macro's
     /// own, not the system clipboard, which macros do not reach.
     clip: Vec<Shape>,
@@ -106,6 +109,29 @@ const UNTRUSTED_MAX_CHANGES: usize = 20_000;
 const FILE_METHODS: [&str; 2] = ["export", "import_bitmap"];
 
 struct Host(RefCell<HostInner>);
+
+/// Fresh ids for every object inside `s` (its own id is given when it is
+/// added), so a file's objects never share ids with the drawing's.
+fn renumber_children(s: &mut Shape, next: &mut dyn FnMut() -> ShapeId) {
+    let each = |c: &mut Shape, next: &mut dyn FnMut() -> ShapeId| {
+        c.id = next();
+        renumber_children(c, next);
+    };
+    match &mut s.kind {
+        ShapeKind::Group { children } => {
+            for c in children.iter_mut() {
+                each(c, next);
+            }
+        }
+        ShapeKind::ClipFrame { frame, contents } => {
+            each(frame, next);
+            for c in contents.iter_mut() {
+                each(c, next);
+            }
+        }
+        _ => {}
+    }
+}
 
 impl boa_engine::gc::Finalize for Host {}
 // The host holds no garbage-collected values.
@@ -249,6 +275,15 @@ class Shape {
   get LabelSize() { const s = __call('dimension_style', {id:this.id}); return s ? s.text_size : null; }
   set LabelSize(v) { this.SetDimensionStyle({text_size:Number(v)}); }
   get Children() { return __call('shape_children', {id:this.id}).children.map(c => Object.assign(new Shape(c.id), {IsText:c.is_text, ChildType:c.type, Box:c.bbox})); }
+  // Clip frames (Object > Clip to Frame): put this object into a frame,
+  // take it out again, read what a frame holds and where an object sits.
+  PlaceInsideFrame(frame, centered) { __call('place_inside_frame', {ids:[this.id], frame:frame.id, centered:!!centered}); return new Shape(frame.id); }
+  ExtractFromFrame() { return __call('extract_from_frame', {id:this.id}).ids.map(i => new Shape(i)); }
+  get IsClipFrame() { return __call('frame_info', {id:this.id}).is_frame; }
+  get FrameContents() { return __call('frame_info', {id:this.id}).contents.map(i => new Shape(i)); }
+  get IsInsideFrame() { return __call('frame_info', {id:this.id}).parent !== null; }
+  get FrameShape() { const p = __call('frame_info', {id:this.id}).parent; return p === null ? null : new Shape(p); }
+  FitToFrame(mode) { __call('fit_to_frame', {id:this.id, mode:mode||'proportional'}); }
   CreateSymbol(name) { return __call('create_symbol', {ids:[this.id], name:name||''}); }
   // Every group that draws the same as this one (text aside) becomes an
   // instance of one symbol; groups with text keep it editable.
@@ -330,6 +365,7 @@ class ShapeRange {
   DistributeSpacingHorizontally() { this.Distribute('spacing_h'); }
   DistributeSpacingVertically() { this.Distribute('spacing_v'); }
   CreateSelection() { __call('select', {ids:this.ids, add:false}); }
+  PlaceInsideFrame(frame, centered) { __call('place_inside_frame', {ids:this.ids, frame:frame.id, centered:!!centered}); return new Shape(frame.id); }
   // The dimensions among these objects take the style's settings (#4026).
   SetDimensionStyle(style) { return __call('set_dimension_style', {ids:this.ids, style:style}).count; }
   set LabelSize(v) { this.SetDimensionStyle({text_size:Number(v)}); }
@@ -370,6 +406,7 @@ class Layer {
   CreateCurveSegment(points) { return this.CreateCurve(points, false); }
   CreatePath(d) { return new Shape(__call('create_path', {layer:this.id, d:d}).id); }
   ImportBitmap(path) { return new Shape(__call('import_bitmap', {layer:this.id, path:path}).id); }
+  CreateClipFrame(x, y, w, h) { return new Shape(__call('create_clip_frame', {layer:this.id, x:x, y:y, w:w, h:h}).id); }
   CreateLinearDimension(kind, x1, y1, x2, y2, tx, ty) { return new Shape(__call('create_dimension', {layer:this.id, kind:kind, x1:x1, y1:y1, x2:x2, y2:y2, tx:tx, ty:ty}).id); }
   CreateParallelDimension(x1, y1, x2, y2, tx, ty) { return this.CreateLinearDimension('parallel', x1, y1, x2, y2, tx, ty); }
   CreateHorizontalDimension(x1, y1, x2, y2, tx, ty) { return this.CreateLinearDimension('horizontal', x1, y1, x2, y2, tx, ty); }
@@ -523,6 +560,7 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         status: None,
         simulate_overprints: None,
         view_steps: Vec::new(),
+        vbe: None,
         clip: Vec::new(),
         dims: DimSettings {
             style: app.dimension_style.clone(),
@@ -874,6 +912,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         status: None,
         simulate_overprints: None,
         view_steps: Vec::new(),
+        vbe: None,
         clip: Vec::new(),
         dims: DimSettings::default(),
     }
@@ -2743,29 +2782,30 @@ impl HostInner {
                 json!({"yes": !path.is_empty() && std::path::Path::new(&path).is_file()})
             }
             "import_bitmap" => {
+                // Pictures and drawings alike, as File > Import reads them
+                // (#5230): several objects come as one group.
                 let layer = self.layer_for(a)?;
                 let path = macro_path(
                     a.get("path")
                         .and_then(|p| p.as_str())
                         .ok_or("missing path")?,
                 );
-                let img = crate::files::open_image(&path)
-                    .map_err(|e| e.to_string())?
-                    .to_rgba8();
-                let (w, h) = img.dimensions();
-                let png = crate::bitmap_fx::encode(&img).ok_or("encode failed")?;
-                let mm_w = w as f64 * 25.4 / 96.0;
-                let mm_h = h as f64 * 25.4 / 96.0;
-                let s = Shape::new(
-                    ShapeId(0),
-                    ShapeKind::Bitmap {
-                        rect: Rect::new(0.0, 0.0, mm_w, mm_h),
-                        width_px: w,
-                        height_px: h,
-                        png: png.into(),
-                        fx: None,
-                    },
-                );
+                let p = std::path::Path::new(&path);
+                let mut shapes = crate::app::App::read_file_objects(p)?;
+                if shapes.is_empty() {
+                    return Err(format!("nothing could be read from {path}"));
+                }
+                let mut s = if shapes.len() == 1 {
+                    shapes.remove(0)
+                } else {
+                    let mut g = Shape::new(ShapeId(0), ShapeKind::Group { children: Vec::new() });
+                    g.fill = tracedraw_core::Fill::None;
+                    g.stroke = None;
+                    g.name = p.file_stem().map(|s| s.to_string_lossy().to_string());
+                    g.kind = ShapeKind::Group { children: shapes };
+                    g
+                };
+                renumber_children(&mut s, &mut || self.new_id());
                 self.add(layer, s)?
             }
             "export" if a.get("selection").and_then(|v| v.as_bool()) == Some(true)

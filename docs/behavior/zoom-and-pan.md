@@ -72,6 +72,14 @@
   (`view_motion::tests::faster_wheel_turns_glide_shorter`,
   `view_motion::tests::a_glide_adds_up_to_the_steps_and_ends`,
   `pick_drag_tests::a_fast_wheel_turn_glides_shorter`).
+- Eased zoom glide (Options > Tools > Zoom/Pan, off at first, under
+  Smooth zoom, #5178): the glide moves toward the zoom still to come as
+  a critically damped spring (rate `3.89 / T`, `T` 1.8 times as long:
+  0.18 s for a slow wheel). It starts gently, eases out without going
+  past, and keeps its speed when more notches come in the middle of a
+  glide, so a turn of several notches is one smooth motion about the
+  point under the pointer
+  (`view_motion::tests::the_glide_eases_in_and_carries_its_speed`).
 - Smooth zoom (Options > Tools > Zoom/Pan, on at first): off, every notch
   zooms its whole step at once
   (`pick_drag_tests::smooth_zoom_off_zooms_the_fixed_step_at_once`).
@@ -116,6 +124,22 @@
 - A trackpad pinch zooms by the gesture's factor with either setting.
 - On a touch screen two fingers pan the view and a pinch zooms, with any
   tool (the first finger's drag is dropped).
+
+## Retained pictures and render memory
+
+On supported desktop systems, pictures of earlier zooms can stay in
+the cache longer while memory headroom is healthy. The budget drops
+under pressure and recovers only after headroom has stayed available.
+Only inactive pictures are considered. Returning to a kept zoom still
+uses its exact picture. This is a bounded estimate of retained texture
+bytes, not a measurement of free video memory (#5271).
+
+On native systems with memory information, large page-render surfaces
+are checked before allocation. Concurrent renders share the estimate
+instead of each assuming it can use the same free memory. A parallel
+render can use a serial path when it can produce the complete picture
+with less working memory. This guard does not count every allocation
+made by effects, bitmap decoders, or the graphics driver (#5272).
 
 ## Pan (H)
 

@@ -1259,6 +1259,7 @@ fn handle_modifiers_shape_the_scale() {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         })
         .expect("transform")
     };
@@ -1590,6 +1591,7 @@ fn the_status_bar_tells_how_far_how_much_and_what_angle() {
         snapped: (false, false),
         flat: (false, false),
         start_geometry: None,
+        frame: None,
     };
     let text = info(&app);
     assert!(text.contains("150.0") && text.contains("100.0"), "{text}");
@@ -5643,6 +5645,66 @@ fn bspline_clicks_place_control_points_of_a_smooth_curve() {
     assert!(!on(pts[1]) && !on(pts[2]));
 }
 
+/// An open B-spline taken up again with the B-Spline tool by a click on
+/// its last point: the clicks after it add control points to that same
+/// curve, and a click on its first point closes it (#5332).
+#[test]
+fn bspline_goes_on_from_its_last_point_and_closes_on_its_first() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    app.set_tool(Tool::BSpline);
+    let pts = [
+        Point::new(100.0, 150.0),
+        Point::new(130.0, 190.0),
+        Point::new(180.0, 180.0),
+    ];
+    for p in pts {
+        let at = app.view.to_screen(p);
+        click_at(&ctx, &mut app, at, Modifiers::NONE);
+    }
+    app.finish_curve();
+    let id = app.selection[0];
+    let count = |app: &App| app.page_layers().iter().map(|l| l.shapes.len()).sum::<usize>();
+    let before = count(&app);
+    // Back with the tool later: a click on the last point takes it up.
+    app.set_tool(Tool::Pick);
+    app.set_tool(Tool::BSpline);
+    let at = app.view.to_screen(pts[2]);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    assert_eq!(
+        app.curve.as_ref().map(|c| (c.nodes.len(), c.continues)),
+        Some((3, Some(id))),
+        "the curve is not taken up again"
+    );
+    let more = Point::new(200.0, 130.0);
+    let at = app.view.to_screen(more);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    app.finish_curve();
+    assert_eq!(count(&app), before, "a second curve was made");
+    let s = app.doc().find_shape(id).expect("curve").clone();
+    assert_eq!(s.spline.as_ref().map(Vec::len), Some(4), "{:?}", s.spline);
+    assert!(matches!(s.kind, tracedraw_core::ShapeKind::Path { closed: false, .. }));
+    // Again from its last point, then a click on its first closes it.
+    let at = app.view.to_screen(more);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    let at = app.view.to_screen(Point::new(160.0, 100.0));
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    let at = app.view.to_screen(pts[0]);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    assert!(app.curve.is_none());
+    assert_eq!(count(&app), before);
+    let s = app.doc().find_shape(id).expect("curve").clone();
+    assert_eq!(s.spline.as_ref().map(Vec::len), Some(5), "{:?}", s.spline);
+    assert!(
+        matches!(s.kind, tracedraw_core::ShapeKind::Path { closed: true, .. }),
+        "not closed"
+    );
+    // One undo opens it again with its four points.
+    app.undo();
+    let s = app.doc().find_shape(id).expect("curve").clone();
+    assert_eq!(s.spline.as_ref().map(Vec::len), Some(4));
+}
+
 /// The Curvature Pen: each click places a point the curve runs through,
 /// smooth there; a point placed with Alt held is a corner; the curve
 /// made is a plain curve with those points as its nodes, as previewed.
@@ -6680,6 +6742,68 @@ fn a_three_point_curve_continues_and_closes_the_selected_curve() {
     );
     click_page(&ctx, &mut app, Point::new(220.0, 220.0));
     assert_eq!(shape_count(&app), before + 2);
+}
+
+/// Options > Tools > Curves > Join at either end of the chord (#5342):
+/// a chord started away from the selected curve that ends on one of its
+/// end nodes continues that curve; one that ends away from it makes a
+/// curve of its own. Off, the second curve stands alone.
+#[test]
+fn a_three_point_curve_may_join_the_curve_with_its_far_end() {
+    for on in [false, true] {
+        let (ctx, mut app, first) = setup();
+        app.select(vec![first]);
+        app.delete_selection();
+        app.settings.curves.three_point_join_any_end = on;
+        app.set_tool(Tool::ThreePointCurve);
+        let before = shape_count(&app);
+        let (a, b) = (Point::new(100.0, 150.0), Point::new(160.0, 150.0));
+        pull(&ctx, &mut app, a, b);
+        click_page(&ctx, &mut app, Point::new(130.0, 170.0));
+        let id = app.selection[0];
+        // From a point away from the curve back to its end node b.
+        pull(&ctx, &mut app, Point::new(200.0, 120.0), b);
+        click_page(&ctx, &mut app, Point::new(185.0, 150.0));
+        if on {
+            assert_eq!(shape_count(&app), before + 1, "joined");
+            assert_eq!(app.selection, vec![id]);
+            assert_eq!(last_path(&app).segments().count(), 2);
+        } else {
+            assert_eq!(shape_count(&app), before + 2, "a curve of its own");
+        }
+        // A chord far from every end node: a curve of its own either way.
+        let count = shape_count(&app);
+        pull(&ctx, &mut app, Point::new(200.0, 220.0), Point::new(240.0, 220.0));
+        click_page(&ctx, &mut app, Point::new(220.0, 240.0));
+        assert_eq!(shape_count(&app), count + 1, "on: {on}");
+    }
+}
+
+/// Options > Tools > Curves > Smoother 3-point curves (#5381): the curve
+/// passes through the third point and its handles leave along the circle
+/// through the three points, at sensible lengths, also when the third
+/// point lies near one end.
+#[test]
+fn smoother_three_point_curves_pass_through_the_third_point() {
+    use tracedraw_core::geometry::ParamCurve as _;
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0));
+    for c in [Point::new(50.0, 30.0), Point::new(15.0, 25.0), Point::new(85.0, -40.0)] {
+        let path = crate::app::three_point_curve(a, b, c, false, true);
+        let segs: Vec<_> = path.segments().collect();
+        assert_eq!(segs.len(), 1, "one segment: {path:?}");
+        let seg = cubic(segs[0]);
+        let near = (0..=20_000)
+            .map(|i| (seg.eval(i as f64 / 20_000.0) - c).hypot())
+            .fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "through {c:?}: {near}");
+        let (h1, h2) = ((seg.p1 - a).hypot(), (seg.p2 - b).hypot());
+        assert!(h1 > 1.0 && h1 < 200.0 && h2 > 1.0 && h2 < 200.0, "{seg:?}");
+        // The handles lean to the side of the third point.
+        assert!((seg.p1.y - a.y).signum() == c.y.signum(), "{seg:?}");
+    }
+    // In a line: the usual curve (a straight one).
+    let line = crate::app::three_point_curve(a, b, Point::new(50.0, 0.0), false, true);
+    assert_eq!(line.segments().count(), 1);
 }
 
 /// Ctrl keeps the chord of a 3-point curve (and the base of a 3-point
@@ -9733,6 +9857,77 @@ fn bspline_control_points_are_chosen_and_deleted_alone() {
 /// its objects (not the group, not a copy) and the mode stays; a drag on a
 /// mirror line moves the centre; a click on a line shows handles that turn
 /// the lines; a marquee takes members; a new object joins.
+/// #5049: Shift+I takes the Color Eyedropper; Ctrl+Shift+E given to it
+/// in Options takes it too, and Export with Options leaves the key alone.
+#[test]
+fn quick_colour_capture_keys_take_the_color_eyedropper() {
+    let (ctx, mut app, _) = setup();
+    app.set_tool(Tool::Pick);
+    app.select(vec![]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let shift = Modifiers::SHIFT;
+    frame(&ctx, &mut app, vec![key(egui::Key::I, shift)], shift);
+    assert_eq!(app.tool, Tool::ColorEyedropper);
+    app.set_tool(Tool::Pick);
+    app.settings
+        .shortcuts
+        .push(("color_eyedropper".into(), "Ctrl+Shift+E".into()));
+    let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    frame(&ctx, &mut app, vec![key(egui::Key::E, cs)], cs);
+    assert_eq!(app.tool, Tool::ColorEyedropper);
+    assert!(
+        !matches!(app.dialog, crate::ui::dialogs::Dialog::Export(_)),
+        "no export dialog"
+    );
+}
+
+/// #5033: Alt+click on one of several selected objects marks it as the
+/// key object and keeps the selection; again clears the mark.
+#[test]
+fn alt_click_marks_the_key_object() {
+    let (ctx, mut app, a) = setup();
+    let b = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(100.0, 10.0, 130.0, 40.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.set_tool(Tool::Pick);
+    app.select(vec![a, b]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let at = app.view.to_screen(Point::new(115.0, 25.0));
+    click_at(&ctx, &mut app, at, Modifiers::ALT);
+    assert_eq!(app.selection, vec![a, b]);
+    assert_eq!(app.key_object_in_selection(), Some(b));
+    click_at(&ctx, &mut app, at, Modifiers::ALT);
+    assert_eq!(app.selection, vec![a, b]);
+    assert_eq!(app.key_object_in_selection(), None);
+}
+
+/// #5092: while a symmetry is edited with its lines shown, a pointer
+/// near a mirror line snaps onto it as onto a guideline; with the lines
+/// hidden, or after Finish, it does not.
+#[test]
+fn symmetry_lines_snap_like_guidelines() {
+    let (ctx, mut app, a) = setup();
+    app.select(vec![a]);
+    app.create_symmetry();
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let (_, c, _, _) = app.edited_symmetry().expect("symmetry");
+    app.snap.guides = true;
+    app.settings.symmetry_show_lines = true;
+    assert!(!app.symmetry_snap_lines().is_empty());
+    let near = Point::new(c.x + 0.3, c.y + 20.0);
+    let p = app.snap_point(near);
+    assert!((p.x - c.x).abs() < 1e-6, "snapped onto the line: {p:?} (line at x = {})", c.x);
+    app.settings.symmetry_show_lines = false;
+    assert!(app.symmetry_snap_lines().is_empty());
+    let p = app.snap_point(near);
+    assert!((p.x - near.x).abs() < 1e-6, "no line to snap to: {p:?}");
+}
+
 #[test]
 fn symmetry_editing_picks_members_and_drags_lines() {
     use tracedraw_core::live::Effect;
@@ -15472,6 +15667,48 @@ fn the_software_renderer_note_says_hardware_acceleration_is_off() {
     crate::ui::note_software_renderer(&mut app, "Microsoft Basic Render Driver");
     assert!(app.status_opens_options.is_none());
     assert_ne!(app.status, off);
+}
+
+/// #5168: building a selection with Shift, a slip onto a guideline does
+/// not drop the objects for the guideline: Shift with objects selected
+/// passes guidelines over. With nothing selected, Shift+click still picks
+/// guidelines.
+#[test]
+fn shift_click_on_a_guideline_keeps_the_object_selection() {
+    use tracedraw_core::document::Guide;
+    let (ctx, mut app, first) = setup();
+    let second = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(100.0, 10.0, 150.0, 40.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.add_guide(Guide::horizontal(150.0));
+    app.select(vec![first]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let on_guide = app.view.to_screen(Point::new(100.0, 150.0));
+    click_at(&ctx, &mut app, on_guide, Modifiers::SHIFT);
+    assert_eq!(app.selection, vec![first], "the selection stays");
+    assert!(app.selected_guides.is_empty(), "the guideline is passed over");
+    // A press and drag from the guideline with Shift does not take it
+    // either.
+    let below = app.view.to_screen(Point::new(100.0, 170.0));
+    drag(&ctx, &mut app, on_guide, below, Modifiers::SHIFT, Vec::new());
+    assert!(app.selected_guides.is_empty());
+    assert!(app.selection.contains(&first), "{:?}", app.selection);
+    assert!(matches!(
+        app.page_guides()[0].line,
+        tracedraw_core::document::GuideLine::Horizontal { y } if (y - 150.0).abs() < 1e-9
+    ));
+    // Shift+click on the next object adds it.
+    let on_second = app.view.to_screen(Point::new(125.0, 25.0));
+    click_at(&ctx, &mut app, on_second, Modifiers::SHIFT);
+    assert!(app.selection.contains(&first) && app.selection.contains(&second));
+    // Nothing selected: Shift+click picks the guideline as before.
+    app.select(Vec::new());
+    click_at(&ctx, &mut app, on_guide, Modifiers::SHIFT);
+    assert_eq!(app.selected_guides, vec![0]);
 }
 
 /// The arrow keys nudge the selected guidelines when no object is
@@ -23930,6 +24167,168 @@ fn live_smart_fill_paints_a_cell_that_follows_its_lines() {
     assert!(painted(&app).is_empty());
 }
 
+/// Live area objects follow an outline made thicker on the property bar
+/// and nodes moved with the Shape tool, not only lines moved (#5435):
+/// with Outline Detection the area ends at the edge of the outline.
+#[test]
+fn live_area_objects_follow_outline_width_and_node_edits() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to(a);
+        p.line_to(b);
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        }
+    };
+    let mut ids = Vec::new();
+    for (a, b) in [
+        ((100.0, 100.0), (130.0, 100.0)),
+        ((130.0, 100.0), (130.0, 130.0)),
+        ((130.0, 130.0), (100.0, 130.0)),
+        ((100.0, 130.0), (100.0, 100.0)),
+        ((110.0, 95.0), (110.0, 135.0)),
+    ] {
+        ids.push(app.new_shape(line(a, b)).expect("line"));
+    }
+    app.select(Vec::new());
+    app.settings.live_fills_as_objects = true;
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(105.0, 115.0));
+    let [fill] = app.selection[..] else {
+        panic!("the fill selected: {:?}", app.selection);
+    };
+    app.refresh_live_areas();
+    let right = |app: &App| {
+        let s = app.doc().find_shape(fill).expect("fill");
+        assert!(s.live_area.is_some());
+        tracedraw_core::geometry::Shape::bounding_box(&s.page_path()).x1
+    };
+    let w0 = app.doc().find_shape(ids[4]).and_then(|s| s.stroke.clone()).expect("outline").width;
+    assert!((right(&app) - (110.0 - w0 / 2.0)).abs() < 0.05, "{}", right(&app));
+    // The middle line 4 mm thick on the property bar.
+    app.set_tool(Tool::Pick);
+    app.select(vec![ids[4]]);
+    app.apply_outline_width(4.0);
+    app.refresh_live_areas();
+    assert!((right(&app) - 108.0).abs() < 0.05, "{}", right(&app));
+    // One undo takes back the width and the area's new shape.
+    app.undo();
+    app.refresh_live_areas();
+    assert!((right(&app) - (110.0 - w0 / 2.0)).abs() < 0.05, "{}", right(&app));
+    // Its nodes moved 6 mm right, as the Shape tool moves them.
+    let moved = line((116.0, 95.0), (116.0, 135.0));
+    app.engine
+        .run_batch(
+            "Move Nodes",
+            &[tracedraw_core::Command::SetShapeKind {
+                shape: ids[4],
+                kind: moved,
+            }],
+        )
+        .expect("nodes");
+    app.refresh_live_areas();
+    assert!((right(&app) - (116.0 - w0 / 2.0)).abs() < 0.05, "{}", right(&app));
+}
+
+/// Live fills as objects of their own (#5064): with the option on, a
+/// live Area Fill click makes an object listed with the others, the
+/// lines left ungrouped; when a line moves the object takes the new
+/// shape of the area, in the same undo step; an area that opens leaves
+/// it as it was; Fill All Areas makes live objects too.
+#[test]
+fn live_fills_as_objects_follow_their_lines() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut p = tracedraw_core::BezPath::new();
+        p.move_to(a);
+        p.line_to(b);
+        ShapeKind::Path {
+            path: p,
+            closed: false,
+        }
+    };
+    let mut ids = Vec::new();
+    for (a, b) in [
+        ((100.0, 100.0), (130.0, 100.0)),
+        ((130.0, 100.0), (130.0, 130.0)),
+        ((130.0, 130.0), (100.0, 130.0)),
+        ((100.0, 130.0), (100.0, 100.0)),
+        ((110.0, 95.0), (110.0, 135.0)),
+    ] {
+        ids.push(app.new_shape(line(a, b)).expect("line"));
+    }
+    app.select(Vec::new());
+    let count = shape_count(&app);
+    app.settings.live_fills_as_objects = true;
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_mode = 1;
+    app.area_fill_color = tracedraw_core::Color::rgb8(255, 0, 0);
+    click_page(&ctx, &mut app, Point::new(105.0, 115.0));
+    assert_eq!(shape_count(&app), count + 1);
+    let [fill] = app.selection[..] else {
+        panic!("the fill selected: {:?}", app.selection);
+    };
+    let layer_ids = |app: &App| -> Vec<ShapeId> {
+        app.doc()
+            .layers_for_page(app.page)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|l| l.shapes.iter().map(|s| s.id))
+            .collect()
+    };
+    // The lines stay loose, the fill is an object beside them.
+    for id in ids.iter().chain([&fill]) {
+        assert!(layer_ids(&app).contains(id), "{id:?} on the layer");
+    }
+    let bounds = |app: &App| {
+        let s = app.doc().find_shape(fill).expect("fill");
+        assert!(s.live_area.is_some());
+        tracedraw_core::geometry::Shape::bounding_box(&s.page_path())
+    };
+    assert!((bounds(&app).x1 - 110.0).abs() < 1e-6, "{:?}", bounds(&app));
+    // The middle line moves right: the fill widens with it.
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[4]],
+        transform: Affine::translate((8.0, 0.0)),
+    });
+    assert!((bounds(&app).x1 - 118.0).abs() < 1e-6, "{:?}", bounds(&app));
+    // One undo takes back the move and the fill's new shape.
+    app.undo();
+    assert!((bounds(&app).x1 - 110.0).abs() < 1e-6, "{:?}", bounds(&app));
+    // The left side goes: the area opens and the fill stays as it was.
+    app.run(tracedraw_core::Command::DeleteShapes {
+        shapes: vec![ids[3]],
+    });
+    assert!((bounds(&app).x1 - 110.0).abs() < 1e-6, "{:?}", bounds(&app));
+    assert!((bounds(&app).x0 - 100.0).abs() < 1e-6, "{:?}", bounds(&app));
+    app.undo();
+    // Fill All Areas makes live objects, the lines still loose.
+    app.select(Vec::new());
+    let n = app.area_fill_all();
+    let made: Vec<_> = app
+        .selection
+        .iter()
+        .map(|id| tracedraw_core::geometry::Shape::bounding_box(&app.doc().find_shape(*id).unwrap().page_path()))
+        .collect();
+    // The two cells (the fill is no wall) and the setup's rectangle.
+    assert_eq!(n, 3, "{made:?}");
+    for id in &ids {
+        assert!(layer_ids(&app).contains(id), "{id:?} loose");
+    }
+    for id in app.selection.clone() {
+        let s = app.doc().find_shape(id).expect("area");
+        assert!(s.live_area.is_some(), "a live object");
+    }
+}
+
 /// Live Area Fill on lines that are not grouped (#4199): the lines
 /// round the click are grouped and the cell is a live fill of that
 /// group; a line far away stays out of it, and one undo takes back both.
@@ -24057,6 +24456,100 @@ fn second_live_area_fill_takes_in_the_lines_beside_the_group() {
     assert_eq!(live_fills(&app, group), 1);
 }
 
+/// #5238: a group with a live fill scaled up keeps its fill against its
+/// wide lines (they stay as wide on the page), with no gap between.
+#[test]
+fn a_scaled_live_fill_group_keeps_the_fill_against_its_lines() {
+    let (ctx, mut app, _) = setup();
+    let ids = live_square_lines(&mut app);
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[4]],
+        transform: tracedraw_core::geometry::Affine::translate((300.0, 0.0)),
+    });
+    for id in &ids[..4] {
+        app.select(vec![*id]);
+        app.apply_outline_width(4.0);
+    }
+    app.select(ids[..4].to_vec());
+    app.group_selection();
+    let [group] = app.selection[..] else {
+        panic!("one group: {:?}", app.selection);
+    };
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(115.0, 115.0));
+    assert_eq!(live_fills(&app, group), 1);
+    let area = |app: &App| {
+        let g = app.doc().find_shape(group).expect("group").clone();
+        let cells = tracedraw_core::live::evaluate(&g).below;
+        tracedraw_core::geometry::Shape::bounding_box(&cells[0].page_path())
+    };
+    let b = area(&app);
+    assert!((b.x0 - 102.0).abs() < 0.1 && (b.x1 - 128.0).abs() < 0.1, "{b:?}");
+    // Twice as big about the top left corner: the square runs 100 to
+    // 160 and its lines stay 4 wide, so the fill runs 102 to 158.
+    let k = tracedraw_core::geometry::Affine::translate((100.0, 100.0))
+        * tracedraw_core::geometry::Affine::scale(2.0)
+        * tracedraw_core::geometry::Affine::translate((-100.0, -100.0));
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![group],
+        transform: k,
+    });
+    let b = area(&app);
+    assert!((b.x0 - 102.0).abs() < 0.1 && (b.x1 - 158.0).abs() < 0.1, "{b:?}");
+}
+
+/// #5165: a wide line of a live fill's group moved past the point the
+/// area was clicked at: the fill stays in what is left of its area while
+/// the lines still close it, and one undo brings the line and the fill
+/// back together.
+#[test]
+fn a_live_fill_stays_when_its_wide_line_moves_past_the_click() {
+    let (ctx, mut app, _) = setup();
+    let ids = live_square_lines(&mut app);
+    // Only the square: the line across it goes out of the way.
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[4]],
+        transform: tracedraw_core::geometry::Affine::translate((300.0, 0.0)),
+    });
+    for id in &ids[..4] {
+        app.select(vec![*id]);
+        app.apply_outline_width(4.0);
+    }
+    app.select(ids[..4].to_vec());
+    app.group_selection();
+    let [group] = app.selection[..] else {
+        panic!("one group: {:?}", app.selection);
+    };
+    app.set_tool(Tool::AreaFill);
+    app.area_fill_live = true;
+    app.area_fill_outline_edges = true;
+    app.area_fill_mode = 1;
+    click_page(&ctx, &mut app, Point::new(104.0, 115.0));
+    assert_eq!(live_fills(&app, group), 1);
+    let drawn = |app: &App| {
+        let g = app.doc().find_shape(group).expect("group").clone();
+        tracedraw_core::live::evaluate(&g).below
+    };
+    assert_eq!(drawn(&app).len(), 1);
+    // The left line moves 12 to the right, past the point clicked.
+    app.run(tracedraw_core::Command::TransformShapes {
+        shapes: vec![ids[3]],
+        transform: tracedraw_core::geometry::Affine::translate((12.0, 0.0)),
+    });
+    let cells = drawn(&app);
+    assert_eq!(cells.len(), 1, "the fill stays");
+    let b = tracedraw_core::geometry::Shape::bounding_box(&cells[0].page_path());
+    assert!((b.x0 - 114.0).abs() < 0.1 && (b.x1 - 128.0).abs() < 0.1, "{b:?}");
+    app.undo();
+    let cells = drawn(&app);
+    assert_eq!(cells.len(), 1);
+    let b = tracedraw_core::geometry::Shape::bounding_box(&cells[0].page_path());
+    assert!((b.x0 - 102.0).abs() < 0.1, "{b:?}");
+}
+
 /// #5070: with another layer active, a live fill on lines of the layer
 /// below is still live (it stays with its lines).
 #[test]
@@ -24114,6 +24607,56 @@ fn fill_all_areas_live_and_a_click_picks_the_fill() {
     // Away from every fill and object: nothing.
     click_page(&ctx, &mut app, Point::new(300.0, 300.0));
     assert!(app.selection.is_empty());
+}
+
+/// #5162: Area Fill stops at the objects of a symbol instance, with Live
+/// off and on; the bare instance only knew a placeholder box, so the area
+/// beside it was open (or ran past it).
+#[test]
+fn area_fill_stops_at_a_symbols_outlines() {
+    for live in [false, true] {
+        let (_ctx, mut app, _) = setup();
+        let ids = live_square_lines(&mut app);
+        // The square's right side becomes a symbol instance.
+        app.select(vec![ids[1]]);
+        app.create_symbol_from_selection();
+        let [inst] = app.selection[..] else {
+            panic!("one instance selected: {:?}", app.selection);
+        };
+        assert!(matches!(
+            app.doc().find_shape(inst).expect("instance").kind,
+            ShapeKind::SymbolInstance { .. }
+        ));
+        app.select(Vec::new());
+        app.set_tool(Tool::AreaFill);
+        app.area_fill_live = live;
+        app.area_fill_mode = 1;
+        let count = shape_count(&app);
+        if live {
+            assert!(app.live_paint_at(Point::new(120.0, 115.0)), "a live fill");
+        } else {
+            app.area_fill_at(Point::new(120.0, 115.0));
+        }
+        if live {
+            let [group] = app.selection[..] else {
+                panic!("one group selected: {:?}", app.selection);
+            };
+            assert_eq!(live_fills(&app, group), 1, "live: one fill");
+            let g = app.doc().find_shape(group).expect("group").clone();
+            let ev = tracedraw_core::live::evaluate_with(&g, &app.doc().symbols);
+            let b = ev.below.first().expect("the live fill draws").bounds();
+            assert!((b.x1 - 130.0).abs() < 0.5, "live fill ends at the symbol: {b:?}");
+            assert!((b.x0 - 110.0).abs() < 0.5, "{b:?}");
+        } else {
+            assert_eq!(shape_count(&app), count + 1, "an area is made");
+            let [made] = app.selection[..] else {
+                panic!("the area selected: {:?}", app.selection);
+            };
+            let b = app.doc().find_shape(made).expect("area").bounds();
+            assert!((b.x1 - 130.0).abs() < 0.5, "area ends at the symbol: {b:?}");
+            assert!((b.x0 - 110.0).abs() < 0.5, "{b:?}");
+        }
+    }
 }
 
 /// The Shape tool reads Ctrl while a node is dragged, not only at the
@@ -29535,6 +30078,52 @@ fn an_object_dropped_on_another_page_of_the_multipage_view_becomes_that_page_s()
 }
 
 #[test]
+fn dimensions_go_with_a_single_object_dropped_on_another_page() {
+    // #5235: Add Dimensions on one object, then the object alone dragged
+    // onto another page of the Multipage View: the dimensions stayed on
+    // the first page.
+    let (ctx, mut app, id) = setup();
+    app.add_dimensions(true);
+    let dims: Vec<ShapeId> = app.selection.clone();
+    assert_eq!(dims.len(), 2, "{dims:?}");
+    app.add_page();
+    let first = app.doc().pages[0].id;
+    let second = app.doc().pages[1].id;
+    app.page = first;
+    app.select(vec![id]);
+    app.set_multipage(true);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let r2 = app.multipage_layout()[1].1;
+    let page_of = |app: &App, id: ShapeId| {
+        app.doc()
+            .pages
+            .iter()
+            .find(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id)))
+            .map(|p| p.id)
+    };
+    let from = app.view.to_screen(Point::new(35.0, 25.0));
+    let to = app.view.to_screen(Point::new(r2.x0 + 35.0, r2.y0 + 25.0));
+    drag(&ctx, &mut app, from, to, Modifiers::NONE, Vec::new());
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(page_of(&app, id), Some(second));
+    assert_eq!(app.selection, vec![id]);
+    let b = bounds(&app, id);
+    for d in &dims {
+        assert_eq!(page_of(&app, *d), Some(second), "dimension {d:?}");
+        // Still beside the object, in the new page's coordinates.
+        let db = bounds(&app, *d);
+        assert!(db.inflate(30.0, 30.0).contains(b.center()), "{db:?} {b:?}");
+    }
+    app.undo();
+    assert_eq!(page_of(&app, id), Some(first));
+    for d in &dims {
+        assert_eq!(page_of(&app, *d), Some(first));
+    }
+}
+
+#[test]
 fn with_facing_pages_an_object_dropped_on_another_page_becomes_that_page_s() {
     // #3847: with facing pages the Multipage View kept an object on its
     // page wherever it was let go, on the facing page of its spread or
@@ -33754,4 +34343,105 @@ fn deleting_every_node_deletes_the_curve() {
     assert!(app.selection.is_empty());
     app.undo();
     assert!(app.doc().find_shape(id).is_some(), "back with one undo");
+}
+
+/// #5177: a corner handle of text made by Curves to Text follows the
+/// pointer: a small drag gives a small change, the far corner stays.
+#[test]
+fn a_corner_of_text_from_curves_scales_with_the_pointer() {
+    let (ctx, mut app, rect) = setup();
+    tracedraw_text::install();
+    let family = tracedraw_text::fonts().families().first().cloned();
+    let Some(family) = family else {
+        return;
+    };
+    let span = tracedraw_core::TextSpan::new("Hello World", family, 24.0);
+    let id = app
+        .new_shape(ShapeKind::Text {
+            spans: vec![span],
+            origin: Point::new(20.0, 100.0),
+            frame: None,
+            align: Default::default(),
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("text");
+    app.engine.run(&tracedraw_core::Command::DeleteShapes { shapes: vec![rect] }).ok();
+    app.select(vec![id]);
+    app.convert_to_curves();
+    // The curve scaled up first, as a converted logo often is.
+    app.engine
+        .run(&tracedraw_core::Command::TransformShapes {
+            shapes: vec![id],
+            transform: Affine::translate(Vec2::new(20.0, 100.0))
+                * Affine::scale(2.5)
+                * Affine::translate(Vec2::new(-20.0, -100.0)),
+        })
+        .ok();
+    app.curves_to_text();
+    app.wait_for_curves();
+    app.dialog = crate::ui::dialogs::Dialog::None;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    assert!(matches!(app.doc().find_shape(id).unwrap().kind, ShapeKind::Text { .. }));
+    let before = bounds(&app, id);
+    let ne = handle(&app, Handle::NE);
+    let to = ne + egui::vec2(20.0, 0.0);
+    // Halfway, the preview.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(ne)], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![button(ne, true, PointerButton::Primary, Modifiers::NONE)], Modifiers::NONE);
+    for i in 1..=4 {
+        let p = ne + (to - ne) * (i as f32 / 4.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(p)], Modifiers::NONE);
+    }
+    // The preview's far corner stays, its dragged one is under the
+    // pointer.
+    let t = app.preview_transform_of(&app.drag.clone()).expect("a scale");
+    let far = t * Point::new(before.x0, before.y0);
+    assert!((far - Point::new(before.x0, before.y0)).hypot() < 0.2, "{t:?}");
+    frame(&ctx, &mut app, vec![button(to, false, PointerButton::Primary, Modifiers::NONE)], Modifiers::NONE);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let after = bounds(&app, id);
+    let moved = app.view.to_page(to) - app.view.to_page(ne);
+    assert!((after.x0 - before.x0).abs() < 0.2, "{before:?} {after:?}");
+    assert!((after.x1 - (before.x1 + moved.x)).abs() < 0.15 * before.width(), "{before:?} {after:?} {moved:?}");
+}
+
+/// #5221: a number of colours typed in the Colors tab is the one traced,
+/// and the mouse wheel passing over the box does not change it.
+#[test]
+fn a_number_of_colours_typed_is_kept() {
+    let img = image::RgbaImage::from_fn(160, 160, |x, y| {
+        image::Rgba([(x * 255 / 160) as u8, (y * 255 / 160) as u8, 128, 255])
+    });
+    let (ctx, mut app, _) = trace_setup(img);
+    trace_wait(&ctx, &mut app);
+    click_at(&ctx, &mut app, trace_rect(&ctx, "tab_colors").center(), Modifiers::NONE);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    click_at(&ctx, &mut app, trace_rect(&ctx, "number_of_colors").center(), Modifiers::NONE);
+    frame(&ctx, &mut app, vec![egui::Event::Text("5".into())], Modifiers::NONE);
+    click_at(&ctx, &mut app, trace_rect(&ctx, "tab_colors").center(), Modifiers::NONE);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    trace_wait(&ctx, &mut app);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let shown = app.trace_live.shown.as_ref().map(|s| s.colors.len());
+    assert_eq!(trace_state(&app).settings.colors, 5);
+    assert!(shown.is_some_and(|n| n <= 5), "{shown:?}");
+    let at = trace_rect(&ctx, "number_of_colors").center();
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)], Modifiers::NONE);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![wheel.clone()], Modifiers::NONE);
+    }
+    assert_eq!(trace_state(&app).settings.colors, 5, "the wheel scrolls past it");
 }

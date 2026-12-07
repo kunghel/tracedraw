@@ -284,7 +284,7 @@ fn write_unlinked(
     }
     let pad = "  ".repeat(indent);
     if !shape.effects.is_empty() {
-        let ev = tracedraw_core::live::evaluate(shape);
+        let ev = tracedraw_core::live::evaluate_with(shape, symbols);
         let _ = writeln!(
             out,
             "{pad}<g id=\"{}\" data-effects=\"{}\">",
@@ -1023,7 +1023,7 @@ fn paint_value(
             // fountain (0 on the edge) runs from the centre out as a
             // radial one.
             let mut stops = f.resolved_stops();
-            if !f.stepped() && stops.len() > MAX_SAMPLED_STOPS {
+            if !f.hard_edged() && stops.len() > MAX_SAMPLED_STOPS {
                 stops = resample_stops(&stops, MAX_SAMPLED_STOPS);
             }
             if f.kind == tracedraw_core::FountainKind::Shaped {

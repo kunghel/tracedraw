@@ -452,7 +452,9 @@ pub enum Effect {
         /// 0 RGB (red, green and blue light dots, each as large as its
         /// channel), 1 CMYK (cyan, magenta, yellow and black ink dots on
         /// white, screens at 15, 75, 0 and 45 degrees), 2 one colour
-        /// (dots of `color` as large as the darkness).
+        /// (dots of `color` as large as the darkness), 3 the garment's
+        /// colour `color` shows through (dots in the picture's colours, as
+        /// large as they are far from it, none where they match, #4562).
         mode: u8,
         /// Distance between dots, millimetres.
         size: f64,
@@ -468,7 +470,7 @@ pub enum Effect {
         /// Cut the dots by the object's own edge (else whole dots sized by
         /// how much of their cell the object covers).
         clip: bool,
-        /// One colour mode: the dots' colour.
+        /// One colour mode: the dots' colour; garment mode: the garment's.
         color: Color,
     },
     /// Gaussian blur (#1141): the object drawn blurred by `radius` mm.
@@ -1969,6 +1971,24 @@ impl Evaluations {
 static EVALUATED: std::sync::LazyLock<std::sync::Mutex<Evaluations>> =
     std::sync::LazyLock::new(Default::default);
 
+/// [`evaluate`] with `symbols` resolving the symbol instances a group
+/// with a live fill holds: the instances' objects close the areas as the
+/// symbol draws them (#5162). A bare instance only knows a placeholder
+/// box, so a live fill beside it spilled past it.
+pub fn evaluate_with(shape: &Shape, symbols: &[crate::document::Symbol]) -> Evaluated {
+    let mut ev = evaluate(shape);
+    let live_paint = shape
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::LivePaint { .. }));
+    if live_paint && !symbols.is_empty() && shape.holds_symbol_instance() {
+        if let Some(drawn) = shape.with_symbols_drawn(symbols) {
+            ev.below = evaluate(&drawn).below;
+        }
+    }
+    ev
+}
+
 /// Evaluate every effect of `shape` in order. Geometry effects replace the
 /// main shape's kind with a path; object effects add shapes.
 ///
@@ -2390,7 +2410,52 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
                 bevel,
                 space,
             } => {
-                if let Some(mut body) = extrude_body(
+                // A group: each object in it gets its own body, all toward
+                // the same vanishing point (or along the same vector), the
+                // bodies behind every object of the group (#5206).
+                if let ShapeKind::Group { children } = &main.kind {
+                    let mut leaves = Vec::new();
+                    extrude_leaves(children, main.transform, &mut leaves);
+                    let mut mains = Vec::with_capacity(leaves.len());
+                    let mut turned = false;
+                    for leaf in leaves {
+                        // The vanishing point is kept in the group's space;
+                        // the colour is the object's own.
+                        let mut probe = leaf.clone();
+                        probe.transform = main.transform;
+                        let Some(mut body) = extrude_body(
+                            &probe,
+                            *depth,
+                            *vanishing,
+                            *amount,
+                            (*shade_from, *shade_to, *solid),
+                            (*light_angle, *light_intensity),
+                            *kind,
+                            *on_object,
+                        ) else {
+                            mains.push(leaf);
+                            continue;
+                        };
+                        body.bevel = *bevel;
+                        body.solid = space.clone();
+                        let faces = body.faces(&leaf);
+                        below.extend(faces.below);
+                        above.extend(faces.above);
+                        match faces.main {
+                            Some(m) => {
+                                turned = true;
+                                mains.push(m);
+                            }
+                            None => mains.push(leaf),
+                        }
+                    }
+                    // Turned in space or bevelled: the objects are drawn
+                    // as their bodies place them.
+                    if turned {
+                        main.kind = ShapeKind::Group { children: mains };
+                        main.transform = Affine::IDENTITY;
+                    }
+                } else if let Some(mut body) = extrude_body(
                     &main,
                     *depth,
                     *vanishing,
@@ -3030,7 +3095,7 @@ pub fn break_apart(shape: &Shape, mut next_id: impl FnMut() -> crate::ShapeId) -
     let ev = evaluate(shape);
     let mut out = Vec::new();
     for mut s in ev.below {
-        s.id = next_id();
+        fresh_ids(&mut s, &mut next_id);
         s.effects.clear();
         out.push(s);
     }
@@ -3038,11 +3103,41 @@ pub fn break_apart(shape: &Shape, mut next_id: impl FnMut() -> crate::ShapeId) -
     m.effects.clear();
     out.push(m);
     for mut s in ev.above {
-        s.id = next_id();
+        fresh_ids(&mut s, &mut next_id);
         s.effects.clear();
         out.push(s);
     }
     out
+}
+
+/// A new id for a copy and for every object inside it (group members, a
+/// clip frame's frame and contents): the copies of a symmetry or a
+/// transform of a group held the original's members under their ids, so
+/// after Break Symmetry Link every copy's member was the same object to
+/// picking and to the boxes measured for drawing, and all but one could
+/// not be picked or vanished when the view moved (#5250).
+fn fresh_ids(s: &mut Shape, next_id: &mut impl FnMut() -> crate::ShapeId) {
+    let old = s.id;
+    s.id = next_id();
+    match &mut s.kind {
+        ShapeKind::Group { children } => {
+            for c in children {
+                fresh_ids(c, next_id);
+            }
+        }
+        ShapeKind::ClipFrame { frame, contents } => {
+            // An old file's frame shares the clip frame's id: kept so.
+            if frame.id == old {
+                frame.id = s.id;
+            } else {
+                fresh_ids(frame, next_id);
+            }
+            for c in contents {
+                fresh_ids(c, next_id);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn mix(a: Color, b: Color, t: f64, mode: u8) -> Color {
@@ -3764,17 +3859,25 @@ fn contour(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> 
             .iter()
             .any(|e| matches!(e, PathEl::ClosePath))
         && has_loose_end(&base);
-    let step_path = |d: f64| {
+    // Each step is kept within a tenth of its distance from the step
+    // before it, so close steps don't waver into each other (#5351).
+    let step_path = |d: f64, gap: f64| {
         if open {
             crate::shaping::open_offset_band(&base, d, p.corners)
         } else {
-            crate::shaping::offset_filled(&base, sign * d, p.corners, rule)
+            crate::shaping::offset_step(&base, sign * d, gap, p.corners, rule)
         }
     };
     let mut paths = Vec::new();
     if p.to_center && !open {
         for i in 1..=MAX_CONTOUR_STEPS {
-            let q = crate::shaping::offset_filled(&base, sign * offset * i as f64, p.corners, rule);
+            let q = crate::shaping::offset_step(
+                &base,
+                sign * offset * i as f64,
+                offset,
+                p.corners,
+                rule,
+            );
             if q.elements().is_empty() {
                 break;
             }
@@ -3783,9 +3886,11 @@ fn contour(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> 
     } else {
         let n = p.steps.clamp(1, MAX_CONTOUR_STEPS);
         let total = offset * n as f64;
+        let mut before = 0.0;
         for i in 1..=n {
             let d = total * accelerate(i as f64 / n as f64, p.accel_objects);
-            let q = step_path(d);
+            let q = step_path(d, d - before);
+            before = d;
             if q.elements().is_empty() {
                 break;
             }
@@ -4066,7 +4171,7 @@ fn blend(
 /// The fill of a blend step `t` of the way from a fountain fill `a` to
 /// a fountain fill `b` of the same kind and number of colours: each
 /// colour, its place and opacity mixed, the angle, centre and edge pad
-/// too (#5111). `None` for other pairs, whose steps take one colour.
+/// too (#5111). Other pairs with a fountain: [`blend_fountain_mixed`].
 fn blend_fountains(
     a: &Fill,
     b: &Fill,
@@ -4074,14 +4179,14 @@ fn blend_fountains(
     how: ColorBlend,
 ) -> Option<crate::style::Fountain> {
     let (Fill::Fountain(fa), Fill::Fountain(fb)) = (a, b) else {
-        return None;
+        return blend_fountain_mixed(a, b, t, how);
     };
     if fa.kind != fb.kind
         || fa.stops.len() != fb.stops.len()
         || fa.stops.is_empty()
         || fa.handles.is_some() != fb.handles.is_some()
     {
-        return None;
+        return blend_fountain_mixed(a, b, t, how);
     }
     let tf = f64::from(t);
     let mix = |x: f64, y: f64| x + (y - x) * tf;
@@ -4102,6 +4207,93 @@ fn blend_fountains(
             skew: lp(ha.skew, hb.skew),
         });
     }
+    Some(f)
+}
+
+/// [`blend_fountains`] for the other pairs with a fountain in them
+/// (#5039): two fountains of different kinds or numbers of colours, or a
+/// fountain and a flat colour. Each is taken as plain stops run once
+/// (a flat colour as the fountain's stops all in that colour), the stops
+/// of both are read at every place either has one and mixed, and the
+/// steps take the shape of the fill (kind, angle, centre, handles) of
+/// the nearer end, mixed when the two are of one kind. A fill of colour
+/// points, or no fountain at all: `None`.
+fn blend_fountain_mixed(
+    a: &Fill,
+    b: &Fill,
+    t: f32,
+    how: ColorBlend,
+) -> Option<crate::style::Fountain> {
+    use crate::style::{Fountain, FountainKind, Stop};
+    let plain = |f: &Fill| match f {
+        Fill::Fountain(x) if x.kind != FountainKind::Points && !x.stops.is_empty() => {
+            Some(x.to_plain(64))
+        }
+        _ => None,
+    };
+    let flat = |f: &Fill, like: &Fountain| match f {
+        Fill::Solid(c) => {
+            let mut x = like.clone();
+            for s in &mut x.stops {
+                s.color = *c;
+                s.opacity = 1.0;
+            }
+            Some(x)
+        }
+        _ => None,
+    };
+    let (pa, pb) = match (plain(a), plain(b)) {
+        (Some(x), Some(y)) => (x, y),
+        (Some(x), None) => {
+            let y = flat(b, &x)?;
+            (x, y)
+        }
+        (None, Some(y)) => {
+            let x = flat(a, &y)?;
+            (x, y)
+        }
+        (None, None) => return None,
+    };
+    let tf = f64::from(t.clamp(0.0, 1.0));
+    let mix = |x: f64, y: f64| x + (y - x) * tf;
+    let mut places: Vec<f64> = pa
+        .stops
+        .iter()
+        .chain(&pb.stops)
+        .map(|s| s.pos.clamp(0.0, 1.0))
+        .filter(|p| p.is_finite())
+        .collect();
+    places.push(0.0);
+    places.push(1.0);
+    places.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    places.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
+    let (sa, sb) = (pa.blended_stops(), pb.blended_stops());
+    let stops: Vec<Stop> = places
+        .iter()
+        .map(|p| {
+            let (x, y) = (pa.sample_blended(&sa, *p), pb.sample_blended(&sb, *p));
+            Stop {
+                pos: *p,
+                color: blend_color(x.color, y.color, t, how),
+                mid: 0.5,
+                opacity: x.opacity + (y.opacity - x.opacity) * t,
+            }
+        })
+        .collect();
+    let mut f = if tf < 0.5 { pa.clone() } else { pb.clone() };
+    if pa.kind == pb.kind {
+        f.angle = mix(pa.angle, pb.angle);
+        f.offset = Point::new(mix(pa.offset.x, pb.offset.x), mix(pa.offset.y, pb.offset.y));
+        if let (Some(ha), Some(hb)) = (pa.handles, pb.handles) {
+            let lp = |p: Point, q: Point| Point::new(mix(p.x, q.x), mix(p.y, q.y));
+            f.handles = Some(crate::style::FountainHandles {
+                start: lp(ha.start, hb.start),
+                end: lp(ha.end, hb.end),
+                skew: lp(ha.skew, hb.skew),
+            });
+        }
+    }
+    f.stops = stops;
     Some(f)
 }
 
@@ -4485,6 +4677,25 @@ pub struct BlendNodes {
 impl BlendOptions {
     pub fn is_default(&self) -> bool {
         *self == BlendOptions::default()
+    }
+}
+
+/// The objects of a group an extrusion of the group builds bodies for,
+/// each with its transform to the group's parent: the objects of nested
+/// groups too; pictures and clip frames are left out (#5206).
+fn extrude_leaves(children: &[Shape], to: Affine, out: &mut Vec<Shape>) {
+    for c in children {
+        let t = to * c.transform;
+        match &c.kind {
+            ShapeKind::Group { children } => extrude_leaves(children, t, out),
+            ShapeKind::Bitmap { .. } | ShapeKind::ClipFrame { .. } => {}
+            _ => {
+                let mut leaf = c.clone();
+                leaf.transform = t;
+                leaf.effects.clear();
+                out.push(leaf);
+            }
+        }
     }
 }
 
@@ -8346,6 +8557,67 @@ mod tests {
         assert!(r > 100 && bl > 100, "half way: {:?}", f.stops[1].color);
         let w = step.page_path().bounding_box().width();
         assert!((w - size).abs() < 0.5, "{w} not {size}");
+    }
+
+    /// #5039: a fountain fill blended into a flat colour, or into a
+    /// fountain of another kind or number of colours, gives steps shaded
+    /// by fountains part way between the two; they were flat colours.
+    #[test]
+    fn steps_between_unlike_fills_carry_the_fountain() {
+        use crate::style::{Fountain, FountainKind, Stop};
+        let white = Color::rgb8(255, 255, 255);
+        let red = Color::rgb8(255, 0, 0);
+        let blue = Color::rgb8(0, 0, 255);
+        let step_fill = |fa: Fill, fb: Fill| {
+            let mut a = rect_shape();
+            a.fill = fa;
+            let mut b = a.clone();
+            b.id = crate::ShapeId(2);
+            b.fill = fb;
+            b.transform = Affine::translate((100.0, 0.0));
+            let mut start = a.clone();
+            start.effects.push(Effect::Blend {
+                end: Box::new(b),
+                steps: 1,
+                accel_objects: 0.0,
+                accel_colors: 0.0,
+                rotation: 0.0,
+                path: None,
+                rotate_on_path: false,
+                end_id: Some(crate::ShapeId(2)),
+                options: BlendOptions::default(),
+            });
+            evaluate(&start).above.first().expect("a step").fill.clone()
+        };
+        // A fountain into a flat colour: still a fountain, its first
+        // colour half way to the flat one.
+        let f = step_fill(
+            Fill::Fountain(Fountain::two(FountainKind::Linear, white, red, 0.0)),
+            Fill::Solid(blue),
+        );
+        let Fill::Fountain(f) = f else {
+            panic!("{f:?}");
+        };
+        assert_eq!(f.kind, FountainKind::Linear);
+        let [r, g, b] = f.color_at(0.0).to_rgb8();
+        assert!((r as i32 - 128).abs() < 3 && (g as i32 - 128).abs() < 3 && b > 250, "{r} {g} {b}");
+        let [r, _, b] = f.color_at(1.0).to_rgb8();
+        assert!((r as i32 - 128).abs() < 3 && (b as i32 - 128).abs() < 3, "{r} {b}");
+        // A linear fountain of two colours into a radial one of three.
+        let mut three = Fountain::two(FountainKind::Radial, white, blue, 0.0);
+        three.stops.insert(1, Stop::new(0.5, red));
+        let f = step_fill(
+            Fill::Fountain(Fountain::two(FountainKind::Linear, white, white, 0.0)),
+            Fill::Fountain(three),
+        );
+        let Fill::Fountain(f) = f else {
+            panic!("{f:?}");
+        };
+        assert!(f.stops.len() >= 3, "{:?}", f.stops);
+        let [r, g, b] = f.color_at(0.5).to_rgb8();
+        assert!(r > 250 && (g as i32 - 128).abs() < 3 && (b as i32 - 128).abs() < 3, "{r} {g} {b}");
+        // Two flat colours stay a flat colour.
+        assert!(matches!(step_fill(Fill::Solid(red), Fill::Solid(blue)), Fill::Solid(_)));
     }
 
     /// A blend asking for more steps than the Blend tool offers draws

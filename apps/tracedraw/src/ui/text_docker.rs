@@ -894,6 +894,28 @@ pub(crate) fn character_panel(
         }
         row_check_when(app, ui, "underline", show_checks);
     });
+    // The underline's place and width (#4674), under its style while the
+    // selected text is underlined.
+    if let Some(sp) = span.as_ref().filter(|s| s.underline.is_on()) {
+        let adjust = sp.underline_adjust.unwrap_or_default();
+        ui.horizontal(|ui| {
+            let (mut off, mut thick) = (adjust.offset_pct, adjust.thickness_pct);
+            ui.label(tr("docker.underline_offset"))
+                .rich_tip(tr("docker.underline_offset_tip"));
+            let oc = number(ui, &mut off, -100.0..=100.0, " %");
+            ui.label(tr("docker.underline_thickness"))
+                .rich_tip(tr("docker.underline_thickness_tip"));
+            let tc = number(ui, &mut thick, 10.0..=1000.0, " %");
+            if oc || tc {
+                let set = tracedraw_core::UnderlineAdjust {
+                    offset_pct: off,
+                    thickness_pct: thick,
+                }
+                .or_none();
+                edit_spans(app, move |sp| sp.underline_adjust = set);
+            }
+        });
+    }
     // Character width (#2190): the letters narrowed or widened, their
     // height kept.
     ui.horizontal(|ui| {
@@ -1018,26 +1040,72 @@ pub(crate) fn character_panel(
         }
         row_check_when(app, ui, "outline", show_checks);
     });
+    // The everyday controls alone: the rest goes in a fold the caller
+    // puts after the paragraph (#5135).
+    if everyday(ui.ctx()) {
+        return;
+    }
     if !force_expanded && !expander(ui, "character") {
         return;
     }
     let Some(sp) = span else {
         return;
     };
+    character_more(app, ui, &sp, first, salt);
+}
+
+/// The Character section's less used settings: the offsets and angle,
+/// the styles, the OpenType features and the font's axes.
+fn character_more(
+    app: &mut App,
+    ui: &mut Ui,
+    sp: &TextSpan,
+    first: Option<&Shape>,
+    salt: &str,
+) {
     // Character offsets and angle: the selected characters while editing,
     // else every character.
     ui.horizontal_wrapped(|ui| {
         crate::ui::propbar::char_offset_part(app, ui);
     });
-    character_styles(app, ui, &sp, first, salt);
-    feature_buttons(app, ui, &sp);
-    font_axes(app, ui, &sp);
+    character_styles(app, ui, sp, first, salt);
+    feature_buttons(app, ui, sp);
+    font_axes(app, ui, sp);
+}
+
+/// [`character_more`] for `first`, on its own: the Properties panel's
+/// fold of advanced character settings with the everyday text controls
+/// first (#5135).
+pub(crate) fn character_advanced(
+    app: &mut App,
+    ui: &mut Ui,
+    first: Option<&tracedraw_core::Shape>,
+    salt: &str,
+) {
+    let Some(sp) = first.and_then(|t| app.shown_span(t)) else {
+        return;
+    };
+    character_more(app, ui, &sp, first, salt);
+}
+
+fn everyday_id() -> egui::Id {
+    egui::Id::new("text_docker_everyday")
+}
+
+/// Set while the Properties panel draws a text's everyday controls
+/// (#5135): [`character_panel`] then stops after the paint rows.
+pub(crate) fn set_everyday(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(everyday_id(), on));
+}
+
+fn everyday(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(everyday_id()).unwrap_or(false))
 }
 
 /// The OpenType feature buttons of the Character section (#1201), in
 /// their order: the feature's tag and the key of its name (the tip's
 /// second line is the `_desc` of the key).
-const FEATURE_BUTTONS: [(&str, &str); 13] = [
+pub(crate) const FEATURE_BUTTONS: [(&str, &str); 13] = [
     ("liga", "docker.ligatures"),
     ("dlig", "docker.discretionary_ligatures"),
     ("smcp", "docker.small_caps"),
@@ -1089,6 +1157,35 @@ fn features_of(ctx: &egui::Context, sp: &TextSpan) -> std::sync::Arc<Vec<String>
     let f = std::sync::Arc::new(fonts.face_features(&sp.font_family, sp.bold, sp.italic));
     ctx.data_mut(|d| d.insert_temp(id, f.clone()));
     f
+}
+
+/// The OpenType features of the font `sp` is drawn with, for the
+/// OpenType button beside a text selection (#5127).
+pub(crate) fn font_features(ctx: &egui::Context, sp: &TextSpan) -> std::sync::Arc<Vec<String>> {
+    features_of(ctx, sp)
+}
+
+/// Turn the OpenType feature `tag` on or off on the selected characters
+/// (one undo step), turning off the feature it excludes (lining and
+/// old-style figures) as the Character section's buttons do (#5127).
+pub(crate) fn set_feature_on_selection(app: &mut App, tag: &str, on: bool) {
+    let tag = tag.to_string();
+    let off: Vec<&'static str> = EXCLUSIVE_FEATURES
+        .iter()
+        .filter_map(|(a, b)| match (tag == *a, tag == *b) {
+            (true, _) => Some(*b),
+            (_, true) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    edit_spans(app, move |s| {
+        s.set_feature(&tag, Some(on));
+        if on {
+            for other in &off {
+                s.set_feature(other, None);
+            }
+        }
+    });
 }
 
 /// A button label of two parts: `big` at the label size and `small`
@@ -1738,6 +1835,31 @@ pub(crate) fn paragraph_panel(
                 .response
                 .rich_tip(&tip);
         });
+        // The digits numbers are drawn with (#5249): as typed at first.
+        use tracedraw_core::Digits as D;
+        ui.horizontal(|ui| {
+            let tip = crate::ui::tips::pair("docker.digits", "docker.digits_desc");
+            ui.label(tr("docker.digits")).rich_tip(&tip);
+            let name = |d: D| {
+                tr(match d {
+                    D::AsTyped => "docker.digits_as_typed",
+                    D::Persian => "docker.digits_persian",
+                    D::ArabicIndic => "docker.digits_arabic_indic",
+                })
+            };
+            crate::ui::keynav::ComboBox::from_id_salt(format!("{salt}_digits"))
+                .width(120.0)
+                .selected_text(name(p.digits))
+                .show_ui(ui, |ui| {
+                    for d in D::ALL {
+                        if ui.selectable_label(p.digits == d, name(d)).clicked() && p.digits != d {
+                            edit_paragraphs(app, move |q| q.digits = d);
+                        }
+                    }
+                })
+                .response
+                .rich_tip(&tip);
+        });
     }
     let before = p.clone();
     let mut pc = false;
@@ -1882,9 +2004,17 @@ pub(crate) fn char_height_mm(size_pt: f64) -> f64 {
 
 /// The space before (`before`) or after a paragraph: in percent of the
 /// character height while the line spacing is in that unit, as the
-/// reference program shows all three (before 100 % is no extra room,
-/// after 0 % none), else a length. A percent typed is kept as one, so the
-/// room follows the text's size; a length typed replaces it (#2613).
+/// reference program shows all three, else a length. A percent typed is
+/// kept as one, so the room follows the text's size; a length typed
+/// replaces it (#2613).
+///
+/// Before 100 % is no extra room. The space after is shown as the
+/// reference program gives it: the larger of it and the space before
+/// parts two paragraphs, so after 125 % under before 100 % is a quarter
+/// of a line of room, and anything up to the space before is none (0 %
+/// shown). It is kept as the room past the space before, as .cdr files
+/// are read (#4162): kept as typed, 125 % showed as 25 % on a file and,
+/// typed, opened a gap of one and a quarter lines (#5349).
 pub(crate) fn space_field(
     ui: &mut Ui,
     app: &App,
@@ -1893,6 +2023,18 @@ pub(crate) fn space_field(
     size_pt: f64,
 ) -> bool {
     let line = char_height_mm(size_pt);
+    // The space before, in percent: what the space after counts from.
+    let before_pct = p
+        .space_before_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| {
+            if line > 0.0 {
+                100.0 + p.space_before / line * 100.0
+            } else {
+                100.0
+            }
+        })
+        .max(100.0);
     let none = if before { 100.0 } else { 0.0 };
     let (mm, pct) = if before {
         (&mut p.space_before, &mut p.space_before_pct)
@@ -1900,17 +2042,23 @@ pub(crate) fn space_field(
         (&mut p.space_after, &mut p.space_after_pct)
     };
     if p.leading_unit == LeadingUnit::PercentCharHeight {
-        let shown = pct.unwrap_or_else(|| {
+        let kept = pct.unwrap_or_else(|| {
             if line > 0.0 {
                 ((none + *mm / line * 100.0) * 10.0).round() / 10.0
             } else {
                 none
             }
         });
+        let shown = if before {
+            kept
+        } else {
+            after_shown(kept, before_pct)
+        };
         let mut v = shown;
         if number(ui, &mut v, 0.0..=10000.0, " %") && v != shown {
-            *pct = Some(v);
-            *mm = tracedraw_core::document::space_mm(*mm, Some(v), none, line);
+            let k = if before { v } else { after_kept(v, before_pct) };
+            *pct = Some(k);
+            *mm = tracedraw_core::document::space_mm(*mm, Some(k), none, line);
             return true;
         }
         false
@@ -1920,6 +2068,23 @@ pub(crate) fn space_field(
     } else {
         false
     }
+}
+
+/// The space after a paragraph as the docker shows it, percent, from the
+/// room past the space before it keeps (`kept`, percent) under a space
+/// before of `before_pct` (100 or more): no room shows as 0 % (#5349).
+pub(crate) fn after_shown(kept: f64, before_pct: f64) -> f64 {
+    if kept <= 1e-9 {
+        0.0
+    } else {
+        ((kept + before_pct) * 10.0).round() / 10.0
+    }
+}
+
+/// The room past the space before kept for a space after typed as `v`
+/// percent under a space before of `before_pct` (see [`after_shown`]).
+pub(crate) fn after_kept(v: f64, before_pct: f64) -> f64 {
+    (v - before_pct).max(0.0)
 }
 
 /// The largest font size of a text, points.
@@ -2184,6 +2349,22 @@ pub(crate) fn para_icon_shapes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5349: the space after shows as the reference program gives it,
+    /// counted with the space before: a .cdr's 125 % after under 100 %
+    /// before (kept as 25 % past it) shows 125 %, and 125 % typed keeps
+    /// a quarter of a line of room, not one and a quarter.
+    #[test]
+    fn space_after_shows_and_keeps_the_reference_percent() {
+        assert_eq!(after_shown(25.0, 100.0), 125.0);
+        assert_eq!(after_kept(125.0, 100.0), 25.0);
+        assert_eq!(after_kept(125.0, 150.0), 0.0);
+        assert_eq!(after_shown(0.0, 100.0), 0.0);
+        assert_eq!(after_kept(60.0, 100.0), 0.0);
+        for v in [101.0, 125.0, 300.0] {
+            assert_eq!(after_shown(after_kept(v, 100.0), 100.0), v);
+        }
+    }
 
     /// #4869: dragging in the text's fill picker adds only the colour let
     /// go on to the document palette, not every shade passed over.

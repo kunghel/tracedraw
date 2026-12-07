@@ -104,6 +104,14 @@ pub fn same(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the user gave `label` (such as "Ctrl+Shift+E") to a command
+/// or tool other than `own` (#5049): a built-in key the user has handed
+/// to something else then leaves its built-in command alone.
+pub fn taken_by_other(user: &[(String, String)], label: &str, own: &str) -> bool {
+    user.iter()
+        .any(|(k, v)| k != own && !v.is_empty() && same(v, label))
+}
+
 /// The keys that run `id` (a menu command's key or a tool's id): the
 /// user's keys for it when there are any (a command may have several,
 /// #822), else its `built_in` keys. An empty entry of the user's means
@@ -423,6 +431,12 @@ pub fn allowed(mods: Modifiers, key: Key) -> bool {
             ))
 }
 
+/// [`allowed`], and with Options > Space can be a shortcut on
+/// (`space`), plain Space and Shift+Space too (D#5056).
+pub fn allowed_with(mods: Modifiers, key: Key, space: bool) -> bool {
+    allowed(mods, key) || (space && key == Key::Space && !(mods.command || mods.ctrl || mods.alt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +467,12 @@ mod tests {
             parse("Hyper+E").is_none() && parse("").is_none() && parse("Ctrl+Nothing").is_none()
         );
         assert!(!allowed(Modifiers::NONE, Key::Escape));
+        // Space is a shortcut only with the option on (D#5056); Esc never.
+        assert!(!allowed_with(Modifiers::NONE, Key::Space, false));
+        assert!(allowed_with(Modifiers::NONE, Key::Space, true));
+        assert!(allowed_with(Modifiers::SHIFT, Key::Space, true));
+        assert!(allowed_with(Modifiers::ALT, Key::Space, false));
+        assert!(!allowed_with(Modifiers::NONE, Key::Escape, true));
         assert!(allowed(Modifiers::COMMAND, Key::Enter) && allowed(Modifiers::NONE, Key::F9));
         assert!(
             !allowed(Modifiers::ALT, Key::AltLeft)

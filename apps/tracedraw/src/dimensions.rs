@@ -1336,6 +1336,18 @@ fn anchors_on_with_edge_tol(
 /// measure, mm.
 pub const ADD_DIMENSIONS_GAP: f64 = 5.0;
 
+/// The page box of a dimension group's label, if it has one.
+fn label_bounds(g: &Shape) -> Option<Rect> {
+    let ShapeKind::Group { children } = &g.kind else {
+        return None;
+    };
+    children
+        .iter()
+        .filter(|c| matches!(c.kind, ShapeKind::Text { .. }))
+        .map(|c| (g.transform * c.transform).transform_rect_bbox(c.local_bounds()))
+        .find(|b| b.is_finite())
+}
+
 /// The dimensions Add Dimensions draws for the box `r` (page space, y
 /// up): its width along the bottom and its height along the right, each
 /// `gap` (mm, [`ADD_DIMENSIONS_GAP`] unless set in the Dimension tool's
@@ -1415,7 +1427,21 @@ impl App {
                 if extent <= 1e-9 {
                     continue;
                 }
-                let g = self.dimension_group(m);
+                let mut g = self.dimension_group(m);
+                // A label too large for the gap (a large font) would sit
+                // over the object: the line moves out until it clears
+                // the box (#5445).
+                let push = label_bounds(&g).map_or(0.0, |l| {
+                    if i == 0 {
+                        l.y1 - r.y0
+                    } else {
+                        r.x1 - l.x0
+                    }
+                });
+                if push > 1e-9 && push.is_finite() {
+                    let m = box_measures(r, gap + push)[i];
+                    g = self.dimension_group(m);
+                }
                 ids.push(g.id);
                 cmds.push(Command::AddShape { layer, shape: g });
             }
@@ -2009,6 +2035,46 @@ impl App {
             .collect()
     }
 
+    /// The dimensions (not among `ids`) on the current page's own layers
+    /// whose every held point is on one of the objects `ids` or inside
+    /// them: those go with the objects to another page (#5235). A
+    /// dimension also held to an object that stays is left.
+    pub(crate) fn dimensions_measuring_on_page(&self, ids: &[ShapeId]) -> Vec<ShapeId> {
+        fn inside(s: &Shape, out: &mut Vec<ShapeId>) {
+            out.push(s.id);
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().for_each(|c| inside(c, out)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    inside(frame, out);
+                    contents.iter().for_each(|c| inside(c, out));
+                }
+                _ => {}
+            }
+        }
+        let doc = self.doc();
+        let Ok(page) = doc.page(self.page) else {
+            return Vec::new();
+        };
+        let mut going = Vec::new();
+        for id in ids {
+            if let Some(s) = doc.find_shape(*id) {
+                inside(s, &mut going);
+            }
+        }
+        page.layers
+            .iter()
+            .filter(|l| !l.locked)
+            .flat_map(|l| &l.shapes)
+            .filter(|s| !ids.contains(&s.id))
+            .filter(|s| {
+                Dimension::of(s).is_some_and(|d| {
+                    !d.anchors.is_empty() && d.anchors.iter().all(|a| going.contains(&a.shape))
+                })
+            })
+            .map(|s| s.id)
+            .collect()
+    }
+
     /// Dynamic dimensioning: dimensions moved, scaled, turned or skewed
     /// since the last look are drawn again with the transform in their
     /// points, and those whose label was edited in place with the edit
@@ -2424,6 +2490,46 @@ mod tests {
         assert_eq!(app.add_dimensions_gap(), ADD_DIMENSIONS_GAP);
         app.settings.add_dimensions_gap = -4.0;
         assert_eq!(app.add_dimensions_gap(), 0.0);
+    }
+
+    /// A large label (20 pt and up) does not sit over the object Add
+    /// Dimensions measures: the line moves out until the label clears
+    /// the box; a small one keeps the distance set (#5445).
+    #[test]
+    fn add_dimensions_keeps_a_large_label_off_the_object() {
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        let labels = |app: &App| -> Vec<(Rect, Point)> {
+            app.selection
+                .iter()
+                .map(|id| {
+                    let g = app.doc().find_shape(*id).expect("dimension");
+                    let at = match Dimension::of(g).expect("a dimension").measure {
+                        Measure::Linear { at, .. } | Measure::Angular { at, .. } => at,
+                    };
+                    (label_bounds(g).expect("label"), at)
+                })
+                .collect()
+        };
+        app.select(vec![a]);
+        app.add_dimensions(false);
+        let small = labels(&app);
+        assert_eq!(small[0].1, Point::new(35.0, 5.0));
+        assert_eq!(small[1].1, Point::new(65.0, 25.0));
+        app.dimension_style.text_size = 36.0;
+        app.select(vec![a]);
+        app.add_dimensions(false);
+        let big = labels(&app);
+        let (bottom, right) = (big[0].0, big[1].0);
+        assert!(bottom.y1 <= 10.0 + 1e-6, "{bottom:?}");
+        assert!(right.x0 >= 60.0 - 1e-6, "{right:?}");
+        assert!(big[0].1.y < 5.0 && big[1].1.x > 65.0, "{big:?}");
     }
 
     /// A stale imported anchor must not follow the generated paths inside a

@@ -557,7 +557,10 @@ rings as curves).
   printed or exported; they show again when the frame grows, and flow
   into the next frame of a linked chain. Options > Text > Show Text Frames (on by default, kept between
   sessions) shows every frame; off, only the selected and edited ones
-  show.
+  show. Only frames reaching the window (with room for their tabs) are
+  worked out and drawn, so a page of many frames zoomed into a few pans
+  without laying out the others (#5466;
+  `text_frames::tests::frames_outside_the_window_are_left_out`).
 - An empty frame that is shown, with no text flowing into it and not
   being edited, has a grey hint in its middle ("Click here with the Text
   tool to add paragraph text", `canvas.empty_text_frame_hint`). It is
@@ -1538,6 +1541,15 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   a number after the others, blank lines last, the sort stable. Lines
   are split at `\n`; each keeps its spans, so its formatting and its
   paragraph format go with it. No undo step when no line moves.
+- Text > Number in Sequence... (D#4344, `number_texts.rs`): the selected
+  texts, and the texts inside selected groups, numbered start, start +
+  step, ... in reading order: rows from the top (two texts share a row
+  when the second's middle is above the first one's bottom), each left
+  to right, or columns from the left, each top to bottom. In each text
+  the last run of ASCII digits is replaced by the number, padded with
+  zeros to the digits asked for, in the style of the run's first digit;
+  a text without digits gets the number at the end of its last span.
+  One undo step for all of them.
 
 ## Checks
 
@@ -1837,6 +1849,11 @@ middle was, one undo step "Curve Text" (`text_curve.rs`):
 
 Straight drops a Curve Text curve (a path of the text's own from Fit
 Text to Path stays). Distance and mirrors of an earlier curve are kept.
+
+A Pick drag on a curved text moves it as a whole, as any object (it
+has no path object to slide along; offset and distance stay in the
+property bar) (#5438;
+`text_curve::tests::a_curved_text_moves_with_the_pick_tool`).
 
 A circle text let go after a move with its circle's middle within half
 the radius of a round object's middle (an ellipse, or a closed shape

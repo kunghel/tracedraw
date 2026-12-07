@@ -2936,6 +2936,10 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
     paint_bin(p, icon(delete_r), can_delete);
     let mut scoped = None;
     let mut new_range = false;
+    let mut new_desktop = false;
+    // A drawing made before the desktop layer existed, or opened from
+    // another format, can get one (D#4399).
+    let lacks_desktop = !app.doc().master.iter().any(|l| l.desktop);
     crate::ui::context_menus::filter_popup(
         egui::Popup::context_menu(&master),
         &app.settings.context_menus,
@@ -2974,6 +2978,10 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
                     new_range = true;
                     ui.close();
                 }
+                if lacks_desktop && ui.ibutton("docker.new_desktop_layer").clicked() {
+                    new_desktop = true;
+                    ui.close();
+                }
             } else {
                 // Which kinds of master layer are drawn over the page's own
                 // layers: the ones the drawing has and the new ones (#1132).
@@ -3006,6 +3014,9 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
     }
     if let Some(scope) = scoped {
         new_master_layer(app, scope);
+    }
+    if new_desktop {
+        new_desktop_layer(app);
     }
     if new_range {
         open_new_range_layer(app);
@@ -3094,6 +3105,20 @@ pub fn new_layer(app: &mut App) {
         .map(|l| l.id);
     app.selected_layers = app.picked_layer.into_iter().collect();
     app.objects_closed_pages.remove(&page);
+}
+
+/// Give the drawing the master page's desktop layer when it has none
+/// (D#4399), one undo step, and pick it in the docker.
+pub fn new_desktop_layer(app: &mut App) {
+    if app.doc().master.iter().any(|l| l.desktop) {
+        return;
+    }
+    app.run(Command::AddDesktopLayer {
+        name: tr("docker.desktop_layer"),
+    });
+    app.picked_layer = app.doc().master.iter().find(|l| l.desktop).map(|l| l.id);
+    app.selected_layers = app.picked_layer.into_iter().collect();
+    app.objects_master_closed = false;
 }
 
 /// Add a master layer showing on the pages `scope` names and make it
@@ -4577,17 +4602,21 @@ fn frees_clip_contents(app: &App, ids: &[ShapeId], drop: RowDrop) -> bool {
 }
 
 /// Whether rows carrying `ids` can be dropped into `target` as a
-/// PowerClip (#3053): the target lies on a layer (not in a group), is no
-/// group, is not locked nor on a locked layer, and is not among them; the
-/// objects carried lie on layers and are not locked.
+/// clip frame (#3053): the target lies on a layer (not in a group, unless
+/// Options asks, #5391), is no group, is not locked nor on a locked
+/// layer, and is not among them; the objects carried lie on layers and
+/// are not locked.
 fn can_clip_into(app: &App, ids: &[ShapeId], target: ShapeId) -> bool {
     let doc = app.doc();
     // A clip frame inside another one takes objects too (#4227); other
-    // objects must lie on a layer to become a frame.
+    // objects must lie on a layer to become a frame, or in a group when
+    // Options > Clip Frames says so (#5391).
+    let grouped = app.settings.clip_frame.grouped_frames;
     let t = match doc.shape(target) {
         Ok((_, t)) => t,
         Err(_) => match doc.find_shape(target) {
             Some(t) if matches!(t.kind, ShapeKind::ClipFrame { .. }) => t,
+            Some(t) if grouped && doc.top_level_of(target).is_some() => t,
             _ => return false,
         },
     };
@@ -6849,6 +6878,30 @@ pub(crate) mod tests {
     /// every page, beside the page or on it. It is not one of the
     /// numbered master layers, and the in-front choice leaves it behind.
     #[test]
+    fn a_drawing_without_a_desktop_layer_can_get_one() {
+        // D#4399: drawings made before the desktop layer, or opened from
+        // another format, have none; one step gives it, once.
+        crate::i18n::set_language("en");
+        let mut app = without_desktop();
+        assert!(!app.doc().master.iter().any(|l| l.desktop));
+        let masters = app.doc().master.len();
+        new_desktop_layer(&mut app);
+        let desktop: Vec<&tracedraw_core::Layer> =
+            app.doc().master.iter().filter(|l| l.desktop).collect();
+        assert_eq!(desktop.len(), 1);
+        assert_eq!(desktop[0].name, "Desktop");
+        assert_eq!(desktop[0].scope, MasterScope::All);
+        assert_eq!(app.picked_layer, Some(desktop[0].id));
+        // A second time adds nothing.
+        new_desktop_layer(&mut app);
+        assert_eq!(app.doc().master.len(), masters + 1);
+        // Objects put beside the page go to it, as in a new drawing.
+        assert!(app.desktop_layer().is_some());
+        app.undo();
+        assert!(!app.doc().master.iter().any(|l| l.desktop));
+    }
+
+    #[test]
     fn a_new_drawing_has_a_desktop_shared_by_every_page() {
         let mut app = App::headless();
         let desktop: Vec<&tracedraw_core::Layer> =
@@ -8244,6 +8297,37 @@ mod drag_tests {
         app2.run(Command::SetLocked { shapes: vec![x], locked: true });
         assert!(!can_clip_into(&app2, &[y], x));
         assert!(!can_clip_into(&app2, &[y], y), "not into itself");
+    }
+
+    /// #5391: an object inside a group takes rows dropped on it only
+    /// when Options > Clip Frames says so; then it becomes a clip frame
+    /// where it lies in the group, in one undo step.
+    #[test]
+    fn an_object_in_a_group_takes_dropped_rows_when_options_say_so() {
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("a");
+        let b = app.new_shape(rect_kind()).expect("b");
+        let c = app.new_shape(rect_kind()).expect("c");
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.doc().top_level_of(a).expect("group");
+        assert_ne!(group, a);
+        assert!(!app.settings.clip_frame.grouped_frames, "off at first");
+        assert!(!can_clip_into(&app, &[c], a));
+        clip_rows(&mut app, &[c], a);
+        assert!(app.doc().shape(c).is_ok(), "refused while off");
+        app.settings.clip_frame.grouped_frames = true;
+        assert!(can_clip_into(&app, &[c], a));
+        assert!(!can_clip_into(&app, &[group], a), "not the group into its own object");
+        clip_rows(&mut app, &[c], a);
+        assert!(matches!(
+            app.doc().find_shape(a).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { contents, .. }) if contents.len() == 1
+        ));
+        assert_eq!(app.doc().top_level_of(a), Some(group));
+        app.undo();
+        assert!(app.doc().shape(c).is_ok());
+        assert!(matches!(app.doc().find_shape(a).map(|s| &s.kind), Some(ShapeKind::Rect { .. })));
     }
 
     /// #3935: an object of the facing page selected with the current

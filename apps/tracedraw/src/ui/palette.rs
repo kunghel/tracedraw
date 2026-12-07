@@ -352,6 +352,43 @@ struct Axis {
     origin: Pos2,
 }
 
+/// Where a strip's swatches lie on the screen, kept for colours dropped
+/// among them (discussion #5217).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripGeom {
+    pub rect: Rect,
+    pub origin: Pos2,
+    pub vertical: bool,
+    pub stride: f32,
+    pub cols: usize,
+    pub lines: usize,
+    pub scroll: usize,
+    pub no_color: bool,
+}
+
+impl StripGeom {
+    /// The place in the palette's list of colours a colour dropped at
+    /// `at` goes to: before the swatch whose left half is under the
+    /// pointer, after it on its right half. None off the strip.
+    pub fn insert_index(&self, at: Pos2) -> Option<usize> {
+        if !self.rect.contains(at) {
+            return None;
+        }
+        let (along, across) = if self.vertical {
+            (at.y - self.origin.y, at.x - self.origin.x)
+        } else {
+            (at.x - self.origin.x, at.y - self.origin.y)
+        };
+        let st = self.stride.max(1.0);
+        let col = ((along - LEAD - 1.0) / st).round().max(0.0) as usize;
+        let col = col.min(self.cols.max(1));
+        let line = ((across - 3.0) / st).floor().max(0.0) as usize;
+        let line = line.min(self.lines.max(1) - 1);
+        let slot = self.scroll + line * self.cols.max(1) + col;
+        Some(slot.saturating_sub(usize::from(self.no_color)))
+    }
+}
+
 impl Axis {
     /// The rectangle `len` long and `thick` across, starting `along` the
     /// strip and `across` from its edge.
@@ -447,10 +484,30 @@ static DEFAULTS: std::sync::LazyLock<std::collections::HashMap<String, (Color, C
             .collect()
     });
 
-/// Whether the drawing's primary colour mode is RGB.
+/// Whether the palettes show their colours as RGB: the drawing's
+/// primary colour mode is RGB (#483) and no palette of RGB colours is
+/// shown. With an RGB palette open beside it, a CMYK palette keeps its
+/// own colours, so the two do not look the same and the one clicked
+/// applies its own kind of colour (#5220).
 fn rgb_drawing(app: &App) -> bool {
     app.has_document()
         && app.doc().metadata.primary_color_mode == tracedraw_core::document::PrimaryColorMode::Rgb
+        && !rgb_palette_shown(app)
+}
+
+/// Whether a palette shown in a bar holds RGB colours (spot inks and
+/// registration aside), such as the RGB default palette.
+fn rgb_palette_shown(app: &App) -> bool {
+    app.visible_palettes.iter().any(|&i| {
+        app.palettes.get(i).is_some_and(|p| {
+            let mut own = p
+                .colors
+                .iter()
+                .filter(|(_, c)| !matches!(c, Color::Spot { .. } | Color::Registration))
+                .peekable();
+            own.peek().is_some() && own.all(|(_, c)| c.model_name() == "RGB")
+        })
+    })
 }
 
 /// `c` as an RGB colour, a spot ink or registration as it is. A CMYK
@@ -771,6 +828,18 @@ fn row(app: &mut App, ui: &mut Ui, which: Row, vertical: bool) {
     let max_scroll = count.saturating_sub(slots);
     let scroll = (*scroll_of(app, which)).min(max_scroll);
     *scroll_of(app, which) = scroll;
+    if which == Row::Main {
+        app.main_palette_strip = Some(StripGeom {
+            rect,
+            origin: ax.origin,
+            vertical,
+            stride: st,
+            cols,
+            lines,
+            scroll,
+            no_color,
+        });
+    }
 
     // The palette menu button.
     let menu_rect = ax.rect(13.0, EDGE, 15.0, 22.0);
@@ -2183,7 +2252,22 @@ fn clicked_outside(ctx: &egui::Context, r: Rect) -> bool {
 /// A 5 x 5 grid around a colour: lighter tints upwards, more black
 /// downwards, less colourful to the left, more to the right; the colour
 /// itself in the middle.
+/// A spot ink gives its own tints instead, from full strength down to
+/// 4 % in steps of 4 %, row by row: neighbouring colours would be process
+/// colours, and picking one lost the ink (D#5379).
 pub fn shades(c: Color) -> Vec<Color> {
+    if let Color::Spot { ink, c, m, y, k, .. } = c {
+        return (0..25)
+            .map(|i| Color::Spot {
+                ink,
+                tint: (100 - 4 * i) as f32 / 100.0,
+                c,
+                m,
+                y,
+                k,
+            })
+            .collect();
+    }
     let mut out = Vec::with_capacity(25);
     for row in -2i32..=2 {
         for col in -2i32..=2 {
@@ -2624,6 +2708,29 @@ mod tests {
         // Lighter above, darker below.
         assert!(g[2].luminance() > c.luminance());
         assert!(g[22].luminance() < c.luminance());
+    }
+
+    /// A spot ink's shades are its own tints, strongest first, all the
+    /// same ink (D#5379).
+    #[test]
+    fn spot_shades_are_tints_of_the_same_ink() {
+        let gold = Color::Spot {
+            ink: 3,
+            tint: 0.6,
+            c: 0.0,
+            m: 0.2,
+            y: 0.8,
+            k: 0.1,
+        };
+        let g = shades(gold);
+        assert_eq!(g.len(), 25);
+        for (i, s) in g.iter().enumerate() {
+            let Color::Spot { ink, tint, c, m, y, k } = *s else {
+                panic!("shade {i} is not the spot ink: {s:?}");
+            };
+            assert_eq!((ink, c, m, y, k), (3, 0.0, 0.2, 0.8, 0.1));
+            assert!((tint - (100 - 4 * i) as f32 / 100.0).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -3325,6 +3432,35 @@ mod tests {
             .find(|p| p.key == "palette.default_rgb")
             .expect("the RGB default palette");
         assert_eq!(builtin.colors, crate::palette::default_rgb());
+    }
+
+    /// With the RGB default palette shown beside the CMYK one, an RGB
+    /// drawing shows the CMYK palette's own colours: both read as RGB
+    /// and looked the same (#5220). Alone, the CMYK palette is shown as
+    /// RGB as before (#483).
+    #[test]
+    fn a_cmyk_palette_beside_an_rgb_one_keeps_its_colours() {
+        let mut app = App::headless();
+        let mut metadata = app.doc().metadata.clone();
+        metadata.primary_color_mode = tracedraw_core::document::PrimaryColorMode::Rgb;
+        app.run(tracedraw_core::Command::SetMetadata { metadata });
+        let blue = |row: &[(String, Color)]| {
+            row.iter()
+                .find(|(n, _)| n == "Blue")
+                .map(|(_, c)| *c)
+                .expect("Blue")
+        };
+        assert_eq!(blue(&colors_of(&app, Row::Main)), Color::rgb8(0, 0, 255));
+        let rgb = app
+            .palettes
+            .iter()
+            .position(|p| p.key == "palette.default_rgb")
+            .expect("the RGB default palette");
+        app.visible_palettes.push(rgb);
+        let main = colors_of(&app, Row::Main);
+        assert_eq!(main, app.palette);
+        assert_eq!(blue(&main).model_name(), "CMYK");
+        assert_eq!(palette_value(&app, Row::Main, 0), None);
     }
 
     /// A CMYK colour outside the default palette takes 255 (1 - min(1,

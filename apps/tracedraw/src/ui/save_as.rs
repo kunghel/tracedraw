@@ -110,6 +110,10 @@ pub struct SaveAsState {
     pub recent: Vec<PathBuf>,
     /// The column the list is sorted by, and whether downwards (#3858).
     pub sort: (ListSort, bool),
+    /// The file the system's save dialog chose, when Options asks for
+    /// the version and the options after it (#5237): the folder list is
+    /// left out, and that file is not asked about again.
+    pub system_chosen: Option<PathBuf>,
 }
 
 /// A column of the folder list it can be sorted by (#3858).
@@ -235,7 +239,23 @@ impl SaveAsState {
             bookmarks: app.settings.folder_bookmarks.clone(),
             recent: Vec::new(),
             sort: (ListSort::Name, false),
+            system_chosen: None,
         };
+        // Options > File Formats > Remember the save options of each
+        // format (#5334): the choices of the last save of each format.
+        let f = &app.settings.formats;
+        if f.remember_save_options {
+            if let Some((profile, fonts)) = f.saved_cdr_options {
+                st.embed_profile = profile;
+                st.embed_fonts = fonts;
+            }
+            if let Some((fonts, version)) = f.saved_tdraw_options {
+                st.tdraw_embed_fonts = fonts;
+                if version <= TDRAW_FORMAT_VERSION {
+                    st.tdraw_version = version;
+                }
+            }
+        }
         if !files::WEB && !files::ANDROID {
             st.places = files::places();
             st.desktop_bookmarks = files::desktop_bookmarks();
@@ -628,6 +648,13 @@ impl App {
                 .unwrap_or_default();
             // The system dialog asked about replacing already.
             st.package = false;
+            if app.settings.system_save_options {
+                // The version and the options of the type chosen, in a
+                // short window (#5237).
+                st.system_chosen = Some(st.target());
+                app.dialog = crate::ui::dialogs::Dialog::SaveAs(st);
+                return;
+            }
             st.replace = Some(st.target());
             app.finish_save_as(&mut st);
         });
@@ -643,6 +670,15 @@ impl App {
         self.settings.formats.save_new_as_cdr = st.cdr;
         if st.cdr {
             self.settings.formats.cdr_version = st.version;
+        }
+        // Each format keeps the options it was saved with (#5334).
+        let f = &mut self.settings.formats;
+        if f.remember_save_options {
+            if st.cdr {
+                f.saved_cdr_options = Some((st.embed_profile, st.embed_fonts));
+            } else {
+                f.saved_tdraw_options = Some((st.tdraw_embed_fonts, st.tdraw_version));
+            }
         }
     }
 
@@ -717,7 +753,8 @@ impl App {
                 .opened_from
                 .as_deref()
                 .is_some_and(|f| files::same_path(&files::canonical(&path), f));
-        if files::exists(&path) && !own && st.replace.as_ref() != Some(&path) {
+        let chosen = st.system_chosen.as_ref() == Some(&path);
+        if files::exists(&path) && !own && !chosen && st.replace.as_ref() != Some(&path) {
             st.replace = Some(path);
             return false;
         }
@@ -937,7 +974,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut SaveAsState, close: &mut bo
         ui.set_max_width(WIDTH);
         // No folders in a browser (a download) or on Android (the
         // system's picker chooses the place when Save is pressed).
-        if !files::WEB && !files::ANDROID {
+        if !files::WEB && !files::ANDROID && st.system_chosen.is_none() {
             folder_bar(ui, st);
             ui.add_space(4.0);
             // The shortcuts and the list keep a fixed height (a vertical
@@ -2240,6 +2277,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #5237 #4490: with Options asking for them, the system's save
+    /// dialog is followed by the Save Drawing window without its folder
+    /// list, on the version and options of the type chosen; Save writes
+    /// the file chosen there without asking about it again.
+    #[test]
+    fn the_system_save_dialog_can_ask_for_the_version_after() {
+        let dir = std::env::temp_dir().join(format!("td-system-save-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("poster.cdr");
+        std::fs::write(&target, b"old").expect("old file");
+        let mut app = App::headless();
+        assert!(!app.settings.system_save_options);
+        app.settings.system_save_dialog = true;
+        app.settings.system_save_options = true;
+        let _ = files::test_save::asked();
+        files::test_save::answer(Some(target.clone()));
+        app.save_as_dialog();
+        files::test_save::finish(&mut app);
+        let crate::ui::dialogs::Dialog::SaveAs(mut st) = std::mem::replace(&mut app.dialog, crate::ui::dialogs::Dialog::None) else {
+            panic!("the version window opens");
+        };
+        assert!(st.cdr);
+        assert_eq!(st.system_chosen.as_deref(), Some(target.as_path()));
+        st.version = 16;
+        assert!(app.finish_save_as(&mut st), "no question about replacing");
+        assert_eq!(version_of(&target), Some(16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn names_and_folders_are_checked() {
         let dir = temp_dir("save-as-checks");
@@ -2760,6 +2827,35 @@ mod tests {
         assert!(!state(&mut app).tdraw_embed_fonts);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Options > File Formats > Remember the save options of each format
+    /// (#5334): Save As starts at what the last save of each format
+    /// chose, kept in the settings; off, the remembered ones are ignored.
+    #[test]
+    fn save_as_remembers_each_formats_options_when_asked() {
+        let mut app = App::headless();
+        app.settings.formats.saved_cdr_options = Some((false, true));
+        app.settings.formats.saved_tdraw_options = Some((true, 1));
+        app.save_as_dialog();
+        let st = state(&mut app).clone();
+        assert!(st.embed_profile && !st.embed_fonts, "off: the usual choices");
+        assert!(!st.tdraw_embed_fonts);
+        app.dialog = Dialog::None;
+        app.settings.formats.remember_save_options = true;
+        app.save_as_dialog();
+        let mut st = state(&mut app).clone();
+        assert!(!st.embed_profile && st.embed_fonts, "the last .cdr save's");
+        assert!(st.tdraw_embed_fonts);
+        assert_eq!(st.tdraw_version, 1);
+        app.dialog = Dialog::None;
+        // A save keeps its format's options, the other format's stay.
+        st.cdr = true;
+        st.embed_profile = true;
+        st.embed_fonts = false;
+        app.remember_save_type(&st);
+        assert_eq!(app.settings.formats.saved_cdr_options, Some((true, false)));
+        assert_eq!(app.settings.formats.saved_tdraw_options, Some((true, 1)));
+    }
+
     /// Save As with Package ticked (#852): the drawing goes into a
     /// folder of its name, its linked picture into Pictures with the
     /// link pointing to the copy, and a report beside it; the drawing's
