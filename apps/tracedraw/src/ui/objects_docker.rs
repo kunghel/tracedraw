@@ -311,13 +311,39 @@ fn effects_tip(s: &Shape) -> String {
         }
         tip.push('\n');
     }
+    for e in bitmap_effects_of(s) {
+        tip.push_str(&tr(&format!("fx.{}", e.id)));
+        if !e.visible {
+            tip.push_str(&format!(" ({})", tr("docker.effect_off")));
+        }
+        tip.push('\n');
+    }
     tip.push_str(&tr("docker.effects_toggle"));
     tip
 }
 
+/// The bitmap effects of `s`: a picture's own, or those a vector object
+/// is drawn with.
+fn bitmap_effects_of(s: &Shape) -> &[tracedraw_core::document::BitmapEffect] {
+    match &s.kind {
+        ShapeKind::Bitmap { fx: Some(st), .. } => &st.effects,
+        _ => s.raster_fx.as_ref().map_or(&[], |r| &r.effects[..]),
+    }
+}
+
+/// Whether an object's row shows the "fx" mark: it has effects, live ones
+/// or bitmap effects (#4680), and whether any of them is drawn.
+fn fx_mark(s: &Shape) -> Option<bool> {
+    let bitmap = bitmap_effects_of(s);
+    (!s.effects.is_empty() || !s.parked_effects.is_empty() || !bitmap.is_empty())
+        .then(|| !s.effects.is_empty() || bitmap.iter().any(|e| e.visible))
+}
+
 /// Switch all the effects of `id` on or off, keeping them in its effect
-/// stack (each at its place) so they come back as they were; with `id`
-/// among several selected objects, theirs too, in one undo step (#4680).
+/// stack (each at its place) so they come back as they were, its bitmap
+/// effects too (each shown or hidden, as the Properties docker does);
+/// with `id` among several selected objects, theirs too, in one undo
+/// step (#4680).
 pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
     let ids = if app.selection.len() > 1 && app.selection.contains(&id) {
         app.selection.clone()
@@ -326,6 +352,18 @@ pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
     };
     let mut cmds = Vec::new();
     for sid in ids {
+        let Some(shape) = app.doc().find_shape(sid) else {
+            continue;
+        };
+        if bitmap_effects_of(shape).iter().any(|e| e.visible != on) {
+            if let Some(c) = app.bitmap_fx_command(sid, |list| {
+                for e in list {
+                    e.visible = on;
+                }
+            }) {
+                cmds.push(c);
+            }
+        }
         let Some(shape) = app.doc().find_shape(sid) else {
             continue;
         };
@@ -1323,9 +1361,10 @@ fn layer_rows(
         };
         // With several layers picked, the commands act on them all (#3966).
         let aimed = target_layers(app, layer.id);
+        let whole = app.settings.copy_whole_layers;
         let has = aimed
             .iter()
-            .any(|id| app.doc().layer(*id).is_ok_and(|l| !l.shapes.is_empty()));
+            .any(|id| app.doc().layer(*id).is_ok_and(|l| whole || !l.shapes.is_empty()));
         let cuttable = aimed.iter().any(|id| {
             app.doc()
                 .layer(*id)
@@ -1336,8 +1375,8 @@ fn layer_rows(
             .as_ref()
             .is_none_or(|range| range.count_within(app.doc().pages.len()) > 0);
         let range_visible = layer.page_range.is_none() || layer.visible;
-        let can_paste =
-            app.clipboard.is_some() && !layer.locked && range_available && range_visible;
+        let can_paste = (whole && !app.layer_clipboard.is_empty())
+            || (app.clipboard.is_some() && !layer.locked && range_available && range_visible);
         for key in crate::ui::context_menu_filter::ordered_keys(&[
             "docker.rename",
             new_key,
@@ -2723,8 +2762,10 @@ fn object_row(
     } else {
         Tokens::text_dim()
     };
-    // An object with effects has an "fx" mark before its eye (#4680).
-    let has_fx = !s.effects.is_empty() || !s.parked_effects.is_empty();
+    // An object with effects has an "fx" mark before its eye (#4680),
+    // bitmap effects included.
+    let fx = fx_mark(s);
+    let has_fx = fx.is_some();
     // The name stops short of the eye and padlock (and the fx mark).
     let end = if has_fx { 70.0 } else { 48.0 };
     let name_room = Rect::from_min_max(rect.min, Pos2::new(rect.right() - end, rect.max.y));
@@ -2752,8 +2793,7 @@ fn object_row(
     if e.rich_tip(tr("docker.show_hide")).clicked() {
         act.object_visible = Some((s.id, !s.visible));
     }
-    if has_fx {
-        let on = !s.effects.is_empty();
+    if let Some(on) = fx {
         let (fr, f) = hot(ui, rect, eye_x - 22.0, 20.0, base.with("fx"));
         paint_fx(ui, fr, on);
         let f = f.rich_tip_with(|| effects_tip(s));
@@ -3432,6 +3472,88 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     app.picked_layer = Some(layer);
     app.selected_layers.clear();
     app.select(ids);
+    true
+}
+
+/// Options > Edit > "Copy and paste whole layers" (#5389): Copy on a
+/// layer keeps the layer itself (and the other layers picked with it):
+/// its name, visibility, printing, lock and every object on it, hidden
+/// and locked ones too, for Paste to bring in as new layers, in this
+/// drawing or another one.
+pub(crate) fn copy_whole_layers(app: &mut App, layer: LayerId) {
+    let aimed = target_layers(app, layer);
+    let doc = app.doc();
+    let copied: Vec<tracedraw_core::document::Layer> = doc
+        .all_layers()
+        .filter(|l| aimed.contains(&l.id) && !l.desktop)
+        .cloned()
+        .collect();
+    if copied.is_empty() {
+        return;
+    }
+    app.status = crate::i18n::trf(
+        "status.layers_copied",
+        &[("n", &copied.len().to_string())],
+    );
+    app.layer_clipboard = copied;
+}
+
+/// Paste the layers [`copy_whole_layers`] kept as new layers of the
+/// current page, on top, in their order, in one undo step: each with its
+/// name and settings and copies of all its objects (#5389).
+pub(crate) fn paste_whole_layers(app: &mut App) -> bool {
+    let layers = app.layer_clipboard.clone();
+    let page = app.page;
+    let mut first = true;
+    for l in &layers {
+        let add = Command::AddLayer {
+            page,
+            name: l.name.clone(),
+        };
+        let ok = if first {
+            app.engine.run(&add).is_ok()
+        } else {
+            app.engine.amend(&add).is_ok()
+        };
+        first = false;
+        if !ok {
+            break;
+        }
+        let Some(id) = app
+            .doc()
+            .page(page)
+            .ok()
+            .and_then(|p| p.layers.last())
+            .map(|l| l.id)
+        else {
+            break;
+        };
+        let mut cmds = Vec::new();
+        for s in &l.shapes {
+            let nid = app.engine.new_shape_id();
+            let shape = crate::app::reid_pub(s.clone(), nid, &mut app.engine);
+            cmds.push(Command::AddShape { layer: id, shape });
+        }
+        cmds.push(Command::SetLayerVisible {
+            layer: id,
+            visible: l.visible,
+        });
+        cmds.push(Command::SetLayerPrintable {
+            layer: id,
+            printable: l.printable,
+        });
+        cmds.push(Command::SetLayerLocked {
+            layer: id,
+            locked: l.locked,
+        });
+        if app.engine.amend_batch("Paste", &cmds).is_err() {
+            break;
+        }
+    }
+    app.status = crate::i18n::trf(
+        "status.layers_pasted",
+        &[("n", &layers.len().to_string())],
+    );
     true
 }
 
@@ -5146,10 +5268,18 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
                     app.cut();
                 }
             }
+            LayerClip::Copy if app.settings.copy_whole_layers => {
+                copy_whole_layers(app, layer);
+            }
             LayerClip::Copy => {
                 if select_layer_objects(app, layer) {
                     app.copy();
                 }
+            }
+            LayerClip::Paste
+                if app.settings.copy_whole_layers && !app.layer_clipboard.is_empty() =>
+            {
+                paste_whole_layers(app);
             }
             LayerClip::Paste => {
                 paste_layer(app, layer);
@@ -5355,6 +5485,42 @@ fn select_row(
 pub(crate) mod tests {
     use super::*;
 
+    /// #5389: with the option on, Copy on a layer keeps the whole layer
+    /// and Paste in another drawing brings it in as a new layer with its
+    /// name, lock and objects, in one undo step.
+    #[test]
+    fn a_whole_layer_copies_into_another_drawing() {
+        let mut app = App::headless();
+        app.settings.copy_whole_layers = true;
+        app.new_shape(rect_kind()).expect("shape");
+        app.new_shape(rect_kind()).expect("shape");
+        let layer = app.active_layer().expect("layer");
+        app.run(Command::RenameLayer {
+            layer,
+            name: "Cut lines".into(),
+        });
+        app.run(Command::SetLayerLocked {
+            layer,
+            locked: true,
+        });
+        copy_whole_layers(&mut app, layer);
+        assert_eq!(app.layer_clipboard.len(), 1);
+
+        let mut other = App::headless();
+        other.settings.copy_whole_layers = true;
+        other.layer_clipboard = app.layer_clipboard.clone();
+        let before = other.doc().page(other.page).unwrap().layers.len();
+        assert!(paste_whole_layers(&mut other));
+        let page = other.doc().page(other.page).unwrap();
+        assert_eq!(page.layers.len(), before + 1);
+        let new = page.layers.last().unwrap();
+        assert_eq!(new.name, "Cut lines");
+        assert!(new.locked);
+        assert_eq!(new.shapes.len(), 2);
+        other.undo();
+        assert_eq!(other.doc().page(other.page).unwrap().layers.len(), before);
+    }
+
     /// #2483: in the Objects docker Shift+click selects every row from the
     /// row clicked before to this one, as in a file list, and Ctrl+click
     /// adds or takes out one object. Shift+click added the one object
@@ -5392,6 +5558,35 @@ pub(crate) mod tests {
         // No row clicked before: Shift selects the one row.
         select_row(&mut app, rows[4], &rows, None, true, false);
         assert_eq!(app.selection, vec![rows[4]]);
+    }
+
+    /// #4680: the "fx" mark also shows on an object with bitmap effects,
+    /// and switches them off (hidden, kept in its list) and back on, with
+    /// its live effects.
+    #[test]
+    fn the_fx_mark_switches_bitmap_effects_too() {
+        use tracedraw_core::document::BitmapEffect;
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("shape");
+        assert_eq!(fx_mark(app.doc().find_shape(a).unwrap()), None);
+        app.select(vec![a]);
+        app.add_bitmap_effect(BitmapEffect {
+            id: "gaussian_blur".into(),
+            params: Default::default(),
+            visible: true,
+        });
+        let s = app.doc().find_shape(a).unwrap();
+        assert_eq!(bitmap_effects_of(s).len(), 1, "a bitmap effect");
+        assert_eq!(fx_mark(s), Some(true), "the mark shows it drawn");
+        assert!(effects_tip(s).contains(&tr("fx.gaussian_blur")));
+        set_object_effects_on(&mut app, a, false);
+        let s = app.doc().find_shape(a).unwrap();
+        assert_eq!(bitmap_effects_of(s).len(), 1, "kept in the list");
+        assert!(!bitmap_effects_of(s)[0].visible, "hidden");
+        assert_eq!(fx_mark(s), Some(false), "the mark shows it off");
+        set_object_effects_on(&mut app, a, true);
+        let s = app.doc().find_shape(a).unwrap();
+        assert!(bitmap_effects_of(s)[0].visible, "shown again");
     }
 
     /// #4680: the "fx" mark of an object row switches its effects off and

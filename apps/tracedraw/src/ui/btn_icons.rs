@@ -189,7 +189,15 @@ fn exact(key: &str) -> Option<Src> {
         "docker.mockup_zoom_fit" => Src::Pic(Pic::ZoomAll),
         "docker.mockup_enlarge" => Src::Pic(Pic::ZoomPage),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
-        "pixel.cancel" => Src::B(B::Cross),
+        "pixel.cancel" | "docker.rows_columns_cancel" => Src::B(B::Cross),
+        "docker.rows_columns_ok" => Src::B(B::Check),
+        "pixel.xf.cancel" | "pixel.batch.clear" => Src::B(B::Cross),
+        "pixel.batch.add" => Src::B(B::Plus),
+        "pixel.batch.choose" => Src::B(B::Folder),
+        "pixel.batch.run" => Src::B(B::Play),
+        "pixel.actions.record" => Src::B(B::Target),
+        "pixel.actions.delete" => Src::B(B::Minus),
+        "pixel.fill.new" => Src::B(B::Layer),
         "harmony.analogous" => Src::B(B::Harmony(1)),
         "harmony.complementary" => Src::B(B::Harmony(2)),
         "harmony.split_complementary" => Src::B(B::Harmony(3)),
@@ -198,9 +206,11 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
         "palgen.generate" => Src::B(B::Dice),
         "path_pattern.unlink" => Src::B(B::Plug),
-        "palgen.to_document" | "palgen.as_styles" => Src::B(B::Palette),
+        "palgen.to_document" | "palgen.as_styles" | "palgen.insert_swatches" => Src::B(B::Palette),
         "palgen.add_palette" => Src::B(B::PaletteAdd),
+        "palgen.base_from_selection" => Src::Tool(Tool::ColorEyedropper),
         "palgen.lock" => Src::Pic(Pic::Lock(true)),
+        "palgen.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.sel.shadows" => Src::B(B::Tone(0)),
         "pixel.sel.midtones" => Src::B(B::Tone(1)),
         "pixel.sel.highlights" => Src::B(B::Tone(2)),
@@ -244,6 +254,9 @@ fn exact(key: &str) -> Option<Src> {
         "recolor.pick_none" => Src::B(B::SelectNone),
         "recolor.pick_similar" => Src::Tool(Tool::ColorEyedropper),
         "recolor.replace_picked" => Src::B(B::Swap),
+        "recolor.apply_harmony" => Src::B(B::Harmony(2)),
+        "recolor.reduce" => Src::B(B::Minus),
+        "recolor.by_use" => Src::Glyph(Glyph::ReverseOrder),
         "shelf.new_folder" => Src::B(B::FolderPlus),
         "shelf.rename_folder" => Src::B(B::Rename),
         "shelf.delete_folder" => Src::Action(Action::Delete),
@@ -486,7 +499,10 @@ fn exact(key: &str) -> Option<Src> {
         "font_list.filter_clear" | "font_manager.clear_filters" => Src::B(B::Clear),
         "font_manager.favorites" | "font_manager.add_favorite" => Src::B(B::Star),
         "font_manager.remove_favorite" => Src::B(B::StarOff),
-        "font_manager.add_font" | "missing_fonts.add_font" | "font_manager.install" => {
+        "font_manager.add_font"
+        | "missing_fonts.add_font"
+        | "font_manager.install"
+        | "font_gallery.open" => {
             Src::Glyph(Glyph::FontManager)
         }
         "font_manager.uninstall" => Src::B(B::Uninstall),
@@ -527,7 +543,12 @@ fn exact(key: &str) -> Option<Src> {
         "pixel.light.add" | "pixel.light.remove" | "pixel.light.clear" | "pixel.light.fill" => {
             Src::B(B::Light)
         }
-        "pixel.opt.tip" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.tip" | "pixel.opt.brushes" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.pen" => Src::Tool(Tool::OutlinePen),
+        "pixel.opt.symmetry" => Src::Pic(Pic::MirrorH),
+        "pixel.preset.delete" => Src::Action(Action::Delete),
+        "pixel.preset.save" => Src::Action(Action::Save),
+        "pixel.sym.recenter" => Src::B(B::Target),
         "pixel.opt.surface" => Src::Fill(4),
         "pixel.warp.start" => Src::B(B::Play),
         "dialog.lab_auto_adjust" | "dialog.auto_balance_tone" => Src::B(B::Wand),
@@ -570,6 +591,9 @@ fn exact(key: &str) -> Option<Src> {
         "tracker.export_text" => Src::Action(Action::Export),
         // Cutting.
         "tracecut.test_cut" => Src::B(B::Flask),
+        "tracecut.send_to_cutter" => Src::B(B::Play),
+        "font_gallery.download" => Src::B(B::Download),
+        "font_gallery.retry" => Src::B(B::Refresh),
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),
@@ -619,6 +643,8 @@ fn exact(key: &str) -> Option<Src> {
         "coords.create" => Src::B(B::Plus),
         "coords.auto_close" => Src::Pic(Pic::CloseCurve),
         "edit_fill.reverse" => Src::B(B::Swap),
+        "edit_fill.distribute" => Src::Glyph(Glyph::DistSpaceH),
+        "edit_fill.duplicate" => Src::Glyph(Glyph::Duplicate),
         "edit_fill.reset_nodes" => Src::B(B::Reset),
         "effects.preset_apply" => Src::B(B::Check),
         "shapegen.warp_clear" => Src::B(B::Pin),
@@ -780,7 +806,7 @@ pub fn draw(painter: &Painter, r: Rect, key: &str, color: Color32) -> bool {
 
 /// The side of a button's picture: the text's height, so a button
 /// with a picture is no taller than one without.
-fn icon_side(ui: &Ui) -> f32 {
+pub fn icon_side(ui: &Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Button).clamp(12.0, 16.0)
 }
 

@@ -85,6 +85,10 @@ pub struct ExportState {
     /// number (#4674).
     pub page_names: bool,
     pub selection_only: bool,
+    /// Every shown object of the current page, those off the page too,
+    /// in a picture sized to fit them (#5524; the choice shows with
+    /// Options > Export `export_all_objects_choice`).
+    pub all_objects: bool,
     /// Plain PDF: convert process colours to CMYK for print.
     pub pdf_cmyk: bool,
     pub transparent: bool,
@@ -195,6 +199,7 @@ impl Default for ExportState {
             separate_pages: false,
             page_names: false,
             selection_only: false,
+            all_objects: false,
             pdf_cmyk: false,
             transparent: true,
             anti_alias: true,
@@ -415,7 +420,7 @@ impl ExportState {
     /// current page (#1382).
     pub fn page_indexes(&self, count: usize, current: usize) -> Vec<usize> {
         let current = vec![current.min(count.saturating_sub(1))];
-        if self.selection_only || !self.all_pages {
+        if self.selection_only || self.all_objects || !self.all_pages {
             return current;
         }
         if self.page_list {
@@ -755,6 +760,8 @@ pub struct PrintState {
     /// The booklet bound at the top, a spread's pages one above the
     /// other (#4515).
     pub booklet_top: bool,
+    /// The booklet read right to left (#5592).
+    pub booklet_rtl: bool,
     /// What the preflight found when the dialog opened.
     pub preflight: Option<Vec<crate::preflight::Issue>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
@@ -968,6 +975,7 @@ impl PrintState {
                 _ => 2,
             },
             top_bound: self.booklet_top,
+            right_to_left: self.booklet_rtl,
         }
     }
 
@@ -1147,6 +1155,7 @@ impl Default for PrintState {
             creep: 0.0,
             booklet_gap: 0.0,
             booklet_top: false,
+            booklet_rtl: false,
             preflight: None,
             tab: 0,
             destination: 0,
@@ -1324,6 +1333,10 @@ pub struct PropertyFind {
     pub new_width: f64,
     pub set_font: bool,
     pub new_font: String,
+    /// The replaced text takes a new size too (#5597).
+    pub set_size: bool,
+    /// Points.
+    pub new_size: f64,
     /// The characters the new font goes to: all, numbers or letters
     /// (#2585).
     pub font_chars: tracedraw_core::find::CharClass,
@@ -1358,6 +1371,8 @@ impl Default for PropertyFind {
             new_width: 0.2,
             set_font: false,
             new_font: String::new(),
+            set_size: false,
+            new_size: 12.0,
             font_chars: Default::default(),
             western_digits: false,
             hits: Vec::new(),
@@ -1828,6 +1843,8 @@ pub enum Dialog {
     /// drawing uses?
     ConfirmResetPalette,
     NewDocument(crate::new_document::NewDocState),
+    /// The image editing mode's New Bitmap, Export Image and Batch boxes.
+    PixelFiles(Box<crate::ui::pixel_lotc::FilesDialog>),
     About,
     /// File > GitHub.
     GithubOpen(crate::github::GithubForm),
@@ -2473,6 +2490,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     // And for a bitmap effect's dialog: the effect leaves the drawing,
     // unless the Effects docker holds its settings now (#4253).
     crate::ui::fx_panel::watch(app);
+    crate::ui::fx_panel::window(app, ctx);
     if (app.fx_preview.shown.is_some() || app.fx_preview.busy())
         && !matches!(app.dialog, Dialog::Effect(_))
         && app.fx_panel.is_none()
@@ -4539,6 +4557,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::NewDocument(st) => {
             crate::new_document::new_document_dialog(app, ctx, st, &mut close)
         }
+        Dialog::PixelFiles(st) => crate::ui::pixel_lotc::dialog(app, ctx, st, &mut close),
         Dialog::PageNumberSettings => {
             window(ctx, tr("dialog.page_number_settings")).show(ctx, |ui| {
                 let pn = &mut app.page_numbers;
@@ -5600,6 +5619,7 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.transparent.hash(&mut h);
     st.anti_alias.hash(&mut h);
     st.selection_only.hash(&mut h);
+    st.all_objects.hash(&mut h);
     st.all_pages.hash(&mut h);
     st.page_list.hash(&mut h);
     st.pages.hash(&mut h);
@@ -6664,7 +6684,16 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         app.settings.save();
                     }
                 });
-                if !st.selection_only {
+                if app.settings.export_all_objects_choice {
+                    ui.checkbox(&mut st.all_objects, tr("dialog.export_all_objects"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "dialog.export_all_objects",
+                            "dialog.export_all_objects_tip",
+                        ));
+                } else {
+                    st.all_objects = false;
+                }
+                if !st.selection_only && !st.all_objects {
                     export_range_fields(app, ui, st);
                 }
                 if !scripted && export_keeps_properties(EXPORT_FORMATS[st.format].1) {
@@ -7867,6 +7896,17 @@ fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
         ui.radio_value(&mut st.booklet_top, true, tr("print.booklet_bound_top"))
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    });
+    ui.end_row();
+    // Which way the pages turn: left to right, or right to left for
+    // Arabic, Hebrew and Urdu (#5592).
+    ui.label(tr("print.booklet_direction"))
+        .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.booklet_rtl, false, tr("print.booklet_ltr"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+        ui.radio_value(&mut st.booklet_rtl, true, tr("print.booklet_rtl"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
     });
     ui.end_row();
     if st.booklet_binding == 1 && st.booklet_up == 0 {

@@ -3783,17 +3783,9 @@ fn group_area(shape: &Shape) -> BezPath {
     let ShapeKind::Group { children } = &shape.kind else {
         return shape.local_path();
     };
-    let mut acc = BezPath::new();
-    for c in children {
-        let part = crate::shaping::overlay_with(
-            &opaque_or_page_path(c),
-            &BezPath::new(),
-            crate::shaping::Op::Weld,
-            area_rule(c),
-        );
-        acc = crate::shaping::overlay(&acc, &part, crate::shaping::Op::Weld);
-    }
-    acc
+    let parts: Vec<(BezPath, crate::shaping::FillRule)> =
+        children.iter().map(|c| (opaque_or_page_path(c), area_rule(c))).collect();
+    crate::shaping::weld_all(&parts)
 }
 
 /// The outline of a picture with transparency: round its opaque pixels
@@ -5054,6 +5046,11 @@ fn cast_parts(
 /// sweeping it.
 type CastKept = (Shape, crate::shaping::FillRule, Vec<Shape>, BezPath);
 static CAST: std::sync::Mutex<Option<CastKept>> = std::sync::Mutex::new(None);
+
+/// Forget the kept cast area (when the last drawing closes, #5513).
+pub fn forget_kept_cast() {
+    *CAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// What a block shadow is cast from, with the rule to read it by: the
 /// object's own outline, or, for a group and for an object whose effects

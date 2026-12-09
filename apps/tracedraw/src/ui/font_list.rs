@@ -30,6 +30,18 @@ fn grow(app: &App) -> Vec2 {
     Vec2::new(w.clamp(0.0, MAX_GROW[0]), h.clamp(0.0, MAX_GROW[1]))
 }
 
+/// How tall the list of families is: as dragged by its corner, but
+/// never taller than the screen leaves the popup beside its field, with
+/// the preview and the corner under it (#5479).
+fn list_height(app: &App, st: &ListState) -> f32 {
+    let wanted = LIST_H + grow(app).y;
+    if st.room > 0.0 {
+        wanted.min((st.room - PREVIEW_H - 48.0).max(120.0))
+    } else {
+        wanted
+    }
+}
+
 /// The first words (at most three, and 40 characters) of the selected
 /// text, for the rows and preview of the font list (#4791).
 pub fn selected_sample(app: &App) -> Option<String> {
@@ -252,14 +264,30 @@ pub fn render_text(
     style: (bool, bool),
     em_px: f32,
 ) -> Option<(egui::ColorImage, f32)> {
-    let fonts = tracedraw_text::fonts();
-    if !fonts.has_family(family) || text.is_empty() || !em_px.is_finite() || em_px <= 0.0 {
-        return None;
-    }
     // At 72 pt the em is an inch: 25.4 mm.
     let mut span = TextSpan::new(text, family, 72.0);
     span.bold = style.0;
     span.italic = style.1;
+    render_span(&span, em_px)
+}
+
+/// [`render_text`] for a span of its own (its OpenType features too,
+/// #5525): the span's text in its font with `em_px` pixels to the em,
+/// whatever its size.
+pub fn render_span(span: &TextSpan, em_px: f32) -> Option<(egui::ColorImage, f32)> {
+    let fonts = tracedraw_text::fonts();
+    if !fonts.has_family(&span.font_family)
+        || span.text.is_empty()
+        || !em_px.is_finite()
+        || em_px <= 0.0
+    {
+        return None;
+    }
+    let mut plain = TextSpan::new(span.text.clone(), span.font_family.clone(), 72.0);
+    plain.bold = span.bold;
+    plain.italic = span.italic;
+    plain.features = span.features.clone();
+    let span = plain;
     let layout = fonts.outline(std::slice::from_ref(&span));
     let line = layout.lines.first()?;
     let scale = f64::from(em_px) / 25.4;
@@ -427,6 +455,10 @@ struct ListState {
     /// choices scroll within it, the popup no taller than the list
     /// (#867).
     list_height: f32,
+    /// The most height the popup has on screen, above or below the field
+    /// (0: not known yet): the list is never taller than that, so its
+    /// resize corner and its last rows stay on screen (#5479).
+    room: f32,
 }
 
 /// A font list showing `current`, `width` points wide. Returns what was
@@ -554,6 +586,10 @@ fn font_list_with(
     });
     let (field, arrow) = row.inner;
     let anchor = field.rect.union(arrow.rect);
+    {
+        let screen = ctx.content_rect();
+        st.room = (screen.bottom() - anchor.bottom()).max(anchor.top() - screen.top()) - 12.0;
+    }
     // A family that came with the drawing (embedded in the file, not
     // installed) says so in the field while it shows that name (#518).
     if !field.has_focus() && st.typed.is_none() && is_embedded(current) {
@@ -737,7 +773,7 @@ fn font_list_with(
             .font_sample_px
             .clamp(*SAMPLE_SIZES.start(), *SAMPLE_SIZES.end());
         let page =
-            (((LIST_H + grow(app).y) / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
+            ((list_height(app, &st) / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
         let to = match (down, up, page_down, page_up, home, end) {
             (true, ..) => Some(st.highlight.map_or(0, |h| (h + 1).min(last))),
             (_, true, ..) => Some(st.highlight.map_or(0, |h| h.saturating_sub(1))),
@@ -1018,11 +1054,15 @@ fn list_body(
         };
         ui.label(egui::RichText::new(tr(why)).color(Tokens::text_dim()));
     }
-    let list_h = LIST_H + grow(app).y;
+    let list_h = list_height(app, st);
+    // Beside the filter's choices the list keeps its height: a filter
+    // that leaves few fonts shrank it, and the choices beside it with it,
+    // to a sliver (#5479).
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(ui.id().with("families"))
         .max_height(list_h)
-        .auto_shrink([false, true]);
+        .min_scrolled_height(if st.filter_open { list_h } else { 0.0 })
+        .auto_shrink([false, !st.filter_open]);
     if st.scroll {
         if let Some(h) = st.highlight {
             let y =
@@ -1869,6 +1909,22 @@ mod tests {
         );
         assert!(matching(&all, Some("zzz"), "Arial").is_empty());
         assert_eq!(matching(&all, Some("  "), "Arial"), all);
+    }
+
+    /// #5479: a list dragged long never runs off the screen, so its
+    /// corner can still be reached.
+    #[test]
+    fn a_long_list_fits_the_screen() {
+        let mut app = App::headless();
+        app.settings.font_list_grow = [0.0, 1200.0];
+        let mut st = ListState::default();
+        assert_eq!(list_height(&app, &st), LIST_H + 1200.0, "room not known");
+        st.room = 700.0;
+        let h = list_height(&app, &st);
+        assert!(h + PREVIEW_H + 48.0 <= 700.0 && h >= 120.0, "{h}");
+        // Room for it all: as dragged.
+        app.settings.font_list_grow = [0.0, 50.0];
+        assert_eq!(list_height(&app, &st), LIST_H + 50.0);
     }
 
     /// A closed list on a bar clones no family name a frame; open, typed

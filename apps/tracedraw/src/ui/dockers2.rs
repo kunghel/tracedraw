@@ -85,7 +85,12 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         | DockerTab::PixelEffects
         | DockerTab::PixelImage
         | DockerTab::PixelHistogram
-        | DockerTab::PixelHints => crate::ui::pixel_mode::docker_body(app, ui, tab),
+        | DockerTab::PixelHints
+        | DockerTab::PixelNavigator
+        | DockerTab::PixelHistory
+        | DockerTab::PixelChannels
+        | DockerTab::PixelColor
+        | DockerTab::PixelInfo => crate::ui::pixel_mode::docker_body(app, ui, tab),
         _ => {}
     }
 }
@@ -1218,6 +1223,19 @@ fn find_properties(app: &mut App, ui: &mut Ui, st: &mut crate::ui::dialogs::Find
                 }
             });
             ui.end_row();
+            // A new size with the new font, or alone (#5597).
+            ui.checkbox(&mut pf.set_size, tr("find.font_size"))
+                .rich_tip(crate::ui::tips::pair("find.font_size", "find.set_size_desc"));
+            ui.add_enabled_ui(pf.set_size, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut pf.new_size)
+                        .range(0.5..=3000.0)
+                        .speed(0.1)
+                        .suffix(" pt"),
+                )
+                .rich_tip(crate::ui::tips::pair("find.font_size", "find.set_size_desc"));
+            });
+            ui.end_row();
             // Which characters take the new font (#2585).
             ui.label("");
             ui.add_enabled_ui(pf.set_font, |ui| {
@@ -1487,13 +1505,25 @@ fn scripts(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| script_editor(app, ui));
     ui.separator();
     ui.strong(tr("docker.output"));
+    // One read-only text box, so a drag or Ctrl+A selects every line and
+    // Ctrl+C copies them all; it takes the docker's free height, so a
+    // taller docker shows more of a long output (#5599).
+    let out_height = (ui.available_height() - 48.0).max(140.0);
     egui::ScrollArea::vertical()
         .id_salt("script_out")
-        .max_height(140.0)
+        .max_height(out_height)
+        .stick_to_bottom(true)
         .show(ui, |ui| {
-            for line in &app.scripts_output {
-                ui.label(egui::RichText::new(line).monospace().size(11.0));
-            }
+            let text = script_output_text(&app.scripts_output);
+            ui.add(
+                egui::TextEdit::multiline(&mut text.as_str())
+                    .id_salt("script_out_text")
+                    .font(egui::FontId::monospace(11.0))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .frame(egui::Frame::NONE),
+            )
+            .on_hover_text(tr("docker.output_tip"));
         });
     dim(
         ui,
@@ -1503,6 +1533,12 @@ fn scripts(app: &mut App, ui: &mut Ui) {
             "docker.scripts_hint"
         }),
     );
+}
+
+/// The Scripts docker's output as one text, a line for each printed
+/// line (#5599).
+fn script_output_text(lines: &[String]) -> String {
+    lines.join("\n")
 }
 
 /// Continue, Step and Stop for a script in the debugger, where it is,
@@ -1639,12 +1675,7 @@ fn current_effect<F: Fn(&Effect) -> bool>(app: &App, f: F) -> Option<Effect> {
 }
 
 fn lens(app: &mut App, ui: &mut Ui) {
-    if let Some(Effect::Lens(l)) = current_effect(app, |e| matches!(e, Effect::Lens(_))) {
-        if app.lens_synced_to != app.selection.first().copied() {
-            app.lens = crate::lens::LensSettings::from_lens(&l);
-            app.lens_synced_to = app.selection.first().copied();
-        }
-    }
+    app.sync_lens_panel();
     let keys = crate::lens::LENS_KEYS;
     crate::ui::keynav::ComboBox::from_id_salt("lens_kind")
         .selected_text(tr(keys[app.lens.kind]))
@@ -1652,6 +1683,9 @@ fn lens(app: &mut App, ui: &mut Ui) {
             for (i, k) in keys.iter().enumerate() {
                 if ui.selectable_label(app.lens.kind == i, tr(k)).clicked() {
                     app.lens.kind = i;
+                    // Transparency starts with the object's own colour
+                    // (#5654).
+                    app.lens_takes_fill();
                     // Tinted grayscale starts black: plain grays (#2800).
                     if i == 9 && app.lens.color == tracedraw_core::Color::WHITE {
                         app.lens.color = tracedraw_core::Color::BLACK;
@@ -2891,15 +2925,34 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     // The fields' formats (#4506): a value shows by its field's format.
     let formats = app.doc().metadata.data_formats.clone();
     let mut new_format: Option<tracedraw_core::data_format::DataFieldFormat> = None;
+    // The Field and Value columns are dragged wider or narrower by their
+    // headings, a double-click fits them again (#5489).
+    let widths_id = egui::Id::new("object_data_widths");
+    let mut widths: [f32; 2] = ui.data(|d| d.get_temp(widths_id)).unwrap_or(OBJDATA_WIDTHS);
     egui::Grid::new("objdata").num_columns(4).show(ui, |ui| {
-        ui.strong(tr("docker.field"));
-        ui.strong(tr("docker.value"));
+        for (k, key) in ["docker.field", "docker.value"].into_iter().enumerate() {
+            let head = ui
+                .add_sized(
+                    [widths[k], ui.spacing().interact_size.y],
+                    egui::Label::new(egui::RichText::new(tr(key)).strong()).sense(egui::Sense::click_and_drag()),
+                )
+                .rich_tip(crate::ui::tips::keyed("docker.data_column_width"));
+            if head.hovered() || head.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+            }
+            if head.dragged() {
+                widths[k] = resized_column(widths[k], head.drag_delta().x);
+            }
+            if head.double_clicked() {
+                widths[k] = OBJDATA_WIDTHS[k];
+            }
+        }
         ui.label("");
         ui.end_row();
         for (i, (k, v)) in data.iter_mut().enumerate() {
             let field = egui::Id::new(("object_data_field", i));
             let (_, typed) = kept_text(ui, field, s.id, &k.clone(), |ui, text| {
-                ui.add(egui::TextEdit::singleline(text).desired_width(90.0))
+                ui.add(egui::TextEdit::singleline(text).desired_width(widths[0]))
                     .rich_tip(crate::ui::tips::pair(
                         "docker.field",
                         "docker.data_field_desc",
@@ -2913,7 +2966,7 @@ fn object_data(app: &mut App, ui: &mut Ui) {
             let format = formats
                 .iter()
                 .find(|f| f.field == *k && f.kind != tracedraw_core::data_format::DataKind::Text);
-            let (resp, typed) = data_value_field(ui, field, s.id, &v.clone(), format, 120.0);
+            let (resp, typed) = data_value_field(ui, field, s.id, &v.clone(), format, widths[1]);
             resp.rich_tip(crate::ui::tips::pair(
                 "docker.value",
                 "docker.data_value_desc",
@@ -2946,6 +2999,7 @@ fn object_data(app: &mut App, ui: &mut Ui) {
             ui.end_row();
         }
     });
+    ui.data_mut(|d| d.insert_temp(widths_id, widths));
     if let Some(i) = remove {
         data.remove(i);
         changed = true;
@@ -3003,19 +3057,39 @@ fn object_data(app: &mut App, ui: &mut Ui) {
     {
         app.copy_object_data_to_selection();
     }
-    // Summary of a cost field across the selection.
-    let total: f64 = app
-        .selected_shapes()
-        .iter()
-        .filter_map(|s| {
-            s.data
-                .iter()
-                .find(|(k, _)| k == "Cost")
-                .and_then(|(_, v)| v.parse::<f64>().ok())
-        })
-        .sum();
+    // Summary of a cost field across the selection; a group without a
+    // cost of its own counts the costs of its objects, so grouping them
+    // keeps the total (#5488).
+    let total: f64 = app.selected_shapes().iter().map(group_cost).sum();
     if total > 0.0 {
         ui.label(trf("docker.total_cost", &[("v", &format!("{total:.2}"))]));
+    }
+}
+
+/// The Field and Value columns' widths at first.
+const OBJDATA_WIDTHS: [f32; 2] = [90.0, 120.0];
+
+/// A column `w` wide dragged by `dx`, kept between a narrow and a wide
+/// limit.
+fn resized_column(w: f32, dx: f32) -> f32 {
+    (w + dx).clamp(SHEET_MIN_W, SHEET_MAX_W * 2.0)
+}
+
+/// The Cost of `s`: its own Cost field, else for a group (or clip frame)
+/// the costs of its objects added up.
+fn group_cost(s: &tracedraw_core::Shape) -> f64 {
+    if let Some(v) = s
+        .data
+        .iter()
+        .find(|(k, _)| k == "Cost")
+        .and_then(|(_, v)| sheet_number(v))
+    {
+        return v;
+    }
+    match &s.kind {
+        ShapeKind::Group { children } => children.iter().map(group_cost).sum(),
+        ShapeKind::ClipFrame { contents, .. } => contents.iter().map(group_cost).sum(),
+        _ => 0.0,
     }
 }
 
@@ -3279,7 +3353,12 @@ fn data_sheet_window(app: &mut App, ctx: &egui::Context, open: &mut bool) {
                                     .find(|(k, _)| k == c)
                                     .map(|(_, v)| v.clone())
                                     .unwrap_or_default();
-                                let field = egui::Id::new(("object_data_sheet_cell", ci));
+                                // Each cell keeps its own typing: one key a
+                                // column let the rows above wipe what was
+                                // typed in a lower row, so only formatted
+                                // fields such as Cost could be edited
+                                // (#5494).
+                                let field = egui::Id::new(("object_data_sheet_cell", r.id, ci));
                                 let w = widths.get(ci).copied().unwrap_or(SHEET_MIN_W);
                                 let format = app.doc().metadata.data_format(c).cloned();
                                 let (_, typed) = data_value_field(
@@ -5070,6 +5149,46 @@ mod data_sheet_tests {
         }
     }
 
+    /// #5488: a group without a cost of its own counts its objects'
+    /// costs, so the total stays when they are grouped; #5489: a column
+    /// dragged by its heading stays within bounds.
+    #[test]
+    fn a_group_counts_its_objects_costs_and_columns_resize() {
+        let part = |id: u64, cost: &str| {
+            let mut s = tracedraw_core::Shape::new(
+                ShapeId(id),
+                ShapeKind::Rect {
+                    rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 1.0, 1.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            s.data = vec![("Cost".into(), cost.into())];
+            s
+        };
+        let group = tracedraw_core::Shape::new(
+            ShapeId(9),
+            ShapeKind::Group {
+                children: vec![part(1, "2.50"), part(2, "$1,000")],
+            },
+        );
+        assert_eq!(group_cost(&group), 1002.5);
+        let mut priced = group.clone();
+        priced.data = vec![("Cost".into(), "7".into())];
+        assert_eq!(group_cost(&priced), 7.0);
+        assert_eq!(resized_column(90.0, 30.0), 120.0);
+        assert_eq!(resized_column(90.0, -500.0), SHEET_MIN_W);
+    }
+
+    /// #5494: a value typed in any row of the data sheet is kept: each
+    /// cell has its own key.
+    #[test]
+    fn every_row_of_the_data_sheet_keeps_its_own_typing() {
+        let a = egui::Id::new(("object_data_sheet_cell", ShapeId(1), 0usize));
+        let b = egui::Id::new(("object_data_sheet_cell", ShapeId(2), 0usize));
+        assert_ne!(a.with("typed"), b.with("typed"));
+    }
+
     /// #4495: a data sheet column fits its widest text, within bounds.
     #[test]
     fn data_sheet_columns_fit_their_text() {
@@ -5512,5 +5631,17 @@ mod find_field_tests {
         for (key, _) in FIND_CODES {
             assert_ne!(tr(key), key, "{key} is in the language files");
         }
+    }
+}
+
+#[cfg(test)]
+mod script_output_tests {
+    #[test]
+    fn the_output_is_one_text_of_every_line() {
+        let lines: Vec<String> = (1..=500).map(|n| format!("line {n}")).collect();
+        let text = super::script_output_text(&lines);
+        assert_eq!(text.lines().count(), 500);
+        assert!(text.starts_with("line 1\n") && text.ends_with("line 500"));
+        assert_eq!(super::script_output_text(&[]), "");
     }
 }

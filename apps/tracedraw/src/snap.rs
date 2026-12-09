@@ -820,6 +820,22 @@ impl App {
                 None => exclude.contains(id),
             };
             let clean_sheet = self.symbol_edit_index().is_some();
+            // The groups, symmetries and clip frames that hold an excluded
+            // object: they give what else they hold. Left whole, the node
+            // dragged of a curve inside one was its own nearest point at
+            // every step, so it took no edge and no guideline and the mark
+            // always said "node" (#5681).
+            let holders: Vec<ShapeId> = if exclude.len() <= 64 {
+                let doc = self.doc();
+                let mut tops: Vec<ShapeId> = exclude
+                    .iter()
+                    .filter_map(|id| doc.top_level_of(*id).filter(|top| top != id))
+                    .collect();
+                tops.dedup();
+                tops
+            } else {
+                Vec::new()
+            };
             for sh in self
                 .page_layers()
                 .into_iter()
@@ -831,6 +847,15 @@ impl App {
                     continue;
                 }
                 if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
+                    continue;
+                }
+                if holders.contains(&sh.id) {
+                    snap_points::object_geometry_but(
+                        &self.snap_shape(sh),
+                        &|id| excluded(&id),
+                        &text_baselines,
+                        &mut g,
+                    );
                     continue;
                 }
                 // A long curve: only its pieces near the pointer (#4905).
@@ -1460,6 +1485,17 @@ impl App {
             None
         };
         if proportional {
+            // A corner keeping the proportions scales by the one axis it
+            // stops on, so a stop on a point far along the side (level
+            // with the corner across the screen) made the size jump; it
+            // stops only on points near the pointer (#5546). Side
+            // handles and free corners still stop along their length.
+            let near = CORNER_STOP_NEAR * self.snap_tolerance();
+            let close = |s: &Option<(f64, Target)>| {
+                s.filter(|(_, t)| (t.point - raw).hypot() <= near)
+            };
+            hx = close(&hx);
+            hy = close(&hy);
             if let (Some((x, _)), Some((y, _))) = (hx, hy) {
                 if (x - raw.x).abs() <= (y - raw.y).abs() {
                     hy = None;
@@ -2245,6 +2281,10 @@ fn inner_sides(s: &Shape, b: Rect, out: &mut impl FnMut(bool, f64, f64, f64)) {
         }
     }
 }
+
+/// How far from the pointer, in snapping radii, a point may be for a
+/// corner keeping the proportions to stop level with it (#5546).
+const CORNER_STOP_NEAR: f64 = 3.0;
 
 #[cfg(test)]
 mod tests {
@@ -3498,6 +3538,52 @@ mod tests {
         app.drag = scale(Rect::new(10.0, 20.0, 30.0, 30.0), 25.0);
         let (q, axes) = app.snap_scale_handle(Point::new(49.0, 25.0));
         assert_eq!((q, axes), (Point::new(49.0, 25.0), (false, false)));
+    }
+
+    /// #5546: a corner keeping the proportions does not stop level with
+    /// a node far along its side (the size jumped as the scale followed
+    /// that axis alone); one near the pointer still stops it (side
+    /// handles: `a_side_handle_stops_on_a_point_the_side_meets`).
+    #[test]
+    fn a_proportional_corner_stops_only_on_points_near_the_pointer() {
+        use crate::app::{Drag, Handle};
+        use tracedraw_core::geometry::BezPath;
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let id = rect(&mut app, 10.0, 10.0, 30.0, 30.0);
+        // A node at (50, 12): level with x = 50, far below a corner
+        // dragged at y = 45.
+        let mut path = BezPath::new();
+        path.move_to((50.0, 12.0));
+        path.line_to((70.0, 0.0));
+        path.line_to((70.0, 5.0));
+        path.close_path();
+        app.new_shape(ShapeKind::Path { path, closed: true })
+            .expect("a wedge");
+        app.select(vec![id]);
+        let b = app.selection_bounds().expect("bounds");
+        let corner = |handle| Drag::Scale {
+            handle,
+            anchor: Point::new(b.x0, b.y0),
+            start_bounds: b,
+            current: Point::new(b.x1, b.y1),
+            grab: Vec2::ZERO,
+            mods: Default::default(),
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
+            frame: None,
+        };
+        let tol = app.snap_tolerance();
+        app.drag = corner(Handle::NE);
+        let raw = Point::new(50.0 - tol * 0.5, 45.0);
+        let (q, axes) = app.snap_scale_handle(raw);
+        assert_eq!((q, axes), (raw, (false, false)));
+        // Near the node, the corner still stops level with it.
+        let raw = Point::new(50.0 - tol * 0.5, 12.0 + tol);
+        let (q, axes) = app.snap_scale_handle(raw);
+        assert!(axes.0 || axes.1, "{q:?}");
+        assert!((q.x - 50.0).abs() < 1e-9 || (q.y - 12.0).abs() < 1e-9, "{q:?}");
     }
 
     /// An object moved onto guidelines shows them highlighted: the ones

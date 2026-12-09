@@ -23,6 +23,16 @@ impl PreparedImage {
     }
 }
 
+/// The side of the key object that Butt Shapes sets the others against
+/// (#5512).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtSide {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -465,6 +475,54 @@ impl App {
         }
     }
 
+    /// Butt Shapes (#5512): the selected objects other than the key (or
+    /// last-selected) object move together, keeping their places among
+    /// themselves, until their box sits against `side` of the key
+    /// object's box with no gap: to the right or left their top edge
+    /// lines up with its top, above or below their left edge with its
+    /// left. Use Outline counts as it does for Align. One undo step;
+    /// needs two objects.
+    pub fn butt_shapes(&mut self, side: ButtSide) {
+        let shapes = self.selected_shapes();
+        if shapes.len() < 2 {
+            return;
+        }
+        let key = self.key_object_in_selection();
+        let anchor = shapes
+            .iter()
+            .position(|s| Some(s.id) == key)
+            .unwrap_or(shapes.len() - 1);
+        let a = self.align_box(&shapes[anchor]);
+        let mut moving: Option<Rect> = None;
+        let mut ids = Vec::new();
+        for (i, s) in shapes.iter().enumerate() {
+            if i == anchor {
+                continue;
+            }
+            let b = self.align_box(s);
+            moving = Some(moving.map_or(b, |m| m.union(b)));
+            ids.push(s.id);
+        }
+        let Some(m) = moving else {
+            return;
+        };
+        // Page y grows upwards: y1 is the top edge.
+        let d = match side {
+            ButtSide::Right => Vec2::new(a.x1 - m.x0, a.y1 - m.y1),
+            ButtSide::Left => Vec2::new(a.x0 - m.x1, a.y1 - m.y1),
+            ButtSide::Above => Vec2::new(a.x0 - m.x0, a.y1 - m.y0),
+            ButtSide::Below => Vec2::new(a.x0 - m.x0, a.y0 - m.y1),
+        };
+        if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
+            return;
+        }
+        let cmds = [Command::TransformShapes {
+            shapes: ids,
+            transform: Affine::translate(d),
+        }];
+        let _ = self.run_batch_keeping_lines("Butt Shapes", &cmds);
+    }
+
     /// The key object (#5033) while it is one of two or more selected
     /// objects; a selection without it has none.
     pub fn key_object_in_selection(&self) -> Option<ShapeId> {
@@ -668,7 +726,7 @@ impl App {
             })
             .collect();
         if !cmds.is_empty() {
-            let _ = self.run_batch_keeping_lines("Space Rows and Columns", &cmds);
+            let _ = self.run_batch_keeping_lines(crate::quick_cmds::ROWS_COLUMNS_LABEL, &cmds);
         }
     }
 
@@ -1084,10 +1142,14 @@ impl App {
             return;
         }
         // Make everything a curve first so Combine has paths to merge.
+        // One step with the Combine: a rectangle combined with an
+        // ellipse took two Undos, the first leaving them as curves.
+        let mark = self.engine.begin_group();
         self.convert_to_curves();
         self.run(Command::Combine {
             shapes: shapes.clone(),
         });
+        self.engine.end_group(mark, "Combine");
         // The result keeps the id of the part on top, which is not the
         // last one picked when they were picked from the top down: select
         // the one that is left. The selection named a part combined away,
@@ -1103,7 +1165,13 @@ impl App {
     /// lines, each part keeping its own look. The top left one keeps its
     /// place and id; false (nothing done) for other
     /// selections. Breaking the text apart gives its lines back.
+    ///
+    /// With Options > Edit "Combine keeps texts as text" on (#5574),
+    /// texts sized apart (one scaled bigger than the other) and texts
+    /// with the same effects combine as text too: each part's letters
+    /// take its scale into their size.
     fn combine_texts(&mut self, ids: &[tracedraw_core::ShapeId]) -> bool {
+        let loose = self.settings.combine_text_loose;
         let doc = self.doc();
         #[allow(clippy::type_complexity)]
         let mut parts: Vec<(
@@ -1129,8 +1197,14 @@ impl App {
             else {
                 return false;
             };
-            if spans.is_empty() || !s.effects.is_empty() {
+            if spans.is_empty() {
                 return false;
+            }
+            if !s.effects.is_empty() {
+                let same = loose && first.as_ref().is_none_or(|f| f.effects == s.effects);
+                if !same {
+                    return false;
+                }
             }
             let Ok((here, _)) = doc.locate(*id) else {
                 return false;
@@ -1138,6 +1212,7 @@ impl App {
             // Each text's place in the first one's own space: texts moved
             // apart (lines pasted from another program, each placed by its
             // own move, #5002) combine as well as texts typed in place.
+            let mut scale = 1.0;
             let origin = match (&first, parent) {
                 (None, _) => {
                     first = Some(s.clone());
@@ -1146,20 +1221,33 @@ impl App {
                 }
                 (Some(f), Some(p)) => {
                     let (a, b) = (f.transform.as_coeffs(), s.transform.as_coeffs());
-                    if p != here
-                        || !a[..4]
-                            .iter()
-                            .zip(&b[..4])
-                            .all(|(a, b)| (a - b).abs() < 1e-9)
-                    {
+                    if p != here {
                         return false;
+                    }
+                    if !a[..4]
+                        .iter()
+                        .zip(&b[..4])
+                        .all(|(a, b)| (a - b).abs() < 1e-9)
+                    {
+                        match loose.then(|| text_scale_ratio(&a, &b)).flatten() {
+                            Some(k) => scale = k,
+                            None => return false,
+                        }
                     }
                     f.transform.inverse() * s.transform * *own_origin
                 }
                 _ => return false,
             };
+            let spans: Vec<tracedraw_core::document::TextSpan> = spans
+                .iter()
+                .cloned()
+                .map(|mut t| {
+                    t.size_pt *= scale;
+                    t
+                })
+                .collect();
             let size = spans.iter().map(|t| t.size_pt).fold(0.0, f64::max) * 25.4 / 72.0;
-            parts.push((*id, spans.clone(), origin, size, *own_origin));
+            parts.push((*id, spans, origin, size, *own_origin));
         }
         if parts.len() < 2 {
             return false;
@@ -5000,4 +5088,22 @@ pub(crate) fn open_curve(s: &Shape) -> bool {
     }
     check(start, last);
     !ends_meet
+}
+
+/// How many times bigger a text turned by `b` is than one turned by `a`
+/// (#5574): `Some(k)` when `b`'s turn is `a`'s scaled evenly by `k` (the
+/// same rotation and slant, sized apart), so its letters can take `k`
+/// into their size; `None` otherwise.
+pub(crate) fn text_scale_ratio(a: &[f64; 6], b: &[f64; 6]) -> Option<f64> {
+    let na = a[..4].iter().map(|v| v * v).sum::<f64>().sqrt();
+    let nb = b[..4].iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !(na > 1e-12 && nb > 1e-12) {
+        return None;
+    }
+    let k = nb / na;
+    let even = a[..4]
+        .iter()
+        .zip(&b[..4])
+        .all(|(a, b)| (a * k - b).abs() < 1e-6 * nb.max(1.0));
+    (even && k.is_finite() && k > 0.0).then_some(k)
 }

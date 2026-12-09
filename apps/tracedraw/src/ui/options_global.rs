@@ -409,6 +409,12 @@ pub fn bitmap_tracing_page(app: &mut App, ui: &mut Ui) {
         ));
     ui.checkbox(&mut t.delete_original, tr("dialog.delete_original"))
         .rich_tip(crate::ui::tips::keyed("dialog.delete_original"));
+    // A Noise slider in Image > Trace Bitmap (#5448), off at first.
+    ui.checkbox(&mut app.settings.trace_noise, tr("options.trace_noise"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.trace_noise",
+            "options.trace_noise_tip",
+        ));
     hint(ui, "options.trace_hint");
 }
 
@@ -460,6 +466,12 @@ pub fn warnings_page(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "options.warn_pixel_flatten",
             "options.warn_pixel_flatten_tip",
+        ));
+    // Duotone Photoshop files are told about (#3025, off at first).
+    ui.checkbox(&mut w.psd_duotone, tr("options.import_duotone_notice"))
+        .rich_tip(crate::ui::tips::pair(
+            "options.import_duotone_notice",
+            "options.import_duotone_notice_tip",
         ));
     if crate::ui::options::DesktopOnly::HardwareAcceleration.shown() {
         ui.checkbox(

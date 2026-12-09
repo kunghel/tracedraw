@@ -182,6 +182,8 @@ pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
         area_document(app, area)
     } else if st.selection_only {
         selection_document(app)
+    } else if st.all_objects {
+        area_document(app, all_objects_bounds(app))
     } else {
         // Facing pages (#1972): each spread as one page, or each page
         // with what its facing page holds across the spine (and in the
@@ -212,7 +214,24 @@ pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
 
 /// `st` exports the spreads of facing pages as pages (#1972).
 pub(crate) fn exports_spreads(app: &App, st: &ExportState) -> bool {
-    st.spreads && !st.selection_only && app.engine.document().facing().is_some()
+    st.spreads && !st.selection_only && !st.all_objects && app.engine.document().facing().is_some()
+}
+
+/// The box that holds every shown object of the current page, those
+/// off the page too, outlines included (#5524); the page itself when it
+/// has none.
+pub(crate) fn all_objects_bounds(app: &App) -> Rect {
+    let doc = app.engine.document();
+    let mut out: Option<Rect> = None;
+    if let Ok(p) = doc.page(app.page) {
+        for l in p.layers.iter().filter(|l| l.visible) {
+            for s in l.shapes.iter().filter(|s| s.visible) {
+                let b = selection_shape_bounds(app, s);
+                out = Some(out.map_or(b, |o| o.union(b)));
+            }
+        }
+    }
+    out.unwrap_or_else(|| app.page_rect())
 }
 
 /// The indexes of the pages `st` exports from the drawing (#1382).
@@ -2070,7 +2089,7 @@ pub fn encode_jxl(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
 /// (`lossless`, colours rounded below quality 100) or lossy at the
 /// quality (#592); TIFF with the compression and resolution of `tiff`
 /// (#4802), RGB when every pixel is opaque.
-fn encode_raster_with(
+pub(crate) fn encode_raster_with(
     pm: &tiny_skia::Pixmap,
     ext: &str,
     quality: u8,
@@ -4137,7 +4156,10 @@ impl App {
         // The name in its own script, accents and vowel marks included.
         let stem = crate::files::clean_file_name_for(title.trim_end_matches('*'), true);
         let stem = stem.trim_start_matches('.').trim();
-        let stem = if stem.is_empty() { "Graphic1" } else { stem };
+        if stem.is_empty() {
+            // The new drawing's name in the interface's language (#5519).
+            return format!("{}.pdf", App::untitled_name());
+        }
         format!("{stem}.pdf")
     }
 
@@ -4773,6 +4795,7 @@ impl PropertyFind {
             font: (self.set_font && !font.is_empty()).then(|| font.to_string()),
             font_chars: self.font_chars,
             western_digits: self.western_digits,
+            font_size: self.set_size.then_some(self.new_size),
         }
     }
 
@@ -5251,6 +5274,33 @@ mod tests {
         assert!(crate::ui::publish_pdf::PublishPrefs::default()
             .output_condition
             .is_empty());
+    }
+
+    /// #5545: with the default colour settings (the built-in "Generic
+    /// CMYK (open)" conversion, no CMYK profile file), a PDF/X-1a file
+    /// still has an output intent a preflight takes: a registered press
+    /// or an embedded profile. A bare unregistered name made the file
+    /// fail as PDF/X-1a.
+    #[test]
+    fn a_pdfx_1a_export_with_default_colour_settings_is_valid() {
+        let mut app = App::headless();
+        app.settings.color = Default::default();
+        let plain = crate::new_document::NewDocSettings::default();
+        app.engine.replace(plain.build("Plain".into()));
+        let st = ExportState {
+            pdf_standard: 1,
+            ..ExportState::default()
+        };
+        let bytes = document_file(&app, app.doc(), "pdf", &st).expect("pdf");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(text.contains("/GTS_PDFXVersion (PDF/X-1a:2003)"));
+        let at = text.find("/OutputConditionIdentifier").expect("an output intent");
+        let intent = &text[at..at + text[at..].find(">>").expect("end")];
+        let registered = ["FOGRA", "CGATS TR"].iter().any(|r| intent.contains(r));
+        assert!(
+            registered || intent.contains("/DestOutputProfile"),
+            "neither a registered press nor a profile: {intent}"
+        );
     }
 
     fn range_export_drawing() -> (App, ShapeId) {
@@ -8526,6 +8576,35 @@ mod tests {
         // from the start's centre (30, 110) to the end's (220, 140).
         let want = tracedraw_core::geometry::Point::new(172.5 - bounds.x0, 132.5 - bounds.y0);
         assert!((last - want).hypot() < 1e-6, "{last:?}, not {want:?}");
+    }
+
+    /// #5524: "All objects, also off the page" exports a picture that
+    /// holds every shown object, the one off the page too.
+    #[test]
+    fn all_objects_reach_past_the_page() {
+        let mut app = App::headless();
+        let page = app.page_rect();
+        for r in [
+            Rect::new(10.0, 10.0, 40.0, 30.0),
+            Rect::new(page.x1 + 50.0, 20.0, page.x1 + 90.0, 60.0),
+        ] {
+            app.new_shape(ShapeKind::Rect {
+                rect: r,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        }
+        let st = ExportState {
+            all_objects: true,
+            ..ExportState::default()
+        };
+        let (doc, _) = export_document(&app, &st);
+        let size = doc.pages[0].size;
+        assert!(size.width >= page.x1 + 90.0 - 10.0 - 1e-6, "{size:?}");
+        assert!(size.width < page.x1 + 90.0, "sized to the objects, {size:?}");
+        assert_eq!(doc.pages[0].layers[0].shapes.len(), 2);
+        assert_eq!(st.page_indexes(3, 1), vec![1]);
     }
 
     /// #4256: an EPS exported with Selected only holds the selected

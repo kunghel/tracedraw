@@ -73,6 +73,7 @@ pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
 pub mod chart_dialog;
+pub mod font_gallery;
 pub mod font_manager;
 pub mod font_sampler;
 pub mod formula_dialog;
@@ -132,9 +133,11 @@ pub mod simple;
 pub mod sizes;
 pub mod slider;
 pub mod status;
+pub mod help_strip;
 pub mod straighten_dialog;
 pub mod stretch_zones_dialog;
 pub mod pixel_bar;
+pub mod pixel_brush_ui;
 pub mod pixel_canvas;
 pub mod pixel_layers;
 pub mod pixel_cmds;
@@ -143,6 +146,7 @@ pub mod pixel_menu_icons;
 pub mod pixel_mode;
 pub mod pixel_styles;
 pub mod pixel_lights;
+pub mod pixel_lotc;
 pub mod symmetry_bar;
 pub mod font_size_popup;
 pub mod tab_focus;
@@ -533,6 +537,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     crate::ui::field::set_tall_fields(app.settings.tall_number_boxes);
     crate::ui::propbar::set_alt_node_pics(app.settings.alt_node_icons);
     crate::ui::field::set_value_bars(app.settings.value_bars);
+    crate::ui::field::set_graduated(app.settings.graduated_sliders);
+    crate::ui::help_strip::begin_frame(app.settings.help_strip);
     crate::ui::propbar::set_names_above(app.settings.propbar_names_above);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
@@ -713,6 +719,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             let split = full.right() - crate::window_buttons::WIDTH;
             let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
             let right = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+            let field_id = egui::Id::new(command_search::FIELD_RECT);
+            ui.ctx().data_mut(|d| d.remove::<egui::Rect>(field_id));
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| menus(app, ui));
             // The bar takes the whole width it is given: the empty part
             // starts after its last title. Taken from the bar's width it
@@ -725,9 +733,16 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
                 .and_then(|(titles, _)| titles.iter().map(|r| r.right()).reduce(f32::max))
                 .unwrap_or(left.left())
                 .clamp(left.left(), split);
+            // The Find Functions field stands at the end of that part:
+            // the title area stops before it. Laid over the field, it took
+            // the field's clicks (#5684).
+            let end = ui
+                .ctx()
+                .data(|d| d.get_temp::<egui::Rect>(field_id))
+                .map_or(split, |f| f.left().clamp(used, split));
             let gap = egui::Rect::from_min_max(
                 egui::pos2(used, full.top()),
-                egui::pos2(split, full.bottom()),
+                egui::pos2(end, full.bottom()),
             );
             crate::window_buttons::title_area(ui, gap);
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
@@ -1267,6 +1282,11 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // not in a touchpad's fine steps, and whether it held a pinch.
         let mut wheel_notched = false;
         let mut pinched = false;
+        // Options > Zoom/Pan > "Wheel notches zoom, smooth scrolling pans"
+        // (#5474): a touchpad's or smooth-scrolling mouse's fine steps
+        // (point units) pan while the wheel's notches zoom. Off at first.
+        let pixel_pans = app.settings.wheel_zooms && app.settings.smooth_scroll_pans;
+        let mut pixel_pan = egui::Vec2::ZERO;
         let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
@@ -1282,6 +1302,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         phase,
                         ..
                     } => {
+                        if pixel_pans
+                            && *u == egui::MouseWheelUnit::Point
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.command
+                        {
+                            if *phase == egui::TouchPhase::Move {
+                                pixel_pan += *delta;
+                            }
+                            return 0.0;
+                        }
                         if *phase == egui::TouchPhase::Move {
                             let scale = match u {
                                 egui::MouseWheelUnit::Point => 1.0,
@@ -1378,7 +1408,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     .ctx()
                     .data(|d| d.get_temp::<bool>(pan_id))
                     .unwrap_or(false);
-            if ctrl_pans {
+            if pixel_pan != egui::Vec2::ZERO && zoom_delta == 1.0 {
+                app.view.pan(pixel_pan);
+            } else if ctrl_pans {
                 if wheel_points != egui::Vec2::ZERO {
                     app.view.pan(if wheel_points.y != 0.0 {
                         egui::vec2(wheel_points.y, wheel_points.x)
@@ -1401,6 +1433,17 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         scroll
                     });
                 } else if !mods.shift && (zoom_glide_notches != 0.0 || zoom_now_notches != 0.0) {
+                    // A fast wheel zooms more a notch, with the option on
+                    // (#1648).
+                    if app.settings.zoom_wheel_speed {
+                        let now = ui.input(|i| i.time);
+                        let all = zoom_glide_notches + zoom_now_notches;
+                        let k = app.zoom_glide.boosted_notches(all, now) / all;
+                        if k.is_finite() {
+                            zoom_glide_notches *= k;
+                            zoom_now_notches *= k;
+                        }
+                    }
                     // A notch zooms in one glide over a few frames instead
                     // of one jump; its frames multiply to the step a
                     // notch (#766), in the browser too (#1016). The glide
@@ -1540,6 +1583,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // Scrollbars, document navigator, page tabs, Navigator button.
     window_bars::window_bars(app, ui, full, canvas_rect, ruler);
+    help_strip::draw(app, ui, canvas_rect);
 
     if app.show_rulers {
         rulers::rulers(app, ui, full);

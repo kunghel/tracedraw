@@ -182,6 +182,15 @@ pub(crate) fn nib_on_page(s: &mut tracedraw_core::Stroke, t: tracedraw_core::Aff
     }
     let (w, st, ang) = nib_through(s.width, s.stretch, s.nib_angle, [a, b, c, d]);
     s.width = w / k;
+    // A nib the matrix makes round, but for the stretch kept in whole
+    // percents, is a round pen (#5502: squares stretched to 46 % wide
+    // keep a 46 % nib turned across, 2.5 mm round on the page; drawn
+    // as a 99.4 % nib, their mitred and bevelled corners came out round).
+    if st >= 1.0 - 0.005 / s.stretch - 1e-9 {
+        s.stretch = 1.0;
+        s.nib_angle = 0.0;
+        return;
+    }
     s.stretch = st;
     s.nib_angle = ang;
 }
@@ -218,6 +227,39 @@ pub fn open(path: impl AsRef<Path>) -> Result<(tracedraw_core::Document, ParseRe
 /// are read as well, by [`cmx::open_bytes`].
 pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document, ParseReport)> {
     open_bytes_keeping(bytes, title).map(|(doc, report, _)| (doc, report))
+}
+
+/// The small picture of the first page (or of the drawing) a `.cdr` file
+/// carries: width, height and straight RGBA pixels. The package's
+/// `previews/` or `metadata/thumbnails/` member, or the `DISP` picture at
+/// the top of a RIFF file. The drawing itself is not read, so this
+/// answers at once for a file of any size; `None` when the file carries
+/// no picture or it does not read.
+pub fn carried_preview(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let container = container::detect(bytes).ok()?;
+    let p = container::page_preview(bytes, &container).or_else(|| top_level_disp(bytes))?;
+    let (w, h) = (p.width, p.height);
+    (w > 0 && h > 0 && w <= 4096 && h <= 4096 && p.rgba.len() == (w as usize) * (h as usize) * 4)
+        .then_some((w, h, p.rgba))
+}
+
+/// The `DISP` chunk among the first chunks of a RIFF file, decoded.
+fn top_level_disp(bytes: &[u8]) -> Option<spot::Preview> {
+    if !bytes.starts_with(b"RIFF") {
+        return None;
+    }
+    let mut at = 12usize;
+    // It stands right after the version; a few chunks are looked at.
+    for _ in 0..16 {
+        let head = bytes.get(at..at.checked_add(8)?)?;
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+        let data = bytes.get(at + 8..(at + 8).checked_add(size)?)?;
+        if &head[..4] == b"DISP" {
+            return spot::Preview::from_disp(data);
+        }
+        at = (at + 8).checked_add(size)?.checked_add(size & 1)?;
+    }
+    None
 }
 
 /// [`open_bytes`] for a file refused as damaged ([`Error::Damaged`]),
@@ -455,5 +497,23 @@ mod nib_tests {
         assert_eq!(fixed, kept);
         assert_eq!(super::nib_angle_read(30.0, 1.0), 30.0);
         assert_eq!(super::nib_angle_write(30.0, 1.0), 30.0);
+    }
+
+    /// The squares of #5502: stretched to 46.29 % wide, each keeps a
+    /// 5.4 mm nib at 46 % (whole percents), turned across, which the
+    /// matrix makes a 2.5 mm round pen less 0.6 % of rounding. It is
+    /// read as a round pen, so mitred and bevelled corners stay sharp.
+    #[test]
+    fn a_nib_the_matrix_makes_round_is_a_round_pen() {
+        let mut s = Stroke::new(Color::BLACK, 5.4006);
+        s.stretch = 0.46;
+        s.nib_angle = super::nib_angle_read(-90.0, 0.46);
+        s.scale_with_object = true;
+        let t = Affine::new([0.4629082270103847, 0.0, 0.0, 1.0, 30.0, 279.0]);
+        super::nib_on_page(&mut s, t);
+        assert_eq!(s.stretch, 1.0, "{s:?}");
+        assert_eq!(s.nib_angle, 0.0, "{s:?}");
+        let k = 0.4629082270103847f64.sqrt();
+        assert!((s.width * k - 2.5).abs() < 0.01, "{s:?}");
     }
 }

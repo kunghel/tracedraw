@@ -997,6 +997,9 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.object.group_group" => Pic::Group,
         "menu.object.group_ungroup" => Pic::Ungroup,
         "menu.object.group_ungroup_all" => Pic::UngroupAll,
+        "menu.object.add_to_group" => Pic::Group,
+        "menu.object.extract_from_group" => Pic::Ungroup,
+        "menu.text.highlight" | "menu.text.remove_highlight" => Pic::ChangeCase,
         "menu.object.combine" => Pic::Combine,
         "menu.object.break_apart"
         | "menu.object.break_apart_keep_holes"
@@ -3783,6 +3786,15 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.file.open", "Ctrl+O", true) {
         app.open_dialog();
     }
+    // A picture of its own, in the image editor.
+    sub(ui, "menu.file.image_editor", |ui| {
+        if item(ui, "menu.file.new_bitmap", "", true) {
+            crate::ui::pixel_lotc::open_new_bitmap(app);
+        }
+        if item(ui, "menu.file.open_image_editor", "", true) {
+            app.open_image_in_editor_dialog();
+        }
+    });
     let recent = app.settings.recent_files.clone();
     sub(ui, "menu.file.open_recent", |ui| {
         if recent.is_empty() {
@@ -4796,6 +4808,15 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.clip_frame_extract", "", is_clip) {
             app.extract_clip_contents();
         }
+        // Only the selected objects of the contents (#5617).
+        if item(
+            ui,
+            "menu.object.clip_frame_extract_selected",
+            "",
+            app.can_extract_selected_from_clip(),
+        ) {
+            app.extract_selected_from_clip();
+        }
         // The contents of another clip frame copied into the selected
         // objects (D#4221).
         if item(ui, "menu.object.clip_frame_copy_from", "", has) {
@@ -5233,6 +5254,13 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.group_ungroup_all", "", has) {
             app.ungroup_all();
         }
+        // Objects into a group, or out of one, without ungrouping (#5718).
+        if item(ui, "menu.object.add_to_group", "", app.can_add_to_group()) {
+            app.add_to_group();
+        }
+        if item(ui, "menu.object.extract_from_group", "", app.can_extract_from_group()) {
+            app.extract_from_group();
+        }
         // How the selected groups put their members together.
         let looks: Vec<_> = app
             .selected_shapes()
@@ -5666,6 +5694,18 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
             app.edit_bitmap_inside(id);
         }
     }
+    // A crop in perspective (#5439): the picture opens in place with the
+    // Crop tool, its corners free to go anywhere.
+    if item(
+        ui,
+        "menu.bitmaps.perspective_crop",
+        "",
+        app.selected_bitmap().is_some() && app.pixel_edit.is_none(),
+    ) {
+        if let Some(id) = app.selected_bitmap() {
+            app.perspective_crop(id);
+        }
+    }
     // Another picture in its place (#2598).
     if item(
         ui,
@@ -5693,6 +5733,19 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
     }
     if item(ui, "menu.bitmaps.resample", "", has_bitmap) {
         app.open_resample();
+    }
+    // Enlarged on this computer, without AI (#5562, an option).
+    if app.settings.upscale_simple {
+        let free = has_bitmap && app.magnific_job.is_none() && app.ai_source_bitmap().is_some();
+        sub(ui, "menu.bitmaps.upscale_simple", |ui| {
+            for f in crate::upscale_simple::FACTORS {
+                let label = crate::i18n::trf("menu.bitmaps.upscale_times", &[("n", &f.to_string())]);
+                if ui.add_enabled(free, egui::Button::new(label)).clicked() {
+                    app.upscale_simple(f);
+                    ui.close();
+                }
+            }
+        });
     }
     // On this computer, no AI service needed.
     if item(ui, "menu.bitmaps.remove_background_local", "", has_bitmap) {
@@ -5946,6 +5999,14 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.text.font_sampler", "", true) {
         app.show_dockers = true;
         app.docker_tab = DockerTab::FontSampler;
+    }
+    // A colour behind the characters, and off again (#5619).
+    let lit = app.can_highlight();
+    if item(ui, "menu.text.highlight", "", lit) {
+        app.highlight_text();
+    }
+    if item(ui, "menu.text.remove_highlight", "", lit) {
+        app.remove_highlight();
     }
     sep(ui);
     // Vertical text, offered with a CJK interface language or for text
@@ -6373,9 +6434,10 @@ fn table_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.table.flow_pages", "", in_table) {
         app.table_flow_to_pages();
     }
+    let many = app.many_tables().is_some();
     sub(ui, "menu.table.templates", |ui| {
         for t in crate::table_templates::TEMPLATES {
-            if item(ui, t.key, "", in_table) {
+            if item(ui, t.key, "", in_table || many) {
                 app.table_apply_template(t);
             }
         }

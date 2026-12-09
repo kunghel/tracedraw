@@ -270,7 +270,11 @@ pub fn apply_effect(img: &RgbaImage, e: &BitmapEffect) -> RgbaImage {
                 spec: s,
                 values: &e.params,
             };
-            let out = (s.apply)(img, &p);
+            // What shows must not depend on the colour kept under fully
+            // transparent pixels: the effect sees the nearest colour that
+            // shows there.
+            let filled = util::shown_colour_under_clear(img);
+            let out = (s.apply)(filled.as_ref().unwrap_or(img), &p);
             if out.dimensions() == img.dimensions() {
                 out
             } else {
@@ -918,6 +922,84 @@ mod tests {
         })
     }
 
+    /// Local Equalization at its first settings turned a picture of even
+    /// colour near black, and darkened the even parts of a photo: what
+    /// its tiles clipped off their histograms was dropped whenever it
+    /// came to less than a pixel a level, which is always so for tiles
+    /// of 20 pixels. An even picture stays about as light as it was, and
+    /// a soft ramp keeps its light end.
+    #[test]
+    fn local_equalization_keeps_even_colour_as_light_as_it_was() {
+        let e = new_effect("local_equalization");
+        let mean = |i: &RgbaImage| {
+            i.pixels().map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>()
+                / (i.width() * i.height() * 3) as f64
+        };
+        for level in [40u8, 128, 220] {
+            let even: RgbaImage = ImageBuffer::from_pixel(120, 80, Rgba([level, level, level, 255]));
+            let out = apply_effect(&even, &e);
+            assert!(
+                (mean(&out) - level as f64).abs() < 12.0,
+                "level {level} came out {}",
+                mean(&out)
+            );
+        }
+        // A ramp with a little grain, as a photo's sky has.
+        let ramp: RgbaImage = ImageBuffer::from_fn(200, 120, |x, y| {
+            let g = (60 + x / 2 + (x * 7 + y * 13) % 5) as u8;
+            Rgba([g, g, g, 255])
+        });
+        let out = apply_effect(&ramp, &e);
+        assert!(mean(&out) > mean(&ramp) - 25.0, "{} from {}", mean(&out), mean(&ramp));
+        let light = out.get_pixel(195, 60)[0];
+        assert!(light > 120, "the light end came out {light}");
+    }
+
+    /// What an effect shows does not depend on the colour kept under
+    /// fully transparent pixels. A cut-out whose clear part held green
+    /// or black came out of 45 of the effects (Median, Emboss, Find
+    /// Edges, Halftone, Crystallize, Mosaic and others) with that colour
+    /// drawn into its edge as a fringe. Every effect gives the same
+    /// picture whatever the clear pixels hold.
+    #[test]
+    fn the_colour_under_clear_pixels_does_not_show_in_any_effect() {
+        let cut_out = |hidden: [u8; 3]| -> RgbaImage {
+            ImageBuffer::from_fn(64, 48, |x, y| {
+                let hole = (20..44).contains(&x) && (14..34).contains(&y);
+                if hole || x >= 56 {
+                    Rgba([hidden[0], hidden[1], hidden[2], 0])
+                } else {
+                    Rgba([(40 + x * 3) as u8, (60 + y * 4) as u8, (200 - x * 2) as u8, 255])
+                }
+            })
+        };
+        let (a, b) = (cut_out([0, 255, 0]), cut_out([255, 0, 255]));
+        for s in catalog() {
+            let e = new_effect(s.id);
+            let (oa, ob) = (apply_effect(&a, &e), apply_effect(&b, &e));
+            for (x, y, p) in oa.enumerate_pixels() {
+                let q = ob.get_pixel(x, y);
+                assert_eq!(p[3], q[3], "{}: alpha at {x},{y}", s.id);
+                if p[3] > 0 {
+                    assert_eq!(p, q, "{}: colour at {x},{y}", s.id);
+                }
+            }
+        }
+        // Nothing clear, or nothing showing: the picture goes as it is.
+        assert!(util::shown_colour_under_clear(&img()).is_none());
+        let clear: RgbaImage = ImageBuffer::from_pixel(8, 8, Rgba([9, 9, 9, 0]));
+        assert!(util::shown_colour_under_clear(&clear).is_none());
+        // The nearest colour that shows goes under each clear pixel.
+        let two: RgbaImage = ImageBuffer::from_fn(9, 1, |x, _| match x {
+            0 => Rgba([200, 0, 0, 255]),
+            8 => Rgba([0, 0, 200, 255]),
+            _ => Rgba([7, 7, 7, 0]),
+        });
+        let f = util::shown_colour_under_clear(&two).expect("filled");
+        assert_eq!(*f.get_pixel(2, 0), Rgba([200, 0, 0, 0]));
+        assert_eq!(*f.get_pixel(6, 0), Rgba([0, 0, 200, 0]));
+    }
+
     #[test]
     fn every_effect_runs_keeps_size_and_has_names() {
         let src = img();
@@ -1278,6 +1360,64 @@ mod tests {
             run(&gray, "target_balance", &every).get_pixel(0, 0).0,
             [128, 128, 128, 255]
         );
+    }
+
+    /// Found by running every effect with every setting changed: with
+    /// the samples left at black and white, the low and high targets of
+    /// Target Balance did nothing (the ends of the line won over them),
+    /// and the flips of Frame changed no frame.
+    #[test]
+    fn end_targets_and_frame_flips_do_something() {
+        let ramp: RgbaImage = ImageBuffer::from_fn(256, 1, |x, _| {
+            let v = x as u8;
+            Rgba([v, v, v, 255])
+        });
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("high_target", 0xC0C0C0 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(255, 0).0, [192, 192, 192, 255]);
+        assert_eq!(out.get_pixel(0, 0).0, [32, 32, 32, 255]);
+        // Samples away from the ends leave black and white where they are.
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("low_sample", 0x404040 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(out.get_pixel(64, 0).0, [32, 32, 32, 255]);
+        assert_eq!(out.get_pixel(255, 0).0, [255, 255, 255, 255]);
+
+        let flat: RgbaImage = ImageBuffer::from_pixel(60, 40, Rgba([10, 20, 30, 255]));
+        let (w, h) = flat.dimensions();
+        for style in [2.0, 4.0] {
+            let plain = run(&flat, "frame", &[("frame_style", style)]);
+            let across = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_horizontal", 1.0)],
+            );
+            let down = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_vertical", 1.0)],
+            );
+            assert!(plain != across && plain != down, "style {style}");
+            // The same frame, mirrored about the picture's middle.
+            for y in 1..h {
+                for x in 1..w {
+                    assert_eq!(across.get_pixel(x, y), plain.get_pixel(w - x, y));
+                    assert_eq!(down.get_pixel(x, y), plain.get_pixel(x, h - y));
+                }
+            }
+        }
     }
 
     #[test]

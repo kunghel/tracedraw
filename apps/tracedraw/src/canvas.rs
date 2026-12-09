@@ -762,9 +762,85 @@ fn draw_non_printing(
 /// The caret of text being edited: black on a white edge, so it shows on
 /// the white page and on dark fills alike (the interface's text colour
 /// is light in the dark themes, #632).
+///
+/// It blinks while it rests, as a caret does everywhere else, and shows
+/// steady while it moves: typing, the arrow keys and a click start the
+/// blink again with the caret shown (#5616).
 pub(crate) fn draw_text_caret(painter: &Painter, top: Pos2, bottom: Pos2) {
+    let ctx = painter.ctx();
+    let id = egui::Id::new("text_caret_blink");
+    let now = ctx.input(|i| i.time);
+    let mut blink = ctx.data(|d| d.get_temp::<CaretBlink>(id)).unwrap_or_default();
+    let (shown, wait) = blink.shown([top, bottom], now);
+    ctx.data_mut(|d| d.insert_temp(id, blink));
+    // The pictures the tests compare are taken at no set time.
+    if cfg!(test) {
+        return paint_text_caret(painter, top, bottom);
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    if shown {
+        paint_text_caret(painter, top, bottom);
+    }
+}
+
+fn paint_text_caret(painter: &Painter, top: Pos2, bottom: Pos2) {
     for stroke in TEXT_CARET {
         painter.line_segment([top, bottom], stroke);
+    }
+}
+
+/// How long the resting caret shows, and then hides, seconds.
+const CARET_BLINK: f64 = 0.53;
+
+/// Where the caret stood last frame and since when it rests there.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CaretBlink {
+    at: Option<[Pos2; 2]>,
+    since: f64,
+}
+
+impl CaretBlink {
+    /// The caret at `at` shows at the time `now`, and for how long that
+    /// answer holds, seconds. A caret that moved shows, and its blink
+    /// starts over.
+    pub(crate) fn shown(&mut self, at: [Pos2; 2], now: f64) -> (bool, f64) {
+        let same = self.at.is_some_and(|was| {
+            was[0].distance(at[0]) < 0.25 && was[1].distance(at[1]) < 0.25
+        });
+        if !same || now < self.since {
+            self.at = Some(at);
+            self.since = now;
+        }
+        let phase = (now - self.since) % (2.0 * CARET_BLINK);
+        if phase < CARET_BLINK {
+            (true, CARET_BLINK - phase)
+        } else {
+            (false, 2.0 * CARET_BLINK - phase)
+        }
+    }
+}
+
+#[cfg(test)]
+mod caret_blink_tests {
+    use super::*;
+
+    /// #5616: a resting caret blinks; one that moved shows at once.
+    #[test]
+    fn the_resting_caret_blinks_and_a_moved_one_shows() {
+        let a = [Pos2::new(10.0, 10.0), Pos2::new(10.0, 30.0)];
+        let b = [Pos2::new(18.0, 10.0), Pos2::new(18.0, 30.0)];
+        let mut blink = CaretBlink::default();
+        assert!(blink.shown(a, 5.0).0, "a caret just placed shows");
+        assert!(blink.shown(a, 5.4).0);
+        let (shown, wait) = blink.shown(a, 5.6);
+        assert!(!shown, "then it hides");
+        assert!((wait - 0.46).abs() < 1e-6, "until the next half second");
+        assert!(blink.shown(a, 5.0 + 2.0 * CARET_BLINK + 0.1).0, "and shows");
+        assert!(!blink.shown(a, 5.6 + 4.0 * CARET_BLINK).0);
+        // Typed a letter while hidden: the caret moved, so it shows.
+        let t = 5.6 + 4.0 * CARET_BLINK + 0.01;
+        assert!(blink.shown(b, t).0);
+        assert!(!blink.shown(b, t + 0.6).0);
     }
 }
 
@@ -989,12 +1065,15 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // A symbol edited in place: its other instances follow each change
     // (#5088).
     let symbol_live = app.symbol_in_place_doc();
+    // A warped text edited straight (Options > Text, #3010).
+    let straight_text = app.straight_text_doc();
     // Text being typed in place (#3904): the page beneath it stays at its
     // clean revision while the edited text shape draws as a small overlay.
     let text_bg = if without_picture.is_none()
         && without_copies.is_none()
         && one_ink.is_none()
         && symbol_live.is_none()
+        && straight_text.is_none()
         && preview.is_none()
         && app.node_drag_revision().is_none()
     {
@@ -1010,6 +1089,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         .or(without_copies.as_deref())
         .or(one_ink.as_deref())
         .or(symbol_live.as_deref())
+        .or(straight_text.as_deref())
         .unwrap_or(app.doc());
     // Nodes being dragged: the drawing as it was before the drag, its
     // picture already made, until the button is released (#1259).
@@ -1030,6 +1110,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         }
         ^ if symbol_live.is_some() {
             1u64 << 59
+        } else {
+            0
+        }
+        ^ if straight_text.is_some() {
+            1u64 << 58
         } else {
             0
         }
@@ -1103,6 +1188,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         let mut raster = app.raster.borrow_mut();
         raster.light_zoom = app.settings.light_zoom;
         raster.pan_reuse = app.settings.pan_reuse;
+        raster.pan_prefetch = app.settings.pan_prefetch;
         // The picture reaches a little past the canvas: the edge a short
         // pan uncovers is sharp at once, not the small backdrop (#4291).
         raster.margin = (CANVAS_MARGIN_POINTS * painter.ctx().pixels_per_point()).round() as u32;
@@ -2032,7 +2118,9 @@ fn draw_fountain_handles(app: &App, painter: &Painter) {
     // The outline of an elliptical or square fill, dashed.
     if matches!(
         f.kind,
-        tracedraw_core::FountainKind::Radial | tracedraw_core::FountainKind::Square
+        tracedraw_core::FountainKind::Radial
+            | tracedraw_core::FountainKind::Square
+            | tracedraw_core::FountainKind::Diamond
     ) {
         let (ev, kv) = (*e - *s, *k - *s);
         let at = |u: f64, v: f64| view.to_screen(*s + ev * u + kv * v);
@@ -2043,6 +2131,8 @@ fn draw_fountain_handles(app: &App, painter: &Painter) {
                     at(a.cos(), a.sin())
                 })
                 .collect()
+        } else if f.kind == tracedraw_core::FountainKind::Diamond {
+            vec![at(1.0, 0.0), at(0.0, 1.0), at(-1.0, 0.0), at(0.0, -1.0), at(1.0, 0.0)]
         } else {
             vec![
                 at(1.0, 1.0),

@@ -1738,6 +1738,13 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 vsep(ui);
                 crate::ui::table_bar::table_bar(app, ui, false);
             }
+            // Several tables selected (a calendar's months) with the
+            // option on: the table fields change them all (#5558).
+            Tool::Pick | Tool::FreeformPick if app.many_tables().is_some() => {
+                object_properties(app, ui);
+                vsep(ui);
+                crate::ui::table_bar::table_bar(app, ui, false);
+            }
             Tool::Pick | Tool::FreeformPick
                 if shapes
                     .iter()
@@ -2407,10 +2414,8 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
     crate::ui::propbar::outline_part(app, ui);
     if selected {
         let open = app.selected_rc().iter().any(|s| match &s.kind {
-            ShapeKind::Path { path, .. } => !path
-                .elements()
-                .iter()
-                .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)),
+            // Any open subpath: a combined curve may hold closed ones too.
+            ShapeKind::Path { path, .. } => !tracedraw_core::nodes::all_closed(path),
             _ => false,
         });
         if pic_button(ui, Pic::CloseCurve, &tr("toolbar.close_tip"), open, false).clicked() {
@@ -3258,7 +3263,7 @@ fn transparency_controls(app: &mut App, ui: &mut Ui, stacked: bool) {
         }
     });
     if let Some(f) = field {
-        app.transparency_default = set.clone();
+        app.remember_transparency(&set, has_selection);
         if has_selection {
             app.patch_transparency(&set, &[f]);
         }

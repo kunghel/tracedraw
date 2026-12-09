@@ -290,9 +290,24 @@ pub(crate) struct RunStyle {
     /// `outline` member of the `character` section, #4055); `Some(None)`
     /// is none (width 0), which leaves the object's outline on them.
     pub outline: Option<Option<tracedraw_core::Stroke>>,
-    /// Version 16+ style strings: underline and strikeout on or off.
-    pub underline: Option<bool>,
-    pub strikethrough: Option<bool>,
+    /// Version 16+ style strings: the underline and strikeout styles
+    /// (single or double, thin or thick, under every character or the
+    /// words only, #5579).
+    pub underline: Option<tracedraw_core::LineStyle>,
+    pub strikethrough: Option<tracedraw_core::LineStyle>,
+    /// Version 16+ style strings: superscript or subscript (`script` 1
+    /// and 2, #5579).
+    pub position: Option<tracedraw_core::TextPosition>,
+    /// Version 16+ style strings: the letters' case (`effect` 1 small
+    /// capitals, 2 all capitals, 0 as typed; #5578).
+    pub caps: Option<u8>,
+    /// Version 16+ style strings: the capitals OpenType features the
+    /// character section turns on (`smcp`, `c2sc`, `titl`... "1" on);
+    /// `Some` once one of them is named, also when none is on (#5578).
+    pub caps_features: Option<Vec<&'static str>>,
+    /// Version 16+ character records: the letter's range kerning, as a
+    /// fraction of the width of the space character (#5578).
+    pub range_kern: Option<f64>,
     /// Versions 7 to 15: a character's own placement, as (angle in
     /// degrees counter-clockwise, horizontal shift and vertical shift in
     /// percent of the font size, up positive).
@@ -500,6 +515,13 @@ impl RunStyle {
             outline: self.outline.clone().or_else(|| base.outline.clone()),
             underline: self.underline.or(base.underline),
             strikethrough: self.strikethrough.or(base.strikethrough),
+            position: self.position.or(base.position),
+            caps: self.caps.or(base.caps),
+            caps_features: self
+                .caps_features
+                .clone()
+                .or_else(|| base.caps_features.clone()),
+            range_kern: self.range_kern.or(base.range_kern),
             char_shift: self.char_shift.or(base.char_shift),
             // A style naming its own font sets it for every script; one
             // that only changes the size or the face keeps the base's
@@ -1911,12 +1933,15 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         }
         let mut overrides = Vec::with_capacity(nc);
         let mut wide = Vec::with_capacity(nc);
+        let mut kerns = Vec::with_capacity(nc);
         for _ in 0..nc {
             let flags = r.u16()?;
-            let idx = r.u8()? >> 1;
+            let third = r.u8()?;
+            let idx = third >> 1;
             r.skip(5);
             overrides.push(idx as usize);
             wide.push(flags & 1 != 0);
+            kerns.push(range_kern(flags, third));
         }
         let nbytes = r.u32()? as usize;
         let text = d.get(r.pos..r.pos.checked_add(nbytes)?)?;
@@ -1963,11 +1988,15 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         let mut i = 0usize;
         for ch in text.chars() {
             let idx = overrides.get(i).copied().unwrap_or(usize::MAX);
+            let kern = kerns.get(i).copied().unwrap_or(0.0);
             i += ch.len_utf16();
             let mut style = match records.get(idx) {
                 Some(s) => s.over(&default),
                 None => default.clone(),
             };
+            if kern != 0.0 {
+                style.range_kern = Some(kern);
+            }
             // Letters of a run in an East Asian language take the size
             // of the style's East Asian font, also the Latin letters and
             // digits among them: a version 22 file's Chinese captions hold
@@ -2013,6 +2042,34 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         ));
     }
     Some(out)
+}
+
+/// A version 16+ character record's range kerning, as a fraction of the
+/// width of the space character: a signed number of 17 bits, its low 16
+/// in the record's first word and its sign in bit 0 of its third byte
+/// (whose other bits number the letter's style record), with bit 0 of the
+/// word the wide-letter flag. 640 is the whole space: a version 27 file's
+/// lines kerned by -20 % and +30 % hold -128 and 192 (#5578; the widths
+/// of the lines in the reporter's screenshot agree with the width of the
+/// space, not the em).
+pub(crate) fn range_kern(word: u16, third: u8) -> f64 {
+    let raw = (u32::from(word) & 0xfffe) | (u32::from(third & 1) << 16);
+    let signed = if raw & 0x1_0000 != 0 {
+        raw as i64 - 0x2_0000
+    } else {
+        raw as i64
+    };
+    signed as f64 / 640.0
+}
+
+/// The 17 bits of a range kerning of `share` of the space (see
+/// [`range_kern`]), bit 0 clear: what a character record holds.
+pub(crate) fn range_kern_raw(share: f64) -> u32 {
+    if !share.is_finite() {
+        return 0;
+    }
+    let n = (share * 640.0 / 2.0).round().clamp(-32768.0, 32767.0) as i32 * 2;
+    (n as u32) & 0x1_fffe
 }
 
 /// How many line breaks a text's spans start with.
@@ -2263,6 +2320,39 @@ fn json_value(c: &[char], pos: &mut usize, depth: usize) -> Option<Json> {
     }
 }
 
+/// The underline or strikeout style a style string's number names (#5579:
+/// 1 single thin, 2 single thin on the words only, 5 double thin, 6
+/// double thin on the words only; 3 and 4, single thick and its words
+/// only, assumed from the order). Another number other than 0 is a
+/// single thin line.
+pub(crate) fn line_style(n: f64) -> tracedraw_core::LineStyle {
+    use tracedraw_core::LineStyle as L;
+    match n as i64 {
+        0 => L::None,
+        2 => L::SingleThinWord,
+        3 => L::SingleThick,
+        4 => L::SingleThickWord,
+        5 => L::DoubleThin,
+        6 => L::DoubleThinWord,
+        _ if n.is_finite() && n > 0.0 => L::SingleThin,
+        _ => L::None,
+    }
+}
+
+/// The style string's number for a line style ([`line_style`] read back).
+pub(crate) fn line_style_code(style: tracedraw_core::LineStyle) -> u8 {
+    use tracedraw_core::LineStyle as L;
+    match style {
+        L::None => 0,
+        L::SingleThin => 1,
+        L::SingleThinWord => 2,
+        L::SingleThick => 3,
+        L::SingleThickWord => 4,
+        L::DoubleThin => 5,
+        L::DoubleThinWord => 6,
+    }
+}
+
 /// Font size as stored in a style string: values above 1000 are taken as
 /// coordinate units, smaller ones as points (assumed).
 fn style_size_pt(n: f64) -> Option<f64> {
@@ -2271,6 +2361,13 @@ fn style_size_pt(n: f64) -> Option<f64> {
     }
     Some(if n > 1000.0 { n * PT_PER_UNIT } else { n })
 }
+
+/// The OpenType features of capitals a version 16+ style string's
+/// character section names by their tags, "1" on and "0" off (a version
+/// 27 file sets small capitals with `smcp`, small capitals from capitals
+/// with `c2sc` and titling capitals with `titl`, #5578; the others are
+/// assumed to follow the same pattern).
+pub(crate) const CAPS_FEATURES: [&str; 6] = ["smcp", "c2sc", "pcap", "c2pc", "unic", "titl"];
 
 /// Apply one (key, value) pair of a style string to `s`, matching keys
 /// loosely so both the JSON and the `key:value;` spellings work.
@@ -2284,11 +2381,39 @@ fn apply_style_key(s: &mut RunStyle, key: &str, value: &Json) {
     let value = number.as_ref().unwrap_or(value);
     if k == "underline" || k == "strikeout" || k == "strikethrough" {
         if let Some(n) = value.num() {
+            let style = line_style(n);
             if k == "underline" {
-                s.underline = Some(n != 0.0);
+                s.underline = Some(style);
             } else {
-                s.strikethrough = Some(n != 0.0);
+                s.strikethrough = Some(style);
             }
+        }
+        return;
+    }
+    if k == "effect" {
+        if let Some(n) = value.num() {
+            s.caps = Some(match n as i64 {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            });
+        }
+        return;
+    }
+    if let Some(tag) = CAPS_FEATURES.iter().find(|t| **t == k) {
+        let list = s.caps_features.get_or_insert_with(Vec::new);
+        if value.num().is_some_and(|n| n != 0.0) && !list.contains(tag) {
+            list.push(tag);
+        }
+        return;
+    }
+    if k == "script" {
+        if let Some(n) = value.num() {
+            s.position = Some(match n as i64 {
+                1 => tracedraw_core::TextPosition::Superscript,
+                2 => tracedraw_core::TextPosition::Subscript,
+                _ => tracedraw_core::TextPosition::Normal,
+            });
         }
         return;
     }
@@ -2623,6 +2748,24 @@ pub(crate) fn object_miter_limit(style: &str) -> Option<f64> {
                 *tracedraw_core::Stroke::MITER_LIMIT_RANGE.end(),
             )
         })
+}
+
+/// The place of an object's outline in its version 16+ style string:
+/// `outline.justification`, 0 centred on the path, 1 inside, 2 outside
+/// (#5502: three squares of a version 27 file, each with its setting
+/// named in its text; the outline record has no field for it). `None`
+/// when the string names none.
+pub(crate) fn object_outline_position(style: &str) -> Option<tracedraw_core::OutlinePosition> {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
+        return None;
+    };
+    let Json::Obj(outline) = &items.iter().find(|(k, _)| k == "outline")?.1 else {
+        return None;
+    };
+    let code = outline.iter().find(|(k, _)| k == "justification")?.1.num()?;
+    Some(outline_position(Some(code)))
 }
 
 /// The vertical place of a paragraph text frame's lines in a version 16+
@@ -3082,7 +3225,33 @@ fn inline_outline(outline: &Json) -> Option<Option<tracedraw_core::Stroke>> {
             *Stroke::MITER_LIMIT_RANGE.end(),
         );
     }
+    if let Some(Json::Str(spec)) = get("dashDotSpec") {
+        st.dash = dash_dot_spec(spec);
+    }
     Some(Some(st))
+}
+
+/// The dash pattern of a style string outline's `dashDotSpec` (#5608):
+/// the count of lengths, then the lengths in widths of the line ("2,1,1",
+/// the dotted line of the guides' style of a version 27 file); "0" or
+/// anything else that does not add up is a solid line.
+pub(crate) fn dash_dot_spec(spec: &str) -> Vec<f64> {
+    let nums: Vec<f64> = spec
+        .split(',')
+        .map(|t| t.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    match nums.split_first() {
+        Some((n, rest))
+            if *n >= 1.0
+                && *n as usize == rest.len()
+                && rest.iter().all(|d| d.is_finite() && *d >= 0.0)
+                && rest.iter().any(|d| *d > 0.0) =>
+        {
+            rest.to_vec()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The place of a character outline from its style string's
@@ -3790,9 +3959,59 @@ mod tests {
         // Italic, underline and strikeout written as "1" or "0".
         let s = latin(r#""italic":"1","underline":"1","strikeout":"0","overline":"1""#);
         assert_eq!(s.italic, Some(true));
-        assert_eq!(s.underline, Some(true));
-        assert_eq!(s.strikethrough, Some(false));
+        assert_eq!(s.underline, Some(tracedraw_core::LineStyle::SingleThin));
+        assert_eq!(s.strikethrough, Some(tracedraw_core::LineStyle::None));
         assert_eq!(s.outl_id, None);
+        // Line kinds and the character position (#5579).
+        use tracedraw_core::{LineStyle as L, TextPosition as P};
+        for (code, kind) in [
+            ("2", L::SingleThinWord),
+            ("5", L::DoubleThin),
+            ("6", L::DoubleThinWord),
+        ] {
+            let s = latin(&format!(r#""strikeout":"{code}","underline":"{code}""#));
+            assert_eq!((s.strikethrough, s.underline), (Some(kind), Some(kind)));
+            assert_eq!(line_style_code(kind).to_string(), code);
+        }
+        assert_eq!(latin(r#""script":"1""#).position, Some(P::Superscript));
+        assert_eq!(latin(r#""script":"2""#).position, Some(P::Subscript));
+        assert_eq!(latin(r#""script":"0""#).position, Some(P::Normal));
+        assert_eq!(latin(r#""size":"1""#).position, None);
+    }
+
+    /// #5578: a version 27 file's lines kerned by -20 % and +30 % of
+    /// the space, set in all capitals, small capitals, small capitals
+    /// from capitals and titling capitals.
+    #[test]
+    fn range_kerning_and_capitals_come_from_the_records_and_styles() {
+        // The first word and the third byte of the records.
+        assert!((range_kern(0xff80, 0x01) + 0.2).abs() < 1e-12);
+        assert!((range_kern(0xff80, 0x03) + 0.2).abs() < 1e-12);
+        assert!((range_kern(0x00c0, 0x02) - 0.3).abs() < 1e-12);
+        // The wide flag and the record number are no kerning.
+        assert_eq!(range_kern(0x0001, 0x04), 0.0);
+        for share in [-0.2, 0.3, 0.0, -1.0, 2.5] {
+            let raw = range_kern_raw(share);
+            assert_eq!(raw & 1, 0);
+            let back = range_kern(raw as u16, (raw >> 16) as u8);
+            assert!((back - share).abs() < 1.0 / 320.0, "{share} {back}");
+        }
+        let character = |inner: &str| {
+            parse_style_string(&format!(
+                r#"{{"character":{{{inner}"latin":{{"effect":"0","font":"Arial"}}}}}}"#
+            ))
+        };
+        let plain = character("");
+        assert_eq!((plain.caps, plain.caps_features.clone()), (Some(0), None));
+        let all = parse_style_string(r#"{"character":{"latin":{"effect":"2"}}}"#);
+        assert_eq!(all.caps, Some(2));
+        let small = character(r#""smcp":"1","titl":"0","#);
+        assert_eq!(small.caps_features, Some(vec!["smcp"]));
+        let from_caps = character(r#""c2sc":"1","#);
+        assert_eq!(from_caps.caps_features, Some(vec!["c2sc"]));
+        // A record naming none keeps the paragraph's.
+        let over = RunStyle::default().over(&small);
+        assert_eq!(over.caps_features, Some(vec!["smcp"]));
     }
 
     #[test]
@@ -4371,4 +4590,16 @@ mod tests {
             let _ = read_txsm(&b[..cut], 18, 0, &mut |_| {});
         }
     }
+    /// #5502: an object's outline place comes from `outline.justification`
+    /// of its style string; a string naming none gives none.
+    #[test]
+    fn an_objects_outline_place_is_in_its_style_string() {
+        use tracedraw_core::OutlinePosition;
+        let st = |j: &str| format!(r#"{{"fill":{{}},"outline":{{"behindFill":"1","justification":"{j}","width":"25000"}},"transparency":{{}}}}"#);
+        assert_eq!(object_outline_position(&st("1")), Some(OutlinePosition::Inside));
+        assert_eq!(object_outline_position(&st("2")), Some(OutlinePosition::Outside));
+        assert_eq!(object_outline_position(&st("0")), Some(OutlinePosition::Center));
+        assert_eq!(object_outline_position(r#"{"outline":{"width":"100"}}"#), None);
+    }
+
 }

@@ -46,7 +46,11 @@ lightness sliders and its colour button change it alone. The **Whole
 palette** sliders turn every colour's hue and move every saturation and
 lightness by the same amount, the base too, so the harmony stays; each
 drag counts from where it started and the sliders go back to 0 when the
-pointer is let go.
+pointer is let go. The change is worked out from the colours the drag
+began with, so a slider taken away and back within the drag gives exactly
+those colours again, and the current colour's sliders keep what they set,
+so its saturation or lightness taken to an end and back gives the same
+colour (#5710, `palette_gen::tests::adjustments_taken_back_give_the_colours_again`).
 
 ## Into the drawing
 
@@ -81,3 +85,16 @@ there replaces that palette. **Find** shows the palettes whose name, tags
 or collection hold the letters typed, in any case. Each saved palette
 shows as a strip: a click on it or **Load** shows it in the generator,
 **Apply** fills the selection with it, **Delete** takes it out.
+
+## Base code and values table
+
+- The field next to the base takes `#rrggbb`, `rrggbb`, `#rgb` or
+  `rgb(r, g, b)`; on leaving it the base changes and the palette is made
+  again. A code it cannot read shows a message and changes nothing.
+- **From Selection** takes the first selected object's fill colour (or its
+  outline colour when it has no fill).
+- **Values** shows each colour in the models picked (hex, RGB, RGB 0-1,
+  CMYK, HSL, HSB, Lab, LCh, OKLab, OKLCh, grey, print gamut "ok" or "!")
+  and **Copy Values** copies them as tab-separated rows with a title row.
+
+Test: `palette_gen::tests::details_table_and_base_from_code`.

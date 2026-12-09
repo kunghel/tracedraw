@@ -162,7 +162,9 @@ impl SaveAsState {
             .unwrap_or_else(|| {
                 let t = doc.title.trim();
                 if t.is_empty() {
-                    "Graphic1".to_string()
+                    // The new drawing's name in the interface's language
+                    // (#5519).
+                    crate::app::App::untitled_name()
                 } else {
                     t.to_string()
                 }
@@ -900,8 +902,7 @@ impl App {
                     std::borrow::Cow::Borrowed(&*carried)
                 };
                 files::write_with(&path, |w| {
-                    doc.write_tdraw_version(w, tdraw_version)
-                        .map_err(std::io::Error::other)
+                    crate::thumbnails::write_saved(&doc, w, tdraw_version)
                 })
                 .map_err(|e| e.to_string())
             }

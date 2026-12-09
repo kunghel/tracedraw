@@ -4,6 +4,8 @@ Both tools have two modes shown on the property bar: Select (sample)
 and Apply. A sample switches to Apply; the Select button or Esc goes
 back. Esc also drops the sample and returns to the Pick tool. The
 pointer is the pipette in Select mode and the paint bucket in Apply mode
+(with a hollow square where the Colour Eyedropper's click would colour
+the outline: Shift held, or on an outline with the option of #5464 on)
 (the pipette again while Shift is held with the attributes eyedropper,
 whose Shift+click samples; `ui::cursors` tests, #403).
 
@@ -77,10 +79,22 @@ no key held and no press of Select Color, for a pen or a touch screen
     outline colour (each keeps its own width and dash), one undo step;
     locked objects keep theirs. Apply mode follows as usual (#2551,
     `eyedropper::tests::a_sampled_colour_is_applied_to_the_selection`).
-- Apply mode, click on an object: a solid fill with the sampled colour
-  (`SetFill`); Ctrl+click samples again (Ctrl+Shift+click: the outline
-  first); Shift+click sets the outline colour instead, creating a
-  hairline outline when the object has none (`SetStroke`).
+- Apply mode, click inside an object: a solid fill with the sampled
+  colour (`SetFill`); Ctrl+click samples again (Ctrl+Shift+click: the
+  outline first).
+- Apply mode, Shift+click anywhere on the object, or (with Options >
+  Edit > "Color Eyedropper: a click on an outline colors the outline",
+  off at first) a plain click on an outline:
+  the outline colour is set instead (`PatchStroke`, the paint only, so
+  each outline keeps its width and dash, in a group too); Shift+click
+  creates a hairline outline when the object has none (#5464,
+  `eyedropper::tests::a_plain_click_on_an_outline_colours_the_outline`).
+  "On an outline" is the reach sampling reads it at: the outline's width,
+  or half the object click distance round a thin one; for an unfilled
+  object the larger of 1.5 click distances and the width plus one. In a
+  group the outline of the part under the pointer counts and every
+  outline of the group takes the colour; for a clip frame only the
+  frame's own outline counts.
 - The object to paint is the usual hit test, else the topmost unfilled
   closed object whose interior contains the point, so an empty
   rectangle can be filled by clicking inside it.
@@ -222,3 +236,16 @@ The Color Eyedropper also picks colours that no object gives (#3040):
   back gives nothing and says so on the status line
   (`screen_sample::tests::a_click_off_the_objects_samples_the_window`,
   `screen_sample::tests::the_pixel_under_the_point_is_read_at_the_screens_scale`).
+
+## The real colour of see-through objects (#5661)
+
+Options > Edit > "Color Eyedropper: pick the real color of see-through
+objects" (`eyedropper_through_transparency`, off at first). On, an
+object whose only reason to show another colour than its own is a
+transparency (one plain fill, or a picture; no gradient, no other
+effect) gives its own colour: the picture traced from at half
+transparency gives the colour of its pixel, a see-through shape its
+fill, in the fill's own model. Off, both read as shown, mixed with what
+lies beneath, as before. Gradients, merge modes with effects, drop
+shadows and the see-through parts inside a picture still read as shown
+(`eyedropper::tests::see_through_objects_give_their_own_colour_when_asked`).
