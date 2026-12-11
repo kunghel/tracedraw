@@ -1060,7 +1060,9 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.text.encode" => Pic::Encode,
         "menu.bitmaps.convert_to_bitmap" => Pic::ConvertToBitmap,
         "menu.bitmaps.straighten_image" => Pic::StraightenImage,
-        "menu.bitmaps.edit_bitmap" | "menu.bitmaps.edit_bitmap_with" => Pic::EditBitmap,
+        "menu.bitmaps.edit_bitmap" | "menu.bitmaps.edit_bitmap_with" | "menu.tools.image_editor" => {
+            Pic::EditBitmap
+        }
         "menu.bitmaps.crop_bitmap" => Pic::CropBitmap,
         "menu.bitmaps.crop_to_frame" => Pic::CropBitmap,
         "menu.bitmaps.resample" => Pic::Resample,
@@ -6549,6 +6551,13 @@ fn tools_menu(app: &mut App, ui: &mut Ui) {
     if crate::ui::tracecut::shown(app) && item(ui, "menu.tools.tracecut", "", true) {
         app.open_tracecut();
     }
+    // The image editor on the selected picture (as a double click on it).
+    let picture = app.selected_bitmap();
+    if item(ui, "menu.tools.image_editor", "", picture.is_some()) {
+        if let Some(id) = picture {
+            app.edit_bitmap_inside(id);
+        }
+    }
     if item(ui, "menu.tools.border_and_grommet", "", true) {
         app.dialog = Dialog::BorderGrommet(Default::default());
     }
@@ -6769,6 +6778,14 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
     });
     sep(ui);
     sub(ui, "menu.window.dockers", |ui| panels_menu(app, ui));
+    // The Objects panel folded to the selection's layers, or to its
+    // layers alone, with keys of one's own (#5800).
+    if item(ui, "menu.window.collapse_layer", "", !app.selection.is_empty()) {
+        app.collapse_selection_layers();
+    }
+    if check(ui, "menu.window.layers_only", "", app.settings.objects_layers_only) {
+        app.settings.objects_layers_only = !app.settings.objects_layers_only;
+    }
     if check(ui, "menu.effects.picker", "", app.effect_picker.open) {
         app.effect_picker.open = !app.effect_picker.open;
     }

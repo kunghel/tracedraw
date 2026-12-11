@@ -126,7 +126,7 @@ show. Values are little-endian; lengths in thousandths of an inch.
 | Style string `character` sections (`latin`, `farEast`, `RTL`): `font_axes` next to `font` holds the axes of a variable font, such as `<10>2003265652<29>2003265652 0 400 200 700 400 ` (2003265652 is the tag `wght` as a number; the numbers after it are taken to be the value and the axis's range, not checked) | partly understood (2026-11-25, #1238: the style strings of a version 27 drawing and the reporter's screenshot of the missing fonts box listing that text as a font) | Not read, and never taken for the font's name. |
 | Object style string `transparency` whose `fill` `type` is 0, in an object without argument 8000: a transparency that was taken off. The section keeps the amounts it had (`uniformTransparency` 1 on objects that are solid in the picture) | confirmed (2026-11-25, #1238: two version 27 drawings with their author's pictures; in both every object whose section has type 0 lacks argument 8000 and every object with type 1 or more has it; read as transparencies the lamps and the grille of the car and one of the meshes of the other drawing were see-through or gone) | Such a section is not read: the object is solid and merged as Normal. |
 | Version 16+ transparency record on its own: argument 8000 holds the 117-byte record of the rows above, with the transparency's type (u16) at byte 37 of the body (0 uniform, 9 a bitmap pattern, 10 a vector pattern), the start and end amounts in percent (f64) at 61 and 69 and the fill id at 105 (u32 1 at 29, -1 at 33 and 2 at 81 in both records seen). For a pattern the style string's `transparency` fill has the same `type`, a `fillName` naming the pattern's file under `styles/` (`<id>.2.colorbitmap`, `<name>.tmp.1.vector`), the tiling (`tilingWidth` and `tilingHeight` 1000000, offsets 0, `tilingFlagsScaleToObject` 0) and the pattern's box (`vectorBoundingBox`), and no amounts; the fill id names the pattern's `fild` (a bitmap pattern, or a vector pattern whose `vpat` is that `styles/` file) | confirmed (files: the two version 18 files of #2960, 2026-11-16, an ellipse with a bitmap pattern transparency and one with a vector pattern transparency, each record with start 100 and end 0; read as a mask whose greys run the transparency from the end amount for black to the start amount for white, at the pattern's own tile size from the bottom-left corner of the object's box, our render matches each file's page preview: the bitmap's bricks pale (185, 184, 205 in the preview against 190, 190, 218) with their joints where the preview has them, and the vector pattern's circles where it shows them; opened before as solid) | Read from version 16 when the style string does not give the transparency itself: no transparency section (an empty one is no transparency, #1706), a pattern type, or a fountain that is no fountain of greys. Type 0: `opacity = 1 - start / 100`. Otherwise the fill id's fountain becomes the mask as in versions 13 and 15, and a pattern (two-colour, bitmap or vector) a mask of its colours turned into greys: the opacity `1 - (end + (start - end) x lightness) / 100`. The pattern's tiles follow the object (transform with object), from the bottom-left corner of its own untransformed box: confirmed by the version 15 file of #5481 (2026-12-07: a rectangle 54.85 x 54.29 mm in its own units, scaled to 64 % on the page, with a bitmap pattern transparency whose tile is 54.85 x 54.29 mm; the file's picture shows one tile over the whole rectangle; at the tile's size on the page its edge ran through the rectangle). The two-colour, uniform and fountain records of version 18 are assumed to follow the same layout (the reporter's other test objects were not in the files sent). Not written: saved as `.cdr`, a pattern transparency goes out opaque. |
-| Writing a graded transparency (version 16+): the same `transparency` section (mode 0; the fill with its kind, angle, centre offsets, scales, the two greys with alphas 255; `appliesTo`; start 0 and end 1) and no uniform amount beside it, in the style string or the opacity argument. From 2026-12-08 (#5399) the fill carries every member the version 22 file of #1544 gives it (`numSteps` 256, `rateValue` 50, screen, skew), and argument 8000's record holds the box on the page as the object's `bbox` (the object's page box grown to the run's ends; that file's box holds its object's), 0 at bytes 9 and 57 and the grey fill's number at 33 as at 105 (5 and 4, both fountain fills, in that file); a uniform record has no box (zeros, the version 24 file of #1706). Written before in the object's own space, the box lay away from a moved or scaled object, and the program that reads the files showed the run's handles but drew the object opaque (the reporter's version 27 file). Before version 16, the mean opacity of the greys | read back by TraceDraw (2026-10-17: the four graded transparencies of a public tutorial file survive a save in version 20); not yet checked in the program that wrote the samples | Real files with graded transparency carry no opacity argument either. |
+| Writing a graded transparency (version 16+): the same `transparency` section (mode 0; the fill with its kind, angle, centre offsets, scales, the two greys with alphas 255; `appliesTo`; start 0 and end 1) and no uniform amount beside it, in the style string or the opacity argument. From 2026-12-08 (#5399) the fill carries every member the version 22 file of #1544 gives it (`numSteps` 256, `rateValue` 50, screen, skew), and argument 8000's record held the box on the page as the object's `bbox`, 0 at bytes 9 and 57 and the grey fill's number at 33 as at 105. From 2026-12-11 (#5852) the record holds no box (zeros), the object's own fill id at byte 33, the grey fill's at 105 and -1 at 57, as the version 23 file of #5852 holds them (a rectangle of fill 1 with a linear transparency whose greys are fill 2: 1 at 33, 2 at 105; the version 22 file of #1544 held 5 at 33 and 4 at 105, read then as both the grey fill, its object's fill being 5); the reporter of #5852 found the transparency still not saved right with the grey fill at 33; a uniform record has no box (zeros, the version 24 file of #1706). Written before in the object's own space, the box lay away from a moved or scaled object, and the program that reads the files showed the run's handles but drew the object opaque (the reporter's version 27 file). Before version 16, the mean opacity of the greys | read back by TraceDraw (2026-10-17: the four graded transparencies of a public tutorial file survive a save in version 20); not yet checked in the program that wrote the samples | Real files with graded transparency carry no opacity argument either. |
 | Version 16+ pages and layers keep their `loda` in a `lgob` list | confirmed (files: versions 17 to 21) | A page's own size (argument 19130) and layer names come from it: a second page of 60 x 40 mm in a 50 x 50 mm document. |
 | `color/docPalette.xml`: the document palette, `<palette name="Document Palette"><colors><page>` then one `<color cs="CMYK" name="Green" tints="1,0,1,0"/>` per colour, tints as fractions in the colour space's order | confirmed (file: banner, version 21) | Read into the document palette (CMYK, RGB, grey). Open Palette reads `.xml` palette files with the same reader (#882; no such file inspected yet). `color/color.xml` names the RGB, CMYK and grayscale profiles, the colour model and the rendering intent. |
 | `mcfg` page size: two coords (width, height) after 12 unknown bytes (version 13+), 4 (9 to 12), 28 (version 6), 0 (7, 8, and 4 to 5); before 4: 2 unknown bytes then two corners | confirmed (public spec) | We lacked the version 6 offset and the pre-4 layout. |
@@ -159,7 +159,7 @@ show. Values are little-endian; lengths in thousandths of an inch.
 | Offsets table has argument count + 1 entries; the extra one ends the last argument | confirmed (public spec) | Used to bound each argument. |
 | Types table is stored in reverse order: offsets[0] pairs with types[count - 1] | confirmed (public spec) | We used to pair them in the same order. |
 | Argument types: 10 outline id, 20 fill id, 30 coordinates, 100 transform (pre-4), 200 style id, 1000 name, 2000 palette, 8000 opacity, 8005 container, 11000 polygon, 12010 gradient, 12030 rotate, 19130 page size, 40050 layer GUID | confirmed (public spec) | We read 10, 20, 30, 200, 1000, 8000, 11000, 19130. |
-| Argument 12010 (versions before 16; seen in version 15, #5587): 24 bytes, a u32 (21 and 190 seen), a u16 1, a u16 that differs between objects (not understood), then two points (i32 pairs, the object's own space, before its `trfd` matrices): where the object's linear fountain fill shows its first colour and where its last. The `fild` edge pad and angle agree with the points (the run's length as a share of the box's reach along the angle, rounded to a percent) but do not say where the run lies; it need not be centred | confirmed (sample: the reporter's logo of #5587, a run of 8.3 mm lying 10.6 mm below the middle of its box, as his screenshots of the saving program show) | Read for linear fills when the points' angle agrees with the fill's within half a degree and the object has no envelope or other live effect: the points become the fill's nodes and the edge pad is dropped. A mirrored object (its matrix turns it over) holds the points as before the mirror and the angle with its sign turned, so the angle is compared with its sign turned back (#5723: a bar mirrored left to right, angle -90, points running up; its unmirrored twin holds the same points and the angle as it is). An object turned and slanted or stretched holds the angle of the run as it lies on the page less the object's turn (the angle of its matrix's x axis), which differs from the points' angle in its own space; either agreeing places the run (#5807: rays slanted and stretched, points 4.5 to 4.7 degrees off the angle in their own space, within 0.01 degree of it measured on the page less the turn). Not written. |
+| Argument 12010 (versions before 16; seen in version 15, #5587): 24 bytes, a u32 (21 and 190 seen), a u16 1, a u16 that differs between objects (not understood), then two points (i32 pairs, the object's own space, before its `trfd` matrices): where the object's linear fountain fill shows its first colour and where its last. The `fild` edge pad and angle agree with the points (the run's length as a share of the box's reach along the angle, rounded to a percent) but do not say where the run lies; it need not be centred | confirmed (sample: the reporter's logo of #5587, a run of 8.3 mm lying 10.6 mm below the middle of its box, as his screenshots of the saving program show) | Read for linear fills when the points' angle agrees with the fill's within half a degree and the object has no envelope or other live effect: the points become the fill's nodes and the edge pad is dropped. A mirrored object (its matrix turns it over) holds the points as before the mirror and the angle with its sign turned, so the angle is compared with its sign turned back (#5723: a bar mirrored left to right, angle -90, points running up; its unmirrored twin holds the same points and the angle as it is). An object turned and slanted or stretched holds the angle of the run as it lies on the page less the object's turn (the angle of its matrix's x axis), which differs from the points' angle in its own space; either agreeing places the run (#5807: rays slanted and stretched, points 4.5 to 4.7 degrees off the angle in their own space, within 0.01 degree of it measured on the page less the turn). Points whose run lies away from the object (its middle more than half the box's size outside the box) are left alone, the fill record placing the fill (#5942: letters whose outline lies about 50 mm from their own origin hold points beside that origin, angle agreeing; the saving program shows their colours where the fill record's angle, edge pad and middle put them). Not written. |
 | Argument 19170 (12 bytes: 1, 1, 0) on every rectangle, ellipse, curve, polygon, artistic text and picture of files of versions 9 to 15 (a few curves and the paragraph texts of one file lack it; the connector lines of a version 15 file hold 1, 5000, 0); files of version 16 and later have none | confirmed (files of versions 9 to 15: the samples of #187, a version 11 drawing, version 13 drawings of #597 and #67, version 14 and 15 drawings of #955, #116 and #67, counted with a script, 2026-10-29) | Not read; its meaning is not known. Written as 1, 1, 0 on every object of versions 9 to 15 since 2026-10-29: files without it showed their shapes without fills in a user's test (#1139; whether this argument is the cause is not confirmed). |
 | Fill id and outline id are u32 references into the `fild`/`outl` tables (version 4+); before 4 the styles are inline | confirmed (public spec) | Inline pre-4 styles are not read. |
 | Opacity argument: 10 unknown bytes (14 from version 13), then u16 in thousandths | confirmed (public spec) | Applied to `Shape.opacity`. |
@@ -651,3 +651,69 @@ Native saves preserve the source and settings. CDR output uses a prepared
 bitmap appearance plus TraceDraw's private source member from version 14,
 not the source application's native filter records. See
 [`behavior/cdr-bitmap-effects.md`](behavior/cdr-bitmap-effects.md).
+
+## Version 27 extrusions, side perspective shadows and retyped enveloped text
+
+Found in one file, the reporter's version 27 drawing of #5999
+(2026-12-11, not committed), read with TraceDraw's own inspector; its
+preview picture and the `bbox` records of its objects were compared with
+TraceDraw's render. These refine the rows on version 16+ `trfd` entries,
+version 16+ envelopes and version 23 and 24 drop shadows above.
+
+**Extrusion (`trfd` entry of type 4).** 307 bytes after the tag and
+length. After the type: 6 zero bytes, then a record marked u32 1300
+with its length less 8 (291). From the record's start: three rows of
+five i32 at 8, 28 and 48 with 1.0 in 16.16 fixed point on the diagonal
+(taken to be a turn in space; not read); the vanishing point at 68 (two
+i32, from the page centre, y upwards, in the space the matrices before
+the entry make); 5080000 at 76 (not read); a u16 at 80 (80 in the file);
+7 bytes (4, 100, 4, 100, 4, 100, 100; not read); then sized colours
+(byte 1, u32 12, a 12-byte colour, byte 7, u32 16 and 16 bytes): the
+first at 89 (C, M, Y and K all 255), two more (10 % and 100 % black), a
+second record marked 1300 of 61 bytes holding 25400 (2.54 mm) and
+45000000 (45 degrees), and a fourth colour (10 % black). The object's
+linked group (`lnkg` of object type 8 with only an argument 100, linked
+to the object with type 0x30 in `lnkt`) holds no faces. Status: assumed
+(one file). Read as TraceDraw's live extrusion of the object, small and
+going back, the vanishing point carried through the matrices after the
+entry and kept on the object; the far face lies `(100 - u16 at 80) /
+100` of the way to the point (a fifth here: the linked group's `bbox`
+reaches 3.4 mm below the text's, a fifth of the 17 mm to the point); the
+faces take the first colour (black on screen, as the preview shows
+them; whether it is a solid colour or the colours make a shade is not
+known). Not read: the turn in space, the lights, the colouring mode, the
+bevel (the second record, taken to be its depth and angle). Not written.
+
+**Perspective shadows from the left or right edge.** In a drop shadow
+record of kind 4 after its object, the u32 at 36 is the edge the shadow
+hangs from: 3 the left one, 4 the right one (a row of digits holds 4,
+183.899643 degrees and -0.98655; an enveloped, extruded text 3,
+356.789844 degrees and 0.95982). Each shadow's linked group keeps in its
+own `trfd` the matrix that takes the object's outline to the shadow, and
+that matrix holds the right, or left, edge of the object's `bbox` in
+place and moves only the far side. For these the turn is the direction
+the far side moves in, counter-clockwise from the x axis, and the reach
+how far it moves along the x axis for the object's width, signed. Read
+as TraceDraw's perspective shadow from that edge, direction the turn,
+length the reach over the cosine of the turn, they give the group's
+matrix to a ten-thousandth: the digits' shadow is an upright copy
+slanting down to the left from the right edge, as the preview shows it,
+not the mirrored copy under the text it was read as before. Status:
+confirmed in layout (two records). The 1 of the file of #5506 stays read
+as the bottom edge; 2 is not seen.
+
+**Enveloped text typed over.** The text "TRACE" holds an envelope whose
+box is the box of the six letters "REGARA" it was copied from, laid at
+its own origin (same height and left side bearing offset, 421 mm wide
+against the 336 mm of "TRACE"). The preview and the text's `bbox` show
+"TRACE" over the left four fifths of the frame: the box is the box of
+the letters when the envelope was put on, kept when the text is typed
+over. When the entry's box is not the box of the letters, within a tenth
+of its size, TraceDraw's live envelope maps the entry's box (its
+`reference`), the letters where they stand in it; the result lies
+within 2 mm of the text's `bbox`.
+
+**Clip frames with a bent frame.** The same text is a clip frame (its
+contents a text and an ellipse): the contents are cut to the frame as
+the envelope bends it, and the frame casts its shadow and the extrusion
+as bent.

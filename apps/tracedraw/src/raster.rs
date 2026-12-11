@@ -22,7 +22,7 @@ use tracedraw_core::{geometry::Affine, Document, PageId, ShapeId};
 use tracedraw_render::{render_page, Preview, RenderOptions, ViewTransform};
 #[cfg(not(target_arch = "wasm32"))]
 use tracedraw_render::{
-    render_page_cancellable, render_page_on_one_thread_cancellable, render_page_progressive_prepared,
+    render_page_cancellable, render_page_on_one_thread_cancellable, render_page_progressive_visited,
 };
 
 /// How long the view must rest, seconds, before a moved view is
@@ -388,16 +388,25 @@ struct Level {
     texture: TextureHandle,
     page_rect: tracedraw_core::geometry::Rect,
     bytes: usize,
+    /// Drawn at full quality (#4902): the options of the quick pictures
+    /// do not change its pixels (#5913).
+    fine: bool,
 }
 
 impl Level {
-    fn new(key: Key, texture: TextureHandle, page_rect: tracedraw_core::geometry::Rect) -> Self {
+    fn new(
+        key: Key,
+        texture: TextureHandle,
+        page_rect: tracedraw_core::geometry::Rect,
+        fine: bool,
+    ) -> Self {
         let bytes = Self::texture_bytes(&texture);
         Self {
             key,
             texture,
             page_rect,
             bytes,
+            fine,
         }
     }
 
@@ -411,11 +420,20 @@ impl Level {
 #[cfg(not(target_arch = "wasm32"))]
 const DRAG_PART_SECONDS: f64 = 0.008;
 
+/// The most one kept zoom may take while the system is short of memory:
+/// a 3840 x 2160 window's picture (33 177 600 RGBA bytes) and a little.
+/// Dropping every kept zoom then made a return to the zoom just left
+/// render and upload it all again, which needs more memory than keeping
+/// it (#6015).
+const CRITICAL_LEVEL_BYTES: usize = 36 << 20;
+
 /// Estimated RGBA bytes of retained zooms, not a reading of free video
 /// memory. Keep a separate hard texture cap even with plenty of RAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LevelCapacity {
-    Empty,
+    /// The system is short of memory: only the zoom shown last is kept,
+    /// and only when it is no larger than a 4K window's picture (#6015).
+    Critical,
     Reduced,
     #[default]
     Standard,
@@ -425,7 +443,7 @@ enum LevelCapacity {
 impl LevelCapacity {
     fn limits(self) -> (usize, usize) {
         match self {
-            Self::Empty => (0, 0),
+            Self::Critical => (1, CRITICAL_LEVEL_BYTES),
             Self::Reduced => (3, 48 << 20),
             Self::Standard => (6, 96 << 20),
             Self::Expanded => (12, 192 << 20),
@@ -445,10 +463,10 @@ impl LevelBudget {
     /// Increase it only after consecutive samples agree. Unknown memory
     /// never grants extra retention or reverses a recent reduction.
     fn sample(&mut self, headroom: Option<usize>, expand: bool) -> bool {
-        use LevelCapacity::{Empty, Expanded, Reduced, Standard};
+        use LevelCapacity::{Critical, Expanded, Reduced, Standard};
         let next = match headroom {
             None => self.capacity.min(Standard),
-            Some(bytes) if bytes < 256 << 20 => Empty,
+            Some(bytes) if bytes < 256 << 20 => Critical,
             Some(bytes) if bytes < 512 << 20 => self.capacity.min(Reduced),
             Some(bytes) if bytes < 1 << 30 => self.capacity.min(Standard),
             Some(bytes) if expand && (bytes >= 2 << 30 || self.capacity == Expanded) => Expanded,
@@ -1310,9 +1328,11 @@ impl Raster {
             (w as f64 - vt.origin_x) / vt.zoom,
             vt.origin_y / vt.zoom,
         );
+        // The texture upload and the pan cache share the pixels: a deep
+        // copy was a second full picture, 33 MB at 4K (#5915).
         let image = std::sync::Arc::new(image);
         let texture = self.texture.as_mut()?;
-        texture.set(image.as_ref().clone(), TextureOptions::LINEAR);
+        texture.set(image.clone(), TextureOptions::LINEAR);
         let id = texture.id();
         self.pan_pixels = Some((key.clone(), image));
         #[cfg(test)]
@@ -1917,6 +1937,39 @@ impl Raster {
                 if let Err(error) = start_worker("tracedraw-canvas-release", move || drop(d)) {
                     log::debug!("Cannot start a canvas release worker: {error}");
                 }
+            }
+        }
+    }
+
+    /// An option of the quick pictures alone changed (sharpened reduced
+    /// pictures, tiny text as strips, quick curves): the pictures drawn
+    /// at full quality do not depend on it and are kept, the shown one
+    /// and those of the zooms the view showed, so coming back to one of
+    /// them shows it at once; quick pictures and a quick render under
+    /// way are of what no longer holds and go (#5913).
+    pub fn draft_options_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.draft_fills = None;
+            if self.job.as_ref().is_some_and(|j| !j.fine) {
+                if let Some(job) = self.job.take() {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.backdrop = None;
+            self.backdrop_job = None;
+            self.pan_ahead = None;
+        }
+        self.levels.retain(|l| l.fine);
+        if !self.shown_fine {
+            self.key = None;
+            self.settle = None;
+            self.zoom_step = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.rested = None;
+                self.pan_pixels = None;
+                self.shown_doc = None;
             }
         }
     }
@@ -2566,9 +2619,23 @@ impl Raster {
                                 band_wake.request_repaint();
                             }
                         };
-                        let pm = render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
+                        // The picture is put together here from the bands,
+                        // not also in a whole picture of the render's own
+                        // (#5916).
+                        let drawn = render_page_progressive_visited(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
                         let whole = whole.into_inner().ok().and_then(Converted::finished);
-                        pm.and_then(|pm| whole.or_else(|| try_to_image(&pm, lut)))
+                        match drawn {
+                            Some(tracedraw_render::Progressive::Whole(pm)) => {
+                                whole.or_else(|| try_to_image(&pm, lut))
+                            }
+                            // A band that could not be converted (too
+                            // little memory): the picture drawn whole.
+                            Some(tracedraw_render::Progressive::Bands) => whole.or_else(|| {
+                                render_page_cancellable(&doc, page, &opts, &gives_up)
+                                    .and_then(|pm| try_to_image(&pm, lut))
+                            }),
+                            None => None,
+                        }
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up)
                         .and_then(|pm| try_to_image(&pm, lut.as_deref())),
@@ -2987,7 +3054,7 @@ impl Raster {
         {
             self.awaiting_page = false;
         }
-        self.shown_fine = false;
+        let was_fine = std::mem::take(&mut self.shown_fine);
         let keep = cfg!(not(target_arch = "wasm32"))
             && !self.follows_zoom
             && page_rect.is_some()
@@ -2998,10 +3065,12 @@ impl Raster {
         if keep || !self.levels.is_empty() {
             self.refresh_level_budget();
         }
+        // Shared with the texture upload below rather than copied (#5915).
+        let image = std::sync::Arc::new(image);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pan_pixels = (self.pan_reuse && page_rect.is_some() && !self.follows_zoom)
-                .then(|| (key.clone(), std::sync::Arc::new(image.clone())));
+                .then(|| (key.clone(), image.clone()));
         }
         let (_, budget) = self.level_budget.capacity.limits();
         if keep
@@ -3011,7 +3080,7 @@ impl Raster {
             if let (Some(k), Some(old), Some(r)) =
                 (self.key.take(), self.texture.take(), self.page_rect)
             {
-                self.levels.push(Level::new(k, old, r));
+                self.levels.push(Level::new(k, old, r, was_fine));
             }
             self.texture = Some(ctx.load_texture("page", image, filter));
         } else if let Some(t) = &mut self.texture {
@@ -3066,14 +3135,14 @@ impl Raster {
             if k.same_but_view(key, true) {
                 let (_, budget) = self.level_budget.capacity.limits();
                 if budget != 0 && Level::texture_bytes(&t) <= budget {
-                    self.levels.push(Level::new(k, t, r));
+                    self.levels.push(Level::new(k, t, r, self.shown_fine));
                 }
             }
         }
         self.texture = Some(level.texture);
         self.page_rect = Some(level.page_rect);
         self.key = Some(key.clone());
-        self.shown_fine = false;
+        self.shown_fine = level.fine;
         self.trim_levels();
         true
     }
@@ -3359,7 +3428,7 @@ mod tests {
         assert!(budget.sample(Some(400 << 20), true));
         assert_eq!(budget.capacity.limits(), (3, 48 << 20));
         assert!(budget.sample(Some(100 << 20), true));
-        assert_eq!(budget.capacity.limits(), (0, 0));
+        assert_eq!(budget.capacity.limits(), (1, CRITICAL_LEVEL_BYTES));
         assert!(!budget.sample(plenty, true));
         assert!(!budget.sample(None, true));
         assert!(!budget.sample(plenty, true));
@@ -3416,10 +3485,49 @@ mod tests {
         let zooms: Vec<_> = raster.levels.iter().map(|level| level.key.zoom).collect();
         assert_eq!(zooms, [4.0, 5.0, 6.0]);
 
+        // Short of memory: the zoom shown last stays (#6015).
         assert!(raster.level_budget.sample(Some(100 << 20), true));
         raster.trim_levels();
-        assert!(raster.levels.is_empty());
+        let zooms: Vec<_> = raster.levels.iter().map(|level| level.key.zoom).collect();
+        assert_eq!(zooms, [6.0]);
         assert_eq!(raster.texture.as_ref().map(TextureHandle::id), current);
+    }
+
+    /// #6015: short of memory, the zoom just left is still kept, so going
+    /// back to it shows its picture again with nothing drawn or uploaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn short_of_memory_the_zoom_just_left_comes_back_at_once() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(10.0, 10.0));
+        let key = |zoom: f32, side: usize| Key {
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom,
+            offset: egui::Vec2::ZERO,
+            size: (side as u32, side as u32),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 16.0);
+        let back_and_forth = |side: usize| {
+            let mut raster = Raster::default();
+            raster.level_budget.sample(Some(100 << 20), true);
+            assert_eq!(raster.level_budget.capacity, LevelCapacity::Critical);
+            let picture = || ColorImage::filled([side, side], egui::Color32::WHITE);
+            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(1.0, side), Some(area));
+            let a = raster.texture.as_ref().map(TextureHandle::id);
+            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(2.0, side), Some(area));
+            let back = raster.back_to_level(&key(1.0, side));
+            (back, back && raster.texture.as_ref().map(TextureHandle::id) == a, raster.levels.len())
+        };
+        assert_eq!(back_and_forth(64), (true, true, 1), "kept, and the zoom left kept in turn");
+        assert_eq!(back_and_forth(2048), (true, true, 1), "a 16 MB picture too");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5005,6 +5113,92 @@ mod tests {
         assert_eq!(raster.levels.len(), 1, "the zoomed-out picture kept in turn");
         raster.invalidate();
         assert!(raster.levels.is_empty());
+    }
+
+    /// #5913: an option of the quick pictures alone (sharpened reduced
+    /// pictures, tiny text as strips, quick curves) keeps the pictures
+    /// drawn at full quality, the shown one and the kept zoom's: coming
+    /// back to that zoom shows it at once, still full quality, and the
+    /// shown one is not drawn again; a quick picture is drawn anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_quick_picture_option_keeps_the_full_quality_pictures() {
+        static TURNS: Turns = Turns::new();
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 200.0));
+        let mut doc = Document::new("t", Size::new(100.0, 50.0));
+        let layer = doc.pages[0].layers[0].id;
+        let mut s = tracedraw_core::Shape::new(
+            ShapeId(1),
+            tracedraw_core::document::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 100.0, 50.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let mut f = tracedraw_core::Fountain::default();
+        f.kind = tracedraw_core::FountainKind::Conical;
+        s.fill = tracedraw_core::Fill::Fountain(f);
+        doc.layer_mut(layer).expect("layer").shapes.push(s);
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        let mut t = 0.0;
+        let mut fine = |raster: &mut Raster, view: &View, zoom: f32, t: &mut f64| {
+            for _ in 0..2000 {
+                *t += 0.05;
+                pass(&ctx, raster, &doc, view, rect, *t);
+                if raster.picture_zoom() == Some(zoom) && raster.job.is_none() && raster.shown_fine {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("no full-quality picture at zoom {zoom}");
+        };
+        let first = view.zoom;
+        fine(&mut raster, &view, first, &mut t);
+        let at = egui::pos2(160.0, 100.0);
+        view.zoom_at(at, 0.5);
+        let out = view.zoom;
+        fine(&mut raster, &view, out, &mut t);
+        assert_eq!(raster.levels.len(), 1, "the first zoom's picture is kept");
+        assert!(raster.levels[0].fine);
+        let renders = raster.render_count();
+        raster.draft_options_changed();
+        for _ in 0..20 {
+            t += 0.05;
+            pass(&ctx, &mut raster, &doc, &view, rect, t);
+        }
+        assert_eq!(raster.render_count(), renders, "the full-quality picture shown stays");
+        assert_eq!(raster.levels.len(), 1, "and the kept one");
+        view.zoom_at(at, 2.0);
+        t += 0.05;
+        pass(&ctx, &mut raster, &doc, &view, rect, t);
+        assert_eq!(raster.render_count(), renders, "no render to come back");
+        assert_eq!(raster.picture_zoom(), Some(first));
+        assert!(raster.shown_fine, "the picture come back is the full-quality one");
+        // A quick picture (a plain page has no full-quality pass) is
+        // drawn anew for the option.
+        let plain = Document::new("t", Size::new(100.0, 50.0));
+        let mut quick = Raster {
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        for _ in 0..400 {
+            t += 0.05;
+            pass(&ctx, &mut quick, &plain, &view, rect, t);
+            if quick.has_picture() && quick.job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let renders = quick.render_count();
+        quick.draft_options_changed();
+        t += 0.05;
+        pass(&ctx, &mut quick, &plain, &view, rect, t);
+        assert_eq!(quick.render_count(), renders + 1, "the quick picture is drawn anew");
     }
 
     /// #5467: a zoom step while a render runs, and the canvas resized

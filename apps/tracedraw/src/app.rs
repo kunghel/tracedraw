@@ -1400,6 +1400,10 @@ pub struct App {
     /// The point the last files were dropped at and where the next file
     /// of that drop starts, when Options lines dropped files up (#5261).
     pub drop_row: Option<(Point, f64)>,
+    /// Files dropped with one that asks a question first (how to read a
+    /// PDF's text, which pages): each waits its turn, so the answer does
+    /// not lose the others (#5883).
+    pub drop_queue: std::collections::VecDeque<(PathBuf, crate::drop_files::DropOn, Option<Point>)>,
     /// A file drag over the window, to tell a drop or a leave that never
     /// reached the program on Windows (#2686).
     pub file_drag: crate::drop_files::FileDrag,
@@ -1679,6 +1683,8 @@ pub struct App {
     /// All colours of a palette at once (the expand button): which row.
     pub palette_expanded: Option<crate::ui::palette::Row>,
     pub raster: std::cell::RefCell<crate::raster::Raster>,
+    /// The exposed parts of the page border, reused while the view zooms.
+    pub(crate) zoom_page_border: std::cell::RefCell<crate::canvas::ZoomPageBorder>,
     /// The low-resolution picture of an object whose contour or shadow
     /// is dragged (D#4226).
     pub effect_preview: std::cell::RefCell<Option<crate::effect_drag_preview::EffectPreview>>,
@@ -1942,6 +1948,18 @@ pub struct App {
     /// it was made for.
     pub straight_text_doc:
         std::cell::RefCell<Option<(u64, ShapeId, std::rc::Rc<tracedraw_core::Document>)>>,
+    /// The canvas background while an open B-spline is being extended.
+    pub(crate) spline_preview_background:
+        std::cell::RefCell<Option<crate::canvas::SplinePreviewBackground>>,
+    /// Set by `constrain_held`: Shift alone holds the curve's next
+    /// segment straight, so the step is 45 degrees (#5774).
+    pub constrain_straight: std::cell::Cell<bool>,
+    /// The misspelled-word underlines of every text on the page (#5822),
+    /// kept for the drawing, revision, page and text being typed.
+    #[allow(clippy::type_complexity)]
+    pub page_spelling_marks: std::cell::RefCell<
+        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
+    >,
     /// Bitmaps > Edit Inside: the picture whose pixels are being edited
     /// in place (see pixel_edit_app.rs).
     pub pixel_edit: Option<Box<crate::pixel_edit_app::PixelEdit>>,
@@ -2048,6 +2066,9 @@ pub struct App {
     pub print_range_applied: Option<(usize, String, usize, u32)>,
     pub preview_selected_only: bool,
     pub page_sorter: bool,
+    /// Page Overview: the pages picked with Ctrl+click to move or copy
+    /// together (#5721).
+    pub overview_picked: Vec<tracedraw_core::PageId>,
     /// View > Multipage View: every page laid out beside the current one.
     pub multipage: bool,
     /// Objects of the facing page brought onto the current page to be
@@ -2721,6 +2742,10 @@ pub struct App {
     /// The document revision connectors were last checked at (see
     /// [`App::refresh_connectors`]).
     pub connectors_checked: u64,
+    /// The drawing state (engine instance, revision) whose bitmap effects
+    /// on vector objects were last checked against their sources: the
+    /// check walks every object, and ran on every frame (#5910).
+    pub raster_fx_checked: (u64, u64),
     /// The revision and selection of the last connector radius change,
     /// so a drag of the field is one undo step.
     pub connector_radius_step: Option<(u64, Vec<ShapeId>)>,
@@ -3081,6 +3106,8 @@ pub enum DockerTab {
     Effects,
     Macros,
     PrintMerge,
+    /// The TraceCut tools, each opening its own window (#5823).
+    TraceCut,
     /// The image editing mode's panels (Bitmaps > Edit Inside): kept out
     /// of [`DockerTab::ALL`], shown only in that mode.
     PixelLayers,
@@ -3120,7 +3147,7 @@ impl DockerTab {
         DockerTab::PixelHistory,
     ];
 
-    pub const ALL: [DockerTab; 56] = [
+    pub const ALL: [DockerTab; 57] = [
         DockerTab::Properties,
         DockerTab::Objects,
         DockerTab::Hints,
@@ -3177,6 +3204,7 @@ impl DockerTab {
         DockerTab::Effects,
         DockerTab::Macros,
         DockerTab::PrintMerge,
+        DockerTab::TraceCut,
     ];
 
     /// Window > Panels, in groups divided by separators (the object
@@ -3225,7 +3253,7 @@ impl DockerTab {
             DockerTab::ColorStyles,
             DockerTab::FillGallery,
         ],
-        &[DockerTab::Shelf, DockerTab::Links],
+        &[DockerTab::Shelf, DockerTab::Links, DockerTab::TraceCut],
         &[
             DockerTab::Undo,
             DockerTab::Hints,
@@ -3313,6 +3341,7 @@ impl DockerTab {
             DockerTab::Macros => "docker.macros",
             DockerTab::Effects => "docker.effects",
             DockerTab::PrintMerge => "docker.print_merge",
+            DockerTab::TraceCut => "docker.tracecut",
             DockerTab::PixelLayers => "pixel.section.layers",
             DockerTab::PixelSelection => "pixel.section.selection",
             DockerTab::PixelRetouch => "pixel.section.retouch",
@@ -3868,6 +3897,7 @@ impl App {
             clipboard: None,
             drop_question: Vec::new(),
             drop_row: None,
+            drop_queue: std::collections::VecDeque::new(),
             file_drag: Default::default(),
             // Duplicate leaves the copy in place, ready to be moved,
             // scaled or turned; the next one repeats that (#1494).
@@ -4002,6 +4032,7 @@ impl App {
             palette_shades: None,
             palette_expanded: None,
             raster: std::cell::RefCell::new(crate::raster::Raster::default()),
+            zoom_page_border: Default::default(),
             effect_preview: Default::default(),
             node_drag_shown: None,
             visual_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
@@ -4099,6 +4130,9 @@ impl App {
             symmetry_doc: Default::default(),
             symbol_live_doc: Default::default(),
             straight_text_doc: Default::default(),
+            spline_preview_background: Default::default(),
+            constrain_straight: Default::default(),
+            page_spelling_marks: Default::default(),
             pixel_edit: None,
             pixel_opts: Default::default(),
             pixel_kept: Default::default(),
@@ -4140,6 +4174,7 @@ impl App {
             print_range_applied: None,
             preview_selected_only: false,
             page_sorter: false,
+            overview_picked: Vec::new(),
             multipage: false,
             spread_adopted: Vec::new(),
             zoom_glide: Default::default(),
@@ -4423,6 +4458,7 @@ impl App {
             text_follow_checked: 0,
             connector_radius: 3.0,
             connectors_checked: u64::MAX,
+            raster_fx_checked: (u64::MAX, u64::MAX),
             connector_radius_step: None,
             recognize: Default::default(),
             sketch: Default::default(),
@@ -7019,6 +7055,12 @@ impl App {
     }
 
     pub fn zoom_step(&mut self, zoom_in: bool) {
+        // Options > Tools > Zoom/Pan: by a fixed percent each time (#5886).
+        if let Some(f) = self.settings.key_zoom_factor() {
+            let cur = self.zoom_percent();
+            self.set_zoom_percent(if zoom_in { cur * f } else { cur / f });
+            return;
+        }
         let levels = [
             10.0, 25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0, 400.0, 800.0, 1600.0,
         ];
@@ -10934,7 +10976,7 @@ impl App {
             && opened_read.is_none()
             && !(ext == "cdr" && self.open_damaged_anyway)
         {
-            let from = if ext == "tdraw" {
+            let from = if ext == "tdraw" && !self.settings.progress_every_file {
                 crate::opening::BACKGROUND_FROM
             } else {
                 0
@@ -11745,7 +11787,10 @@ impl App {
             } else {
                 std::borrow::Cow::Borrowed(&*carried)
             };
-            if progress && self.save_on_worker && crate::saving::is_large(&path, &doc) {
+            if progress
+                && self.save_on_worker
+                && (self.settings.progress_every_file || crate::saving::is_large(&path, &doc))
+            {
                 let state = (self.engine.instance(), self.engine.revision());
                 let copy = doc.into_owned();
                 match crate::saving::Saving::start(path.clone(), copy, version, state) {
@@ -12504,7 +12549,7 @@ impl App {
         // Selected only from the start, when the options say so and
         // something is selected (#3208).
         if self.settings.formats.export_selected_only && !self.selection.is_empty() {
-            st.selection_only = true;
+            st.set_selection_only(true);
         }
         let skip = self.settings.formats.skip_export_dialog && !show_options;
         // With the options window turned off there is no Selected only box
@@ -12512,7 +12557,7 @@ impl App {
         // wrote the whole page with objects selected). Shift shows the
         // window to choose otherwise.
         if skip {
-            st.selection_only = !self.selection.is_empty();
+            st.set_selection_only(!self.selection.is_empty());
         }
         if EXPORT_FILE_FIRST {
             choose_export_file(self, st, skip);
@@ -15543,6 +15588,39 @@ mod tests {
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].file_name(), Some("Saved as.svg"));
         }
+    }
+
+    #[test]
+    fn export_selection_default_replaces_the_previous_all_objects_scope() {
+        use crate::ui::dialogs::{Dialog, ExportState, EXPORT_FILE_FIRST};
+
+        let mut app = App::headless();
+        app.settings.formats.remember_last = false;
+        app.settings.formats.export_selected_only = true;
+        app.settings.formats.skip_export_dialog = false;
+        app.settings.export_all_objects_choice = true;
+        app.keep_export_choices(&ExportState {
+            all_objects: true,
+            remember: true,
+            ..ExportState::default()
+        });
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![id]);
+        if EXPORT_FILE_FIRST {
+            crate::files::test_save::answer(Some(PathBuf::from("selection.png")));
+        }
+        app.export_with_options();
+        crate::files::test_save::finish(&mut app);
+        let Dialog::Export(st) = &app.dialog else {
+            panic!("expected export options");
+        };
+        assert!(st.selection_only && !st.all_objects);
     }
 
     /// A deselect by accident: Undo right after it selects the copies of

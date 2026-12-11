@@ -207,12 +207,14 @@ macro_rules! object_items {
             "menu.object.clip_frame_edit",
             "menu.object.clip_frame_extract",
             "menu.object.clip_frame_extract_selected",
+            "menu.object.clip_frame_copy_from",
             "menu.object.clip_frame_finish",
             "context.frame_type",
             "context.frame_none",
             "context.frame_empty_clip_frame",
             "context.frame_text",
             "menu.object.symmetry_create",
+            "context.collapse_layer",
             "context.create_symbol",
             "menu.object.add_dimensions",
             "menu.object.add_dimensions_each",
@@ -509,6 +511,7 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
+            "docker.layers_only",
             "docker.delete_layer",
         ],
     },
@@ -710,6 +713,7 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "drop.copy_height_here",
             "drop.place_inside",
             "drop.copy_contents_here",
+            "drop.copy_transforms_here",
             "drop.cancel",
         ],
     },
@@ -793,6 +797,7 @@ mod tests {
             ("tr", include_str!("../../lang/tr.toml")),
             ("cs", include_str!("../../lang/cs.toml")),
             ("lo", include_str!("../../lang/lo.toml")),
+            ("ko", include_str!("../../lang/ko.toml")),
         ] {
             let translations = crate::i18n::parse(source);
             for key in [

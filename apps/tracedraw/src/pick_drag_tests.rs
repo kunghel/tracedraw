@@ -2114,6 +2114,8 @@ fn ctrl_keeps_lines_to_the_constrain_angle() {
     // Freehand: two clicks make a straight line (ended by hand, as a
     // double-click or Enter would, #2339); with Ctrl a level one.
     let (ctx, mut app, _id) = setup();
+    // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+    app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
     app.set_tool(Tool::Freehand);
     let a = app.view.to_screen(Point::new(100.0, 100.0));
     let b = app.view.to_screen(Point::new(160.0, 104.0));
@@ -5785,10 +5787,23 @@ fn bspline_goes_on_from_its_last_point_and_closes_on_its_first() {
         Some((3, Some(id))),
         "the curve is not taken up again"
     );
+    let revision = app.engine.revision();
+    let background = crate::canvas::continued_spline_background(&app, app.doc(), revision)
+        .expect("the preview needs a background without the original outline");
+    let background_curve = background.find_shape(id).expect("curve in background");
+    assert!(!background_curve.visible);
+    assert!(app.doc().find_shape(id).expect("curve in document").visible);
     let more = Point::new(200.0, 130.0);
     let at = app.view.to_screen(more);
     click_at(&ctx, &mut app, at, Modifiers::NONE);
+    let same_background = crate::canvas::continued_spline_background(&app, app.doc(), revision)
+        .expect("background while adding control points");
+    assert!(std::sync::Arc::ptr_eq(&background, &same_background));
     app.finish_curve();
+    assert!(
+        crate::canvas::continued_spline_background(&app, app.doc(), app.engine.revision())
+            .is_none()
+    );
     assert_eq!(count(&app), before, "a second curve was made");
     let s = app.doc().find_shape(id).expect("curve").clone();
     assert_eq!(s.spline.as_ref().map(Vec::len), Some(4), "{:?}", s.spline);
@@ -6922,6 +6937,8 @@ fn smoother_three_point_curves_pass_through_the_third_point() {
 #[test]
 fn ctrl_keeps_the_three_point_base_to_the_constrain_angle() {
     let (ctx, mut app, first) = setup();
+    // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+    app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
     app.select(vec![first]);
     app.delete_selection();
     app.set_tool(Tool::ThreePointCurve);
@@ -7092,6 +7109,8 @@ fn ctrl_at_the_third_click_draws_the_circle_on_the_three_point_line() {
 #[test]
 fn ctrl_at_the_third_click_draws_a_bow() {
     let (ctx, mut app, first) = setup();
+    // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+    app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
     app.select(vec![first]);
     app.delete_selection();
     app.set_tool(Tool::ThreePointCurve);
@@ -9711,6 +9730,42 @@ fn the_constrain_key_can_be_shift_or_alt() {
     }
 }
 
+/// Shift keeps a line being drawn to steps of the constrain angle, so a
+/// line drawn with Shift held comes out level; Ctrl does not while
+/// drawing, Ctrl is for a line already drawn (#5655). This is the
+/// default for good: do not change it back.
+#[test]
+fn shift_keeps_a_line_being_drawn_to_the_constrain_angle_by_default() {
+    assert_eq!(
+        crate::prefs::CurvePrefs::default().constrain_key,
+        crate::prefs::ConstrainKey::Shift
+    );
+    let level = |app: &App| {
+        let pts: Vec<Point> = last_path(app)
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                tracedraw_core::geometry::PathEl::MoveTo(p)
+                | tracedraw_core::geometry::PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        pts.len() == 2 && (pts[0].y - pts[1].y).abs() < 1e-6
+    };
+    for tool in [Tool::Freehand, Tool::Bezier, Tool::Polyline] {
+        for (mods, want) in [(Modifiers::SHIFT, true), (Modifiers::CTRL, false)] {
+            let (ctx, mut app, _id) = setup();
+            app.set_tool(tool);
+            let a = app.view.to_screen(Point::new(100.0, 100.0));
+            let b = app.view.to_screen(Point::new(160.0, 104.0));
+            click_at(&ctx, &mut app, a, Modifiers::NONE);
+            click_at(&ctx, &mut app, b, mods);
+            app.finish_curve();
+            assert_eq!(level(&app), want, "{tool:?} with {mods:?}");
+        }
+    }
+}
+
 /// Shift with a marquee turns over the selection of the objects it takes
 /// (#401): one picked, a Shift marquee round all three leaves the other
 /// two picked.
@@ -10117,6 +10172,39 @@ fn a_node_dragged_inside_a_symmetry_snaps_to_what_it_reaches() {
     go(&mut app, Point::new(20.2, 100.2));
     assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Node));
     assert!((node(&app) - Point::new(20.0, 100.0)).hypot() < 1e-6, "{:?}", node(&app));
+}
+
+/// Options > Snapping "Snap to the copies of a symmetry" (#5901): the
+/// mirror image a symmetry draws is an object to snap to, its corner as
+/// a node; off (the default), only the object itself is.
+#[test]
+fn the_copies_of_a_symmetry_are_snapped_to_when_asked() {
+    let (ctx, mut app, a) = setup();
+    // Mirrored on its right edge: the copy runs from 60 to 110 mm.
+    app.create_symmetry();
+    app.finish_symmetry_edit();
+    app.snap.off = false;
+    app.snap.objects = true;
+    app.snap.guides = false;
+    app.snap.grid = false;
+    app.snap.page = false;
+    app.select(vec![]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let near = Point::new(110.3, 39.8);
+    let corner = Point::new(110.0, 40.0);
+    assert!(
+        app.doc().find_shape(a).is_some_and(|s| !s.effects.is_empty()),
+        "the rectangle has its symmetry"
+    );
+    assert!((app.snap_point(near) - corner).hypot() > 0.1, "off: the copy is not snapped to");
+    app.settings.snap.symmetry_copies = true;
+    assert!(
+        (app.snap_point(near) - corner).hypot() < 1e-6,
+        "{:?}",
+        app.snap_point(near)
+    );
+    // The object's own corner still snaps.
+    assert!((app.snap_point(Point::new(10.2, 9.8)) - Point::new(10.0, 10.0)).hypot() < 1e-6);
 }
 
 #[test]
@@ -10571,6 +10659,8 @@ fn ctrl_or_shift_keeps_a_handle_to_the_constrain_angle() {
 #[test]
 fn ctrl_keeps_the_closing_handle_to_the_constrain_angle() {
     let (ctx, mut app, _) = setup();
+    // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+    app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
     app.select(Vec::new());
     app.set_tool(Tool::Pen);
     let a = Point::new(100.0, 150.0);
@@ -33130,6 +33220,63 @@ fn ctrl_wheel_zooms_when_the_option_is_ticked() {
         (still.x - under.x).abs() < 1e-2 && (still.y - under.y).abs() < 1e-2,
         "about the pointer: {under:?} -> {still:?}"
     );
+}
+
+/// #5855: with Ctrl+wheel zooms ticked, one Ctrl+wheel notch zooms by
+/// Zoom per wheel notch, as a plain notch does; at a 1 % step one notch
+/// took the view from 38 % to 214 %. A pinch still zooms by its own
+/// size.
+#[test]
+fn a_ctrl_wheel_notch_zooms_by_the_notch_step() {
+    for (percent, smooth) in [(1.0f32, true), (1.0, false), (50.0, true)] {
+        let (ctx, mut app, _) = setup();
+        app.settings.ctrl_wheel_zooms = true;
+        app.settings.wheel_zoom_step = percent;
+        app.settings.smooth_zoom = smooth;
+        app.settings.zoom_wheel_speed = false;
+        let at = Pos2::new(700.0, 500.0);
+        let mut t = 10.0;
+        let mut step = |app: &mut App, events: Vec<Event>, modifiers: Modifiers| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events: std::iter::once(Event::ModifiersChanged(modifiers))
+                    .chain(events)
+                    .collect(),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        step(&mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        step(&mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        let zoom = app.view.zoom;
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::CTRL,
+        };
+        step(&mut app, vec![wheel], Modifiers::CTRL);
+        for _ in 0..60 {
+            step(&mut app, Vec::new(), Modifiers::CTRL);
+        }
+        let got = app.view.zoom / zoom;
+        let want = 1.0 + percent / 100.0;
+        assert!(
+            (got - want).abs() < 0.002,
+            "{percent} % smooth {smooth}: one notch zoomed by {got}, not {want}"
+        );
+        // A pinch zooms by its own size.
+        let zoom = app.view.zoom;
+        step(&mut app, vec![Event::Zoom(1.25)], Modifiers::CTRL);
+        let got = app.view.zoom / zoom;
+        assert!((got - 1.25).abs() < 0.01, "pinch {got}");
+    }
 }
 
 /// The steps of #3349 with the mouse and keys: Ctrl+D, the copy moved,

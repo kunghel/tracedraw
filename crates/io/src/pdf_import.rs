@@ -201,7 +201,8 @@ pub fn parse_with_options(
             char_xs: std::mem::take(&mut char_xs),
             clip_texts: Vec::new(),
         };
-        let page = imp.import_page(*page_id, index);
+        let mut page = imp.import_page(*page_id, index);
+        crate::isolate_blends(&mut page.shapes, imp.ids);
         line_widths = std::mem::take(&mut imp.line_widths);
         char_xs = std::mem::take(&mut imp.char_xs);
         out.inks = std::mem::take(&mut imp.inks);
@@ -218,6 +219,7 @@ pub fn parse_with_options(
         crate::pdf_paragraphs::make_paragraphs(&mut out.pages, &line_widths, &char_xs);
     } else if !options.text_as_curves {
         for page in &mut out.pages {
+            crate::pdf_paragraphs::join_line_pieces(&mut page.shapes, &mut line_widths, &char_xs);
             narrow_wide_lines(&mut page.shapes, &line_widths);
         }
     }
@@ -3040,6 +3042,17 @@ impl<'a> Importer<'a> {
         if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) {
             return;
         }
+        // A fill closes the shapes left open (ISO 32000-1, 8.5.3: "Any
+        // subpaths that are open shall be implicitly closed before being
+        // filled"); with no outline they come in closed, as from SVG, so
+        // formats that fill closed shapes only keep the fill (#5890: open
+        // glyph outlines of a text in curves lost their fill in .cdr).
+        // With an outline the open ends stay open, not outlined across.
+        let path = if fill && !stroke {
+            crate::closed_subpaths(path)
+        } else {
+            path.clone()
+        };
         let closed = path
             .elements()
             .iter()
@@ -3059,7 +3072,7 @@ impl<'a> Importer<'a> {
         };
         if even_odd && fill {
             shape.data.push(("fill.rule".into(), "evenodd".into()));
-        } else if fill && crate::nonzero_matters(path) {
+        } else if fill && crate::nonzero_matters(&path) {
             // `f`, `B` and `b` fill by the nonzero rule: overlapping
             // letters of a text in curves stay filled (#3224).
             shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
@@ -7438,6 +7451,38 @@ mod tests {
         pdf(&objs)
     }
 
+    /// A fill closes the shapes left open (ISO 32000-1, 8.5.3): with no
+    /// outline they come in closed, so a format that fills closed shapes
+    /// only keeps the fill; with an outline the open end stays open
+    /// (#5890: glyph outlines a text in curves left open lost their fill
+    /// in .cdr).
+    #[test]
+    fn a_fill_closes_its_open_shapes_unless_outlined() {
+        let bytes = one_page(
+            "0 0 1 rg 20 20 m 90 20 l 55 90 l f \
+             1 0 0 rg 110 20 m 180 20 l 145 90 l h f \
+             0 g 120 10 m 150 10 l 140 30 l B",
+            "<< >>",
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 3);
+        let closes = |s: &Shape| match &s.kind {
+            ShapeKind::Path { path, .. } => path
+                .elements()
+                .iter()
+                .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath))
+                .count(),
+            _ => panic!("curve"),
+        };
+        assert_eq!(closes(&shapes[0]), 1, "the open triangle comes in closed");
+        assert_eq!(closes(&shapes[1]), 1, "the closed one as it was");
+        assert_eq!(closes(&shapes[2]), 0, "filled and outlined: left open");
+        assert!(shapes.iter().all(|s| s.fill != Fill::None));
+    }
+
     /// #5685: a Type 3 font draws its glyphs with procedures of its own.
     /// A string of one that repeats, in the same place, the text another
     /// font has just shown is that text's outline: it comes in as the
@@ -8269,15 +8314,22 @@ mod tests {
         let mut ids = IdSource::default();
         let imp = parse(&bytes, &mut ids).expect("parse");
         let p = &imp.pages[0];
-        assert_eq!(p.shapes.len(), 3, "{:?}", imp.warnings);
-        assert_eq!(merge_of(&p.shapes[0]), Some(MergeMode::Multiply));
-        let g = &p.shapes[1];
+        // What lies up to the last blended object is one group drawn as
+        // one, so the blends mix with the page's objects only (#5887).
+        assert_eq!(p.shapes.len(), 2, "{:?}", imp.warnings);
+        assert!(p.shapes[0].group_look.is_some_and(|l| l.as_one));
+        let ShapeKind::Group { children: page } = &p.shapes[0].kind else {
+            panic!("{:?}", p.shapes[0].kind);
+        };
+        assert_eq!(page.len(), 2);
+        assert_eq!(merge_of(&page[0]), Some(MergeMode::Multiply));
+        let g = &page[1];
         assert_eq!(merge_of(g), Some(MergeMode::Difference));
         let ShapeKind::Group { children } = &g.kind else {
             panic!("{:?}", g.kind);
         };
         assert!(children.iter().all(|c| merge_of(c).is_none()));
-        assert_eq!(merge_of(&p.shapes[2]), None, "Normal again");
+        assert_eq!(merge_of(&p.shapes[1]), None, "Normal again");
     }
 
     #[test]

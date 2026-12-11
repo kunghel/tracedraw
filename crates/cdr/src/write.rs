@@ -1793,10 +1793,14 @@ fn page_background_args(v: Ver, c: Color) -> Vec<(u32, Vec<u8>)> {
     ]
 }
 
-/// A colour as style strings write it.
+/// A colour as style strings write it. A spot ink goes out as its
+/// process tint, as the colour records write it, and the registration
+/// colour as 100% of each process ink: both used to fall through to RGB,
+/// so a spot colour opened as an RGB colour (#5893).
 fn colour_spec(c: Color) -> String {
     const NO_ID: &str = "00000000-0000-0000-0000-000000000000";
-    match c {
+    match c.process() {
+        Color::Registration => format!("CMYK,USER,100,100,100,100,100,{NO_ID}"),
         Color::Cmyk { c, m, y, k } => {
             let pct = |x: f32| (x.clamp(0.0, 1.0) * 100.0).round() as u8;
             format!(
@@ -6347,7 +6351,7 @@ impl<'a> Writer<'a> {
             // program that reads them hold every one there (#5125): a
             // graded transparency in the style string alone opened
             // opaque in it.
-            if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+            if let Some(record) = self.transparency_record(s, transform, fill_id) {
                 args.push((ARG_OPACITY, record));
                 ttil = true;
             }
@@ -6369,7 +6373,7 @@ impl<'a> Writer<'a> {
             // the 117-byte record of the files of those versions (#5725:
             // saved as them, every transparency went out opaque).
             if v.tagged() {
-                if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+                if let Some(record) = self.transparency_record(s, transform, fill_id) {
                     args.push((ARG_OPACITY, record));
                 }
             }
@@ -6488,7 +6492,6 @@ impl<'a> Writer<'a> {
         s: &Shape,
         transform: Affine,
         fill_id: u32,
-        centre: Point,
     ) -> Option<Vec<u8>> {
         use tracedraw_core::FountainKind;
         let graded = self.graded.get(&s.id).cloned();
@@ -6535,18 +6538,33 @@ impl<'a> Writer<'a> {
                 let page_start = tracedraw_core::Fountain::rel_to_page(page_box, h.start);
                 let page_end = tracedraw_core::Fountain::rel_to_page(page_box, h.end);
                 let (start, end) = (inverse * page_start, inverse * page_end);
-                // The box is on the page as the object's `bbox` (#5399: the
-                // version 22 file of #1544 holds the object's page box
-                // grown to its run there). A box in the object's own space
-                // lay away from the object on the page, and the program
-                // that reads the files showed the run's handles but drew
-                // the object opaque.
-                let run_box = page_box
-                    .union_pt(page_start)
-                    .union_pt(page_end)
-                    - centre.to_vec2();
-                for x in [run_box.x0, run_box.y1, run_box.x1, run_box.y0] {
-                    rec.i32(units(x));
+                // Version 16+: no box, the object's own fill at 33 and -1
+                // at 57, as the version 23 file of #5852 the program that
+                // reads the files saved holds them (fills 1, the object's,
+                // and 2, the greys, at 33 and 105). The grey fill's number
+                // was written at 33 too, with the object's page box
+                // (#5399), and that program still opened the object
+                // opaque. Versions 13 to 15 keep the box on the page.
+                if self.v.style_strings() {
+                    rec.zeros(16);
+                } else {
+                    // The box in the object's own space, as the two
+                    // points: it was the page box, the same only for an
+                    // object drawn at its size, and on an object scaled
+                    // down the points of a linear run fell outside it, so
+                    // the reading program opened it opaque (#5873).
+                    let corners = [
+                        Point::new(page_box.x0, page_box.y0),
+                        Point::new(page_box.x1, page_box.y0),
+                        Point::new(page_box.x1, page_box.y1),
+                        Point::new(page_box.x0, page_box.y1),
+                    ];
+                    let own_box = corners.iter().fold(Rect::from_points(start, end), |r, &c| {
+                        r.union_pt(inverse * c)
+                    });
+                    for x in [own_box.x0, own_box.y1, own_box.x1, own_box.y0] {
+                        rec.i32(units(x));
+                    }
                 }
                 // The mask as a fountain of greys, its angle on the
                 // object's axis as fills are written.
@@ -6559,14 +6577,13 @@ impl<'a> Writer<'a> {
                 }
                 crate::turn_fountain(&mut grey, transform, -1.0);
                 let grey_id = self.fill_id(&Fill::Fountain(grey));
-                // A fountain's number at 33 (5, a fountain fill, in the
-                // file of #1544) and 0 at 57, as there.
-                rec.u32(1).u32(grey_id).u16(kind).u16(0);
+                let at_33 = if self.v.style_strings() { fill_id } else { grey_id };
+                rec.u32(1).u32(at_33).u16(kind).u16(0);
                 for x in [start.x, start.y, end.x, end.y] {
                     rec.i32(units(x));
                 }
                 // 125 at 57 in the version 13 and 15 files of #1257.
-                let at_57 = if self.v.style_strings() { 0 } else { 125 };
+                let at_57 = if self.v.style_strings() { u32::MAX } else { 125 };
                 rec.u32(at_57).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
                 rec.u32(grey_id).zeros(8);
             }

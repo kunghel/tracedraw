@@ -11181,14 +11181,14 @@ fn transparencies_go_into_the_record_and_fill_alphas_from_16() {
     }
 }
 
-/// #5399: the box of a graded transparency record is on the page, as
-/// the object's `bbox` (the version 22 file of #1544), with 0 at bytes 9
-/// and 57 and a fountain's number at 33. Written in the object's own
-/// space, it lay away from a scaled and moved object, and the program
-/// that reads the files showed the run's handles but drew the object
-/// opaque. A uniform record has no box (the version 24 file of #1706).
+/// #5852: a version 16+ graded transparency record holds no box, the
+/// object's own fill at byte 33 and the greys' fill at 105, 0 at 9 and
+/// -1 at 57, as the version 23 file of #5852 the program that reads the
+/// files saved holds them. The greys' number at 33 and the object's page
+/// box (#5399) left the object opaque in that program. A uniform record
+/// has no box either (the version 24 file of #1706).
 #[test]
-fn a_graded_transparency_record_box_is_the_object_page_box() {
+fn a_graded_transparency_record_names_the_object_fill() {
     use tracedraw_core::live::{Effect, MergeMode};
     let mut doc = Document::new("w", Size::new(210.0, 297.0));
     let mut ids = doc.ids().clone();
@@ -11226,45 +11226,34 @@ fn a_graded_transparency_record_box_is_the_object_page_box() {
     for v in [17u16, 27] {
         let bytes = document_to_cdr_version(&doc, v);
         let (_, tree, riff) = chunk_ids(&bytes);
-        let mut objects: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut bbox = Vec::new();
+        let mut objects: Vec<(Vec<u8>, u32)> = Vec::new();
         tree.root.walk(&mut |c, _| {
-            if c.is(b"bbox") {
-                bbox = tree.data(&riff, c).to_vec();
-            }
             if c.is(b"loda") {
-                for (ty, body) in loda_args(tree.data(&riff, c)) {
+                let args = loda_args(tree.data(&riff, c));
+                let fill = args.iter().find(|(ty, _)| *ty == 20).map_or(0, |(_, b)| {
+                    u32::from_le_bytes(b[..4].try_into().expect("u32"))
+                });
+                for (ty, body) in args {
                     if ty == 8000 {
-                        objects.push((body.to_vec(), bbox.clone()));
+                        objects.push((body.to_vec(), fill));
                     }
                 }
             }
         });
         assert_eq!(objects.len(), 2, "{v}");
-        for (r, b) in &objects {
+        for (r, object_fill) in &objects {
             let kind = u16::from_le_bytes([r[8 + 37], r[8 + 38]]);
             let record_box: Vec<i32> = (0..4).map(|k| i32_at(r, 13 + 4 * k)).collect();
             assert_eq!(u32_at(r, 9), 0, "{v}");
             assert_eq!(u32_at(r, 29), 1, "{v}");
+            assert_eq!(record_box, [0, 0, 0, 0], "{v}: no box");
             if kind == 0 {
-                assert_eq!(record_box, [0, 0, 0, 0], "{v}: a uniform record has no box");
                 continue;
             }
-            let object_box: Vec<i32> = (0..4)
-                .map(|k| i32::from_le_bytes(b[4 * k..4 * k + 4].try_into().expect("i32")))
-                .collect();
-            // Left, top, right, bottom: the record's box holds the object's.
-            assert!(
-                record_box[0] <= object_box[0]
-                    && record_box[1] >= object_box[1]
-                    && record_box[2] >= object_box[2]
-                    && record_box[3] <= object_box[3],
-                "{v}: {record_box:?} against {object_box:?}"
-            );
-            assert!(record_box[2] - record_box[0] < object_box[2] - object_box[0] + 1000, "{v}");
-            assert_eq!(i32_at(r, 57), 0, "{v}");
-            let (number, fill) = (u32_at(r, 33), u32_at(r, 105));
-            assert!(number != 0 && number != u32::MAX && number == fill, "{v}: {number} {fill}");
+            assert_eq!(i32_at(r, 57), -1, "{v}");
+            let (own, greys) = (u32_at(r, 33), u32_at(r, 105));
+            assert!(*object_fill != 0 && own == *object_fill, "{v}: {own} {object_fill}");
+            assert!(greys != 0 && greys != own, "{v}: {greys}");
         }
     }
 }
@@ -11582,6 +11571,71 @@ fn transparency_merge_modes_are_written_from_16() {
     }
 }
 
+/// #5873: in versions 13 to 15 the graded transparency record's box is
+/// in the object's own space, as its two points: it was the page box, so
+/// on an object scaled down the points of a linear run fell outside it,
+/// and the program reading the file opened the object opaque.
+#[test]
+fn a_scaled_objects_run_lies_in_its_records_box_from_13_to_15() {
+    use tracedraw_core::live::{Effect, MergeMode};
+    let mut doc = Document::new("w", Size::new(210.0, 297.0));
+    let mut ids = doc.ids().clone();
+    let mut s = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(60.0, 100.0, 150.0, 400.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    s.fill = Fill::Solid(Color::rgb8(153, 0, 204));
+    s.transform = Affine::new([0.2897, 0.0, 0.0, 0.2897, 30.8, 100.0]);
+    s.effects.push(Effect::Transparency {
+        mask: Fill::linear(Color::WHITE, Color::BLACK, -90.0),
+        merge: MergeMode::Normal,
+        target: 2,
+    });
+    doc.pages[0].layers[0].shapes = vec![s];
+    doc.set_ids(ids);
+    let i32_at =
+        |r: &[u8], at: usize| i32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("i32"));
+    for v in [13u16, 14, 15] {
+        let written = document_to_cdr_version(&doc, v);
+        let bytes = if written.starts_with(b"PK") {
+            without_own_members(&written)
+        } else {
+            written
+        };
+        let (_, tree, riff) = chunk_ids(&bytes);
+        let mut records = Vec::new();
+        tree.root.walk(&mut |c, _| {
+            if c.is(b"loda") {
+                for (ty, body) in loda_args(tree.data(&riff, c)) {
+                    if ty == 8000 {
+                        records.push(body.to_vec());
+                    }
+                }
+            }
+        });
+        assert_eq!(records.len(), 1, "{v}");
+        let r = &records[0];
+        let (x0, y1, x1, y0) = (i32_at(r, 13), i32_at(r, 17), i32_at(r, 21), i32_at(r, 25));
+        assert!(x0 < x1 && y0 < y1, "{v}: {x0} {y1} {x1} {y0}");
+        for at in [41, 49] {
+            let (x, y) = (i32_at(r, at), i32_at(r, at + 4));
+            assert!(
+                (x0..=x1).contains(&x) && (y0..=y1).contains(&y),
+                "{v}: point {x} {y} outside {x0} {y1} {x1} {y0}"
+            );
+        }
+        // The object's own size: 90 by 300 mm, not the 26 by 87 mm it
+        // takes on the page.
+        let mm = |u: i32| u as f64 / 10_000.0;
+        assert!((mm(x1 - x0) - 90.0).abs() < 0.5, "{v}: {}", mm(x1 - x0));
+        assert!((mm(y1 - y0) - 300.0).abs() < 0.5, "{v}: {}", mm(y1 - y0));
+    }
+}
+
 /// #5778: a version 13 to 15 transparency record's merge mode reads in
 /// the codes of the style string's, Invert (code 6) as well as Multiply:
 /// every code but 9 opened as Normal, so a black object merged as Invert
@@ -11799,4 +11853,44 @@ fn without_member(bytes: &[u8], drop: &str) -> Vec<u8> {
     }
     assert!(dropped, "the member to drop");
     out.finish().expect("package").into_inner()
+}
+
+/// A spot colour goes out as its process tint in the style strings too,
+/// as the colour records write it, so another reader opens it as CMYK; the
+/// style strings wrote it as RGB, and it opened as an RGB colour (#5893).
+#[test]
+fn a_spot_colour_is_written_as_its_cmyk_tint_not_rgb() {
+    use tracedraw_core::document::Ink;
+    let ink = Ink {
+        id: 7,
+        name: "PANTONE 185 C".into(),
+        cmyk: [0.0, 0.93, 0.79, 0.0],
+    };
+    let spot = ink.color(1.0);
+    assert_eq!(
+        colour_spec(spot),
+        "CMYK,USER,0,93,79,0,100,00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(
+        colour_spec(ink.color(0.5)),
+        "CMYK,USER,0,47,40,0,100,00000000-0000-0000-0000-000000000000"
+    );
+    assert!(colour_spec(Color::Registration).starts_with("CMYK,USER,100,100,100,100,"));
+    let mut doc = kept_rect(Fill::Solid(spot));
+    doc.inks.push(ink);
+    for v in [17u16, NEWEST_VERSION] {
+        let bytes = document_to_cdr_version(&doc, v);
+        let plain = without_member(&bytes, crate::kept_effects::MEMBER);
+        let (back, _) = crate::open_bytes(&plain, "back").expect("reads back");
+        let Fill::Solid(c) = back.pages[0].layers[0].shapes[0].fill else {
+            panic!("{v}: not solid");
+        };
+        let Color::Cmyk { c, m, y, k } = c.process() else {
+            panic!("{v}: {c:?} not CMYK");
+        };
+        assert!(
+            c.abs() < 0.01 && (m - 0.93).abs() < 0.01 && (y - 0.79).abs() < 0.01 && k.abs() < 0.01,
+            "{v}: {c} {m} {y} {k}"
+        );
+    }
 }

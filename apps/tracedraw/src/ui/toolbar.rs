@@ -611,10 +611,9 @@ pub(crate) fn draw_item(app: &mut App, ui: &mut Ui, bar: &str, id: &str) {
         // Undo and Redo, each with the list of steps behind its arrow.
         "undo" | "redo" => {
             let undo = id == "undo";
-            let steps: Vec<String> = if doc {
+            let steps = if doc {
                 let (u, r) = app.engine.history_labels();
-                let s = if undo { u } else { r };
-                s.iter().rev().map(|s| s.to_string()).collect()
+                if undo { u } else { r }
             } else {
                 Vec::new()
             };
@@ -634,8 +633,8 @@ pub(crate) fn draw_item(app: &mut App, ui: &mut Ui, bar: &str, id: &str) {
             egui::Popup::menu(&arrow)
                 .id(egui::Id::new((id, "list_menu", bar)))
                 .show(|ui| {
-                    for (i, label) in steps.iter().enumerate().take(30) {
-                        if ui.button(label).clicked() {
+                    for (i, label) in steps.iter().rev().enumerate().take(30) {
+                        if ui.button(crate::i18n::history_label(label)).clicked() {
                             for _ in 0..=i {
                                 if undo {
                                     app.undo();
@@ -1004,6 +1003,22 @@ fn launch_button(app: &mut App, ui: &mut Ui, bar: &str) {
             }
             if crate::ui::tracecut::shown(app) && ui.ibutton("menu.tools.tracecut").clicked() {
                 app.open_tracecut();
+                ui.close();
+            }
+            // The image editor on the selected picture, as a double click
+            // on it opens it; greyed out with no picture selected.
+            let picture = app.selected_bitmap();
+            if ui
+                .add_enabled(
+                    picture.is_some(),
+                    crate::ui::btn_icons::Ib::new("menu.tools.image_editor"),
+                )
+                .on_disabled_hover_text(tr("menu.tools.image_editor_no_picture"))
+                .clicked()
+            {
+                if let Some(id) = picture {
+                    app.edit_bitmap_inside(id);
+                }
                 ui.close();
             }
             if ui.ibutton("menu.window.welcome_screen").clicked() {
@@ -1811,6 +1826,21 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 if !many {
                     crate::ui::propbar::arrange_part(app, ui);
                 }
+                // One clip frame: show or hide the dashed outline of its
+                // contents, also in Options > Display (#5775).
+                if shapes.len() == 1
+                    && shapes.first().is_some_and(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+                {
+                    crate::ui::propbar::sep(ui);
+                    ui.itoggle(
+                        &mut app.settings.clip_contents_outline,
+                        "toolbar.clip_contents_outline",
+                    )
+                    .rich_tip(crate::ui::tips::pair(
+                        "toolbar.clip_contents_outline",
+                        "toolbar.clip_contents_outline_desc",
+                    ));
+                }
             }
             Tool::Zoom | Tool::Pan => crate::ui::propbar::zoom_bar(app, ui),
             Tool::Rectangle | Tool::ThreePointRectangle => {
@@ -2460,6 +2490,16 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "toolbar.freehand_edit_selected",
             "toolbar.freehand_edit_selected_desc",
+        ));
+        // A line of clicks ends at the second click (#3848, #5787), also
+        // in Options > Tools > Curve tools.
+        ui.itoggle(
+            &mut app.settings.curves.freehand_click_ends,
+            "toolbar.freehand_click_ends",
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "toolbar.freehand_click_ends",
+            "options.freehand_click_ends_tip",
         ));
     }
     if app.tool == Tool::Pen {
@@ -5839,6 +5879,7 @@ mod tests {
         assert!(has("menu.tools.font_manager"));
         assert!(has("menu.tools.tracecut"));
         assert!(has("menu.window.welcome_screen"));
+        assert!(has("menu.tools.image_editor"));
         assert!(
             !has("menu.tools.color_management"),
             "not in the Launch list"
@@ -5861,6 +5902,65 @@ mod tests {
             frame(&ctx, &mut app, Vec::new());
         }
         assert!(matches!(app.dialog, Dialog::FontManager(_)));
+    }
+
+    /// The Launch list opens the image editor on the selected picture,
+    /// and greys the entry out with no picture selected.
+    #[test]
+    fn the_launch_list_opens_the_image_editor_on_the_picture() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 60, 60, 255]));
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(10.0, 10.0, 18.0, 16.0),
+                width_px: 8,
+                height_px: 6,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("a layer");
+        app.select(vec![]);
+        let open = |app: &mut App| {
+            for _ in 0..3 {
+                frame(&ctx, app, Vec::new());
+            }
+            egui::Popup::open_id(&ctx, egui::Id::new(("launch_menu", "standard")));
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = frame(&ctx, app, Vec::new());
+            }
+            texts
+                .iter()
+                .find(|(t, _)| *t == tr("menu.tools.image_editor"))
+                .map(|(_, r)| r.center())
+                .expect("Image Editor in the list")
+        };
+        let click = |app: &mut App, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&ctx, app, vec![egui::Event::PointerMoved(at)]);
+            frame(&ctx, app, vec![button(true)]);
+            frame(&ctx, app, vec![button(false)]);
+            for _ in 0..3 {
+                frame(&ctx, app, Vec::new());
+            }
+        };
+        // Nothing selected: the entry does nothing.
+        let at = open(&mut app);
+        click(&mut app, at);
+        assert!(app.pixel_edit.is_none(), "greyed out with no picture");
+        // The picture selected: it opens in the image editor.
+        app.select(vec![id]);
+        let at = open(&mut app);
+        click(&mut app, at);
+        assert!(app.pixel_edit.is_some(), "the image editor is open");
     }
 
     /// Wrap Paragraph Text is on the bar with paragraph text alone or a
