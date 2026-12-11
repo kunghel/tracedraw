@@ -905,7 +905,12 @@ struct GState {
     line_width: f64,
     cap: LineCap,
     join: LineJoin,
+    /// The mitre limit as a ratio of mitre length to width
+    /// (`setmiterlimit`, 10 when none is set).
+    miter: f64,
     dash: Vec<f64>,
+    /// The offset of `setdash`: how far along the pattern a line starts.
+    dash_offset: f64,
     clip: Option<BezPath>,
     font: Option<FontInfo>,
     /// Current path in device space (points) and the current point in user space.
@@ -936,7 +941,9 @@ impl Default for GState {
             line_width: 1.0,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
+            miter: 10.0,
             dash: Vec::new(),
+            dash_offset: 0.0,
             clip: None,
             font: None,
             path: BezPath::new(),
@@ -1689,8 +1696,12 @@ impl<'a> Interp<'a> {
             }
             s.cap = self.gs.cap;
             s.join = self.gs.join;
+            s.miter_limit = Stroke::miter_angle_from_ratio(self.gs.miter);
             if !self.gs.dash.is_empty() && s.width > 0.0 {
-                s.dash = self.gs.dash.iter().map(|d| d * scale / s.width).collect();
+                // The offset goes into the pattern; it started at its start.
+                let dash: Vec<f64> = self.gs.dash.iter().map(|d| d * scale / s.width).collect();
+                let offset = self.gs.dash_offset * scale / s.width;
+                s.dash = crate::dash_from_offset(&dash, offset, s.cap == LineCap::Butt);
             }
             Some(s)
         } else {
@@ -2784,7 +2795,6 @@ impl<'a> Interp<'a> {
             | "setstrokeadjust"
             | "setoverprint"
             | "setsmoothness"
-            | "setmiterlimit"
             | "setblackgeneration"
             | "setundercolorremoval"
             | "settransfer"
@@ -3455,10 +3465,14 @@ impl<'a> Interp<'a> {
                 LineJoin::Round => 1,
                 LineJoin::Bevel => 2,
             })),
-            "currentmiterlimit" => self.push(Obj::Real(10.0)),
+            // The mitre limit was passed over, so every outline took the
+            // program's own (a ratio of 2.6) and corners sharper than that
+            // came in bevelled where the file mitres them.
+            "setmiterlimit" => self.gs.miter = need!(self.pop_num()),
+            "currentmiterlimit" => self.push(Obj::Real(self.gs.miter)),
             "currentflat" => self.push(Obj::Real(1.0)),
             "setdash" => {
-                let _offset = self.pop_num();
+                let offset = self.pop_num();
                 let a = need!(self.pop());
                 self.gs.dash = match a {
                     Obj::Array(items, _) => items
@@ -3472,11 +3486,12 @@ impl<'a> Interp<'a> {
                 if self.gs.dash.iter().all(|v| *v == 0.0) {
                     self.gs.dash.clear();
                 }
+                self.gs.dash_offset = offset.filter(|v| v.is_finite()).unwrap_or(0.0);
             }
             "currentdash" => {
                 let d: Vec<Obj> = self.gs.dash.iter().map(|v| Obj::Real(*v)).collect();
                 self.push(mk_array(d, false));
-                self.push(Obj::Real(0.0));
+                self.push(Obj::Real(self.gs.dash_offset));
             }
             // ----- matrices -----
             "translate" | "scale" => {
@@ -5350,6 +5365,46 @@ mod tests {
         assert_eq!(imp.shapes.len(), 2, "{:?}", imp.warnings);
         assert_eq!(imp.shapes[0].fill_rule, FillRule::NonZero);
         assert_eq!(imp.shapes[1].fill_rule, FillRule::EvenOdd);
+    }
+
+    /// `setmiterlimit` sets the outline's mitre limit (10 when none is
+    /// set, as PostScript has it) and `currentmiterlimit` gives it back:
+    /// it was passed over, so sharp corners came in bevelled.
+    #[test]
+    fn the_mitre_limit_comes_in() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100\n\
+             4 setlinewidth newpath 10 10 moveto 60 40 lineto 110 10 lineto stroke\n\
+             3 setmiterlimit currentmiterlimit 3 ne { 0 setlinewidth } if\n\
+             newpath 10 50 moveto 60 80 lineto 110 50 lineto stroke\nshowpage\n",
+        );
+        assert_eq!(imp.shapes.len(), 2, "{:?}", imp.warnings);
+        let ratios: Vec<f64> = imp
+            .shapes
+            .iter()
+            .map(|s| s.stroke.as_ref().expect("an outline").miter_ratio())
+            .collect();
+        assert!((ratios[0] - 10.0).abs() < 1e-6, "{ratios:?}");
+        assert!((ratios[1] - 3.0).abs() < 1e-6, "{ratios:?}");
+        assert!(imp.shapes[1].stroke.as_ref().unwrap().width > 0.5);
+    }
+
+    /// The offset of `setdash` starts the line that far along the
+    /// pattern (it was dropped), and `currentdash` gives it back.
+    #[test]
+    fn a_dash_offset_goes_into_the_pattern() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100\n\
+             3 setlinewidth [8 4] 5 setdash currentdash 5 ne { 0 setlinewidth } if pop\n\
+             newpath 10 50 moveto 90 50 lineto stroke\nshowpage\n",
+        );
+        let st = imp.shapes[0].stroke.as_ref().expect("an outline");
+        assert!(st.width > 0.5, "{st:?}");
+        let want = [3.0 / 3.0, 4.0 / 3.0, 5.0 / 3.0, 0.0];
+        assert_eq!(st.dash.len(), want.len(), "{:?}", st.dash);
+        for (d, w) in st.dash.iter().zip(want) {
+            assert!((d - w).abs() < 1e-3, "{:?}", st.dash);
+        }
     }
 
     /// #4602: straight horizontal and vertical lines stroked inside a

@@ -135,9 +135,8 @@ fn shapes_round_trip(doc: &Document, v: u16) {
     assert_eq!(s0.dash, vec![3.0, 1.0]);
     assert!(s0.scale_with_object, "{v}");
     assert_eq!(shapes[0].name.as_deref(), Some("box"), "{v}");
-    // Versions 13 to 15 do not keep the transparency yet.
-    let want = if (13..=15).contains(&v) { 1.0 } else { 0.5 };
-    assert!((shapes[0].opacity - want).abs() < 0.01, "{v}");
+    // Every version keeps the transparency (13 to 15 since #5725).
+    assert!((shapes[0].opacity - 0.5).abs() < 0.01, "{v}");
     let eb = shapes[1].bounds();
     assert!(
         (eb.x0 - 100.0).abs() < 0.01 && (eb.y0 - 10.0).abs() < 0.01,
@@ -4060,9 +4059,9 @@ fn version_15_objects_carry_the_arguments_its_files_have() {
             }
         });
         let has = |kind: u32, arg: u32| seen.iter().any(|(k, a)| *k == kind && a.contains(&arg));
-        // No bare transparency value where versions 13 to 15 keep a
-        // record; from 16 the record the files hold (#5125).
-        assert_eq!(has(3, 8000) || has(1, 8000), !(13..16).contains(&v), "{v}");
+        // The bare value before 13; from 13 the record the files hold
+        // (#5125, and #5725 for 13 to 15).
+        assert!(has(3, 8000) || has(1, 8000), "{v}");
         // Text: 16015 in every version but 14 (its files, which open, were
         // written without it and stay so).
         assert_eq!(has(4, 16015), v != 14, "{v}");
@@ -11361,6 +11360,86 @@ fn without_own_members(bytes: &[u8]) -> Vec<u8> {
 /// #5399: a graded or uniform transparency on a group reaches each
 /// object of the group in the file, as the program that reads it shows
 /// it; a group carries no transparency of its own there.
+/// Saved as version 13 to 15, every transparency went out opaque (#5725):
+/// those versions keep it in argument 8000 as the 117-byte record of their
+/// files, uniform (0 at byte 29) or graded (a fountain of greys).
+#[test]
+fn transparencies_are_written_in_versions_13_to_15() {
+    use tracedraw_core::live::{Effect, MergeMode};
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let rect = |ids: &mut tracedraw_core::id::IdSource, x: f64| {
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 30.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = Fill::Solid(Color::rgb8(0, 120, 200));
+        r
+    };
+    let mut half = rect(&mut ids, 10.0);
+    half.opacity = 0.5;
+    let mut graded = rect(&mut ids, 50.0);
+    graded.effects.push(Effect::Transparency {
+        mask: Fill::linear(Color::WHITE, Color::BLACK, 0.0),
+        merge: MergeMode::Normal,
+        target: 2,
+    });
+    // Mirrored, so that a mask placed by the angle alone runs the
+    // wrong way: version 14 read no run before (#5725).
+    let mut mirrored = graded.clone();
+    mirrored.id = ids.shape();
+    mirrored.transform = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
+    doc.pages[0].layers[0].shapes = vec![half, graded, mirrored];
+    let mut masks = Vec::new();
+    doc.set_ids(ids);
+    for v in [13u16, 14, 15] {
+        let written = document_to_cdr_version(&doc, v);
+        // Version 13 is a bare RIFF file, without TraceDraw's members.
+        let bytes = if written.starts_with(b"RIFF") {
+            written
+        } else {
+            without_own_members(&written)
+        };
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let shapes = &back.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 3, "{v}");
+        let run = shapes[2].effects.iter().find_map(|e| match e {
+            Effect::Transparency {
+                mask: Fill::Fountain(f),
+                ..
+            } => f.handles.map(|h| (h.start, h.end)),
+            _ => None,
+        });
+        masks.push(run.expect("the mirrored mask has its run"));
+        assert!(
+            (shapes[0].opacity - 0.5).abs() < 0.01,
+            "{v}: uniform opens at {}",
+            shapes[0].opacity
+        );
+        assert!(
+            shapes[1]
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Transparency { mask: Fill::Fountain(_), .. })),
+            "{v}: graded opens without its mask (opacity {})",
+            shapes[1].opacity
+        );
+        assert!(crate::check::check_bytes(&bytes).expect("checks").is_empty(), "{v}");
+    }
+    // The mirrored object's mask runs the same in the three versions.
+    for (v, (start, end)) in [14, 15].into_iter().zip(&masks[1..]) {
+        let (s13, e13) = masks[0];
+        assert!(
+            (*start - s13).hypot() < 1e-6 && (*end - e13).hypot() < 1e-6,
+            "{v}: {start:?} {end:?} against version 13's {s13:?} {e13:?}"
+        );
+    }
+}
+
 #[test]
 fn a_group_s_transparency_reaches_its_objects() {
     use tracedraw_core::live::{Effect, MergeMode};
@@ -11503,6 +11582,58 @@ fn transparency_merge_modes_are_written_from_16() {
     }
 }
 
+/// #5778: a version 13 to 15 transparency record's merge mode reads in
+/// the codes of the style string's, Invert (code 6) as well as Multiply:
+/// every code but 9 opened as Normal, so a black object merged as Invert
+/// (a white glow in the program that saved the file) came out black.
+#[test]
+fn transparency_merge_modes_read_back_from_13_to_15() {
+    use tracedraw_core::live::{Effect, MergeMode};
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let mut shapes = Vec::new();
+    let merges = [MergeMode::Invert, MergeMode::Multiply, MergeMode::Add];
+    for (i, merge) in merges.iter().enumerate() {
+        let x = 10.0 + 60.0 * i as f64;
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(x, 20.0, x + 40.0, 50.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = Fill::Solid(Color::BLACK);
+        r.effects.push(Effect::Transparency {
+            mask: Fill::linear(Color::WHITE, Color::Gray { v: 0.5 }, 0.0),
+            merge: *merge,
+            target: 2,
+        });
+        shapes.push(r);
+    }
+    doc.pages[0].layers[0].shapes = shapes;
+    doc.set_ids(ids);
+    for v in [13u16, 14, 15] {
+        // Version 13 is a bare RIFF file, with no place for own members.
+        let written = document_to_cdr_version(&doc, v);
+        let bytes = if written.starts_with(b"PK") {
+            without_own_members(&written)
+        } else {
+            written
+        };
+        let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let read = &back.pages[0].layers[0].shapes;
+        assert_eq!(read.len(), 3, "{v}: {:?}", rep.warnings);
+        for (s, want) in read.iter().zip(&merges) {
+            let got = s.effects.iter().find_map(|e| match e {
+                Effect::Transparency { merge, .. } => Some(*merge),
+                _ => None,
+            });
+            assert_eq!(got, Some(*want), "{v}: {:?} {:?}", s.effects, rep.warnings);
+        }
+    }
+}
+
 /// #5608: a dashed outline's style string carries its dash pattern, ends
 /// and corners, as the program that reads the files draws an object's
 /// outline from there; and the reader takes the pattern back from it.
@@ -11572,4 +11703,100 @@ fn one_letter_width_for_a_text_goes_out_as_its_stretch() {
     let mut ids = doc.ids().clone();
     let two = text_shape(&mut ids, vec![a, b], TextAlign::Left);
     assert!(super::letter_width_on_object(&two).is_none());
+}
+
+/// Bold text TraceDraw thickens from the only face of its font, a
+/// regular one, goes out regular beside that face when the font is
+/// embedded: no bold style, `font` record or font table entry, so the
+/// program that reads the files does not ask for a bold face neither the
+/// file nor the system has (#5830, "Daylove_DEMO" with one regular face).
+/// The object takes an outline of its colour as wide as the thickening,
+/// and TraceDraw opens the text bold again with no outline. Saved without
+/// embedding, the text stays bold.
+#[test]
+fn thickened_bold_goes_out_regular_beside_the_embedded_face() {
+    const REGULAR: &[u8] =
+        include_bytes!("../../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+    let regular = std::sync::Arc::new(with_fs_selection(
+        &with_weight(
+            &with_names(
+                REGULAR,
+                &[(1, "Daylove_DEMO"), (2, "Regular"), (6, "Daylove_DEMO")],
+            ),
+            400,
+        ),
+        0x40,
+    ));
+    let mut ids = tracedraw_core::id::IdSource::default();
+    let mut span = TextSpan::new("Teste do TraceDraw", "Daylove_DEMO", 48.0);
+    span.bold = true;
+    let doc = doc_with(vec![text_shape(&mut ids, vec![span], TextAlign::Left)]);
+    for embed in [true, false] {
+        let previews = Previews {
+            fonts: vec![FontFace {
+                family: "Daylove_DEMO".into(),
+                bold: true,
+                italic: false,
+                data: Some(regular.clone()),
+            }],
+            embed_fonts: embed,
+            ..Default::default()
+        };
+        let bytes = document_to_cdr_version_with(&doc, NEWEST_VERSION, &previews);
+        let p = package_fonts(&bytes);
+        let bold_written = p.styles.contains(r#""weight":"4096""#);
+        assert_eq!(bold_written, !embed, "{embed}: {}", p.styles);
+        assert_eq!(p.entries.len(), 1, "{:?}", p.entries);
+        assert_eq!(p.entries[0].1, 0x40);
+        assert_eq!(
+            p.records.iter().any(|r| r.1 == 0x1000),
+            !embed,
+            "{embed}: {:?}",
+            p.records
+        );
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let shape = &back.pages[0].layers[0].shapes[0];
+        let ShapeKind::Text { spans, .. } = &shape.kind else {
+            panic!("not text");
+        };
+        assert!(spans[0].bold, "{embed}");
+        assert!(shape.stroke.is_none(), "{embed}: {:?}", shape.stroke);
+        if embed {
+            // Without TraceDraw's own member: regular text with an
+            // outline of 0.02 of its size.
+            let plain = without_member(&bytes, crate::kept_effects::MEMBER);
+            let (other, _) = crate::open_bytes(&plain, "other").expect("reads");
+            let s = &other.pages[0].layers[0].shapes[0];
+            let ShapeKind::Text { spans, .. } = &s.kind else {
+                panic!("not text");
+            };
+            assert!(!spans[0].bold);
+            let w = s.stroke.as_ref().expect("an outline").width;
+            assert!((w - 48.0 * 25.4 / 72.0 * 0.02).abs() < 0.01, "{w}");
+        }
+    }
+}
+
+/// A version 16+ package without its member `drop`, every member stored.
+fn without_member(bytes: &[u8], drop: &str) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut dropped = false;
+    for i in 0..archive.len() {
+        let mut m = archive.by_index(i).expect("a member");
+        let name = m.name().expect("name").into_owned();
+        if name == drop {
+            dropped = true;
+            continue;
+        }
+        let mut data = Vec::new();
+        m.read_to_end(&mut data).expect("reads");
+        out.start_file(name, stored).expect("member");
+        out.write_all(&data).expect("writes");
+    }
+    assert!(dropped, "the member to drop");
+    out.finish().expect("package").into_inner()
 }

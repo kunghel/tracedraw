@@ -292,6 +292,7 @@ mod scripting;
 mod segment_delete;
 mod select_region;
 mod select_same;
+mod underbase;
 mod quick_cmds;
 mod select_similar;
 mod slices;
@@ -1478,6 +1479,8 @@ impl eframe::App for Shell {
         app.refresh_callouts();
         // Live area objects follow their outlines (#5435).
         app.refresh_live_areas();
+        // The text fields show the text at the caret of a table cell.
+        app.sync_text_bar_from_cell();
         // Blends follow their end objects.
         app.refresh_blends();
         // Live fits follow their paths and objects.

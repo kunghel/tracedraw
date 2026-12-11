@@ -152,7 +152,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     w.shadow_pictures = previews.shadows.iter().map(|p| (p.shape, p)).collect();
     w.painted_bitmaps = Some(&previews.painted_bitmaps);
     w.faces = &previews.fonts;
-    w.tech = fonts::face_tech(&previews.fonts);
+    w.tech = fonts::face_tech(&previews.fonts, previews.embed_fonts);
     w.embed_fonts = previews.embed_fonts;
     w.paragraph_frames = previews.paragraph_frames;
     let mut tree = w.document(doc);
@@ -4905,7 +4905,7 @@ impl<'a> Writer<'a> {
                                     && f.bold == sp.bold
                                     && f.italic == sp.italic
                             })
-                            .and_then(fonts::drawn_style);
+                            .and_then(|f| fonts::written_style(f, self.embed_fonts));
                         self.drawn_styles.insert(key, d);
                         d
                     }
@@ -4915,7 +4915,9 @@ impl<'a> Writer<'a> {
                         file_sp.italic = italic;
                         match weight {
                             700 => file_sp.bold = true,
-                            400 => {}
+                            // Bold thickened from the regular face goes
+                            // out regular beside it (#5830).
+                            400 => file_sp.bold = false,
                             w => file_sp.set_variation("wght", Some(f64::from(w))),
                         }
                     }
@@ -6363,6 +6365,14 @@ impl<'a> Writer<'a> {
                 .as_ref()
                 .map_or(GRAPHIC_STYLE_ID, |(_, _, style)| *style);
             args.push((ARG_STYLE, style.to_le_bytes().to_vec()));
+            // Versions 13 to 15 keep a transparency in argument 8000 as
+            // the 117-byte record of the files of those versions (#5725:
+            // saved as them, every transparency went out opaque).
+            if v.tagged() {
+                if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+                    args.push((ARG_OPACITY, record));
+                }
+            }
         }
         // A zero 12000 in every version and, in 7 to 12, the zero
         // rotation angle (12030), as every object of the files of those
@@ -6396,11 +6406,9 @@ impl<'a> Writer<'a> {
         if let Some(n) = &s.name {
             args.push((ARG_NAME, name_bytes(v, n)));
         }
-        // From version 13 the argument holds a tagged record (lenses and
-        // transparencies) whose transparency layout is not known yet; the
-        // older bare value made a version 15 file "contain an invalid
-        // object" in the program that wrote the samples. Style strings
-        // carry the transparency from 16.
+        // From version 13 the argument holds the tagged record written
+        // above; the older bare value made a version 15 file "contain an
+        // invalid object" in the program that wrote the samples.
         if s.opacity < 0.999 && !v.tagged() {
             args.push((ARG_OPACITY, opacity_arg(v, s.opacity)));
         }
@@ -6557,13 +6565,18 @@ impl<'a> Writer<'a> {
                 for x in [start.x, start.y, end.x, end.y] {
                     rec.i32(units(x));
                 }
-                rec.u32(0).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
+                // 125 at 57 in the version 13 and 15 files of #1257.
+                let at_57 = if self.v.style_strings() { 0 } else { 125 };
+                rec.u32(at_57).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
                 rec.u32(grey_id).zeros(8);
             }
             None => {
                 let percent = ((1.0 - s.opacity.clamp(0.0, 1.0)) * 100_000.0).round() / 1000.0;
-                // No box, as in the version 24 file of #1706.
-                rec.zeros(16).u32(1).u32(u32::MAX);
+                // No box, as in the version 24 file of #1706. Versions 13
+                // to 15 mark a uniform transparency with 0 at byte 29 (the
+                // version 15 file of #3222), later ones with 1.
+                let uniform_mark = u32::from(self.v.style_strings());
+                rec.zeros(16).u32(uniform_mark).u32(u32::MAX);
                 rec.u16(0).u16(0).zeros(16);
                 rec.u32(u32::MAX).f64(percent).f64(0.0).u32(merge).u32(2).zeros(20);
                 rec.u32(fill_id).zeros(8);
@@ -6881,9 +6894,10 @@ impl<'a> Writer<'a> {
             let ev = tracedraw_core::live::evaluate(s);
             let mut all: Vec<Shape> = ev.below.clone();
             let mut main = ev.main.clone();
-            // A graded transparency is written as a uniform one: the mean
-            // opacity of its mask (as files read before masks were).
-            // Version 16+ style strings keep the gradient itself.
+            // Before version 13 a graded transparency is written as a
+            // uniform one: the mean opacity of its mask (as files read
+            // before masks were). From 13 the transparency record keeps
+            // the gradient itself (#5725).
             let graded = s.effects.iter().find_map(|e| match e {
                 tracedraw_core::live::Effect::Transparency {
                     mask: Fill::Fountain(f),
@@ -6902,7 +6916,7 @@ impl<'a> Writer<'a> {
                 }
                 _ => None,
             });
-            if let Some(m) = merge.filter(|_| self.v.style_strings()) {
+            if let Some(m) = merge.filter(|_| self.v.tagged()) {
                 fn ids(s: &Shape, out: &mut Vec<tracedraw_core::ShapeId>) {
                     out.push(s.id);
                     if let ShapeKind::Group { children, .. } = &s.kind {
@@ -6917,7 +6931,7 @@ impl<'a> Writer<'a> {
             }
             match graded {
                 Some((mask, target))
-                    if self.v.style_strings() && matches!(main.kind, ShapeKind::Group { .. }) =>
+                    if self.v.tagged() && matches!(main.kind, ShapeKind::Group { .. }) =>
                 {
                     // A group carries no transparency in the file: each
                     // object it holds takes the group's, its run kept where
@@ -6927,7 +6941,7 @@ impl<'a> Writer<'a> {
                         self.graded.insert(id, (mask, target));
                     }
                 }
-                Some(g) if self.v.style_strings() => {
+                Some(g) if self.v.tagged() => {
                     self.graded.insert(main.id, g);
                 }
                 _ => {
@@ -7181,6 +7195,38 @@ impl<'a> Writer<'a> {
                 // paragraph's.
                 let own_align = *align;
                 let file_spans = self.file_spans(spans);
+                // Bold TraceDraw thickens from a regular face goes out
+                // regular beside the embedded face (#5830); text all of it
+                // so, of one size and colour and with no outline of its
+                // own, takes an outline of its colour as wide as the
+                // thickening, so other programs show it as heavy as here.
+                let kept_source = s;
+                let thickened = file_spans
+                    .as_ref()
+                    .filter(|f| {
+                        s.stroke.is_none()
+                            && !f.is_empty()
+                            && spans.iter().zip(f.iter()).all(|(a, b)| a.bold && !b.bold)
+                            && spans.iter().all(|sp| {
+                                (sp.size_pt - spans[0].size_pt).abs() < 1e-9
+                                    && sp.fill.as_ref().is_none_or(|f| *f == s.fill)
+                            })
+                    })
+                    .and_then(|_| match &s.fill {
+                        Fill::Solid(c) => {
+                            let mut o = s.clone();
+                            let mut st = tracedraw_core::Stroke::new(
+                                *c,
+                                spans[0].size_pt * 25.4 / 72.0 * 0.02,
+                            );
+                            st.join = tracedraw_core::LineJoin::Round;
+                            st.cap = tracedraw_core::LineCap::Round;
+                            o.stroke = Some(st);
+                            Some(o)
+                        }
+                        _ => None,
+                    });
+                let s = thickened.as_ref().unwrap_or(s);
                 // Italic TraceDraw slants from an upright file goes out
                 // upright (#1733); the package's own member keeps the
                 // text, so TraceDraw opens it italic again. The box is the
@@ -7191,7 +7237,7 @@ impl<'a> Writer<'a> {
                         spans
                             .iter()
                             .zip(f.iter())
-                            .any(|(a, b)| a.italic && !b.italic)
+                            .any(|(a, b)| a.italic && !b.italic || a.bold && !b.bold)
                     })
                     .filter(|_| self.v.zip() && self.drawing_effects == 0)
                     .map(|f| {
@@ -7293,7 +7339,7 @@ impl<'a> Writer<'a> {
                         Some((record, character, style_for(*align))),
                         centre,
                     );
-                    self.keep_slanted(s, slant_kept, usdn_before);
+                    self.keep_slanted(kept_source, slant_kept, usdn_before);
                     return placed;
                 }
                 // The character settings of the first run, the width of
@@ -7334,7 +7380,7 @@ impl<'a> Writer<'a> {
                     Some((record, character, style_for(*align))),
                     centre,
                 );
-                self.keep_slanted(s, slant_kept, usdn_before);
+                self.keep_slanted(kept_source, slant_kept, usdn_before);
                 placed
             }
             _ => {

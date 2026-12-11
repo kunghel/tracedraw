@@ -5826,6 +5826,13 @@ impl App {
         };
         let before: Vec<char> = self.edit_text().chars().collect();
         let at_end = te.caret == te.anchor && te.caret == before.len();
+        // An autocorrect step changes the word just typed: the caret stays
+        // after the typing (with its space), so typing goes on (#5816).
+        let correction = if redo {
+            self.engine.redo_label()
+        } else {
+            self.engine.undo_label()
+        } == Some(crate::text_editing::AUTOCORRECT_STEP);
         self.finish_text();
         if self.doc().find_shape(te.shape).is_none() {
             return;
@@ -5858,6 +5865,14 @@ impl App {
                 .count();
             (after.len() - suffix).min(len)
         });
+        // After an autocorrect step the caret keeps its place from the
+        // end of the text.
+        let changed_at = if correction && te.caret == te.anchor {
+            let from_end = before.len().saturating_sub(te.caret);
+            Some(len.saturating_sub(from_end))
+        } else {
+            changed_at
+        };
         // A caret at the end stays at the end (typing goes on after what
         // came back); elsewhere it stays where it was.
         self.text_edit = Some(if let Some(at) = changed_at {
@@ -7044,6 +7059,27 @@ impl App {
                 }
             }
         }
+        // With guidelines selected and no object, C, E and P put them on
+        // the middle of the page (#5594).
+        if self.selection.is_empty()
+            && !self.selected_guides.is_empty()
+            && !nodes_chosen
+            && self.curve.is_none()
+        {
+            use crate::ops::Align;
+            for (k, a) in [
+                (Key::C, Align::CenterV),
+                (Key::E, Align::CenterH),
+                (Key::P, Align::CenterPage),
+            ] {
+                // The key is used even when no guideline moved, so it
+                // never falls through to a tool shortcut.
+                if pressed(k, Modifiers::NONE) {
+                    self.center_selected_guides(a);
+                    return;
+                }
+            }
+        }
         if !self.selection.is_empty() && !nodes_chosen && self.curve.is_none() {
             use crate::ops::Align;
             for (k, a) in [
@@ -7067,17 +7103,6 @@ impl App {
             for (k, d) in App::DISTRIBUTE_KEYS {
                 if pressed(k, Modifiers::SHIFT) {
                     self.distribute(d);
-                    return;
-                }
-            }
-        }
-        // Guidelines selected and no objects: P puts them through the
-        // page centre, E centres the vertical ones across and C the
-        // horizontal ones up and down, as the keys align objects (#5594).
-        if self.selection.is_empty() && !self.selected_guides.is_empty() && self.curve.is_none() {
-            for (k, c) in [(Key::P, 'P'), (Key::E, 'E'), (Key::C, 'C')] {
-                if pressed(k, Modifiers::NONE) {
-                    self.centre_selected_guides(c);
                     return;
                 }
             }

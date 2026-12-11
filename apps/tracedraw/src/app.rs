@@ -2057,6 +2057,9 @@ pub struct App {
     pub spread_adopted: Vec<crate::multipage::Adopted>,
     /// The wheel zoom still gliding (#1648).
     pub zoom_glide: crate::view_motion::ZoomGlide,
+    /// "Center mouse when zooming with the mouse wheel": where the pointer
+    /// was and where it was sent, until the system has moved it (#5839).
+    pub wheel_warp: Option<(Pos2, Pos2)>,
     /// Help > Benchmark: the run going on or just finished.
     pub benchmark: crate::ui::benchmark::Bench,
     /// The pan's slide after a flick (#831).
@@ -2799,6 +2802,10 @@ pub struct App {
     /// changes made outside [`App::run`] (the property bar's outline
     /// width, the Shape tool's nodes) refit them once a frame (#5435).
     pub live_areas_checked: u64,
+    /// The cell, caret and state of the drawing the text fields were
+    /// last read from while a table cell is edited (see
+    /// [`App::sync_text_bar_from_cell`]).
+    pub cell_bar_read: Option<(ShapeId, (u32, u32), usize, usize, u64)>,
     /// The live fill a Ctrl+click chose (#4300): its group and its index
     /// among the group's fills ([`crate::live_fill_pick`]).
     pub live_fill_pick: Option<(ShapeId, usize)>,
@@ -4136,6 +4143,7 @@ impl App {
             multipage: false,
             spread_adopted: Vec::new(),
             zoom_glide: Default::default(),
+            wheel_warp: None,
             benchmark: Default::default(),
             pan_inertia: Default::default(),
             font_sampler: Default::default(),
@@ -4445,6 +4453,7 @@ impl App {
             area_fill_live: false,
             live_area_sig: None,
             live_areas_checked: 0,
+            cell_bar_read: None,
             live_fill_pick: None,
             area_fill_guides: false,
             mesh_rows: 2,
@@ -13519,8 +13528,9 @@ impl App {
     }
 
     /// Import a text document (TXT, RTF, DOCX) as a paragraph text frame
-    /// filling the page inside 20 mm margins, or the document's own
-    /// margins when it gives them (DOCX). A text longer than the page
+    /// as wide as the page inside 20 mm margins, or the document's own
+    /// margins when it gives them (DOCX), and as tall as its lines (#5828).
+    /// A text longer than the page
     /// goes on over new pages after the current one, of its size, in
     /// frames linked one to the next; a page break of the file starts a
     /// new page (#4780). One undo step.
@@ -13562,6 +13572,29 @@ impl App {
                 };
                 for f in &mut frames {
                     f.name = name.clone();
+                }
+                // A text that fits on the page comes in a frame as tall as
+                // its lines, its top edge where the page's text starts,
+                // not a frame filling the page below it (#5828).
+                if let [only] = frames.as_mut_slice() {
+                    if let ShapeKind::Text {
+                        spans,
+                        origin,
+                        frame: Some(frame),
+                        align,
+                        para,
+                        ..
+                    } = &mut only.kind
+                    {
+                        if let Some((o, f)) =
+                            crate::text_frames::grown_frame(spans, *origin, *frame, *align, para)
+                        {
+                            if f.height < frame.height {
+                                *origin = o;
+                                *frame = f;
+                            }
+                        }
+                    }
                 }
                 let first = frames.remove(0);
                 let first_id = first.id;

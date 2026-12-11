@@ -43,7 +43,9 @@ pub(crate) fn ico_size_combo(ui: &mut Ui, size: &mut u32, width: f32) -> egui::R
 /// The pixel size a raster export of `w_mm` by `h_mm` has at `dpi` (the
 /// renderer rounds up).
 pub fn export_pixels(w_mm: f64, h_mm: f64, dpi: f64) -> (u32, u32) {
-    let px = |mm: f64| (mm / 25.4 * dpi).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let px = |mm: f64| {
+        tracedraw_render::whole_pixels(mm / 25.4 * dpi).clamp(1.0, f64::from(u32::MAX)) as u32
+    };
     (px(w_mm), px(h_mm))
 }
 
@@ -526,6 +528,17 @@ impl ExportState {
             web: true,
             ..Default::default()
         }
+    }
+    /// Export for Web for a drawing in `units` whose pixels are `dpi`
+    /// dots per inch: a drawing measured in pixels comes out at its own
+    /// resolution, so a 1280 by 720 px page is 1280 by 720 pixels; at
+    /// 96 dpi a page of 72 dpi pixels came out a third larger (#5766).
+    pub fn web_for(units: crate::app::Units, dpi: f64) -> Self {
+        let mut st = Self::web();
+        if units == crate::app::Units::Pixels && dpi.is_finite() && dpi > 0.0 {
+            st.dpi = dpi.clamp(MIN_EXPORT_DPI, 2400.0);
+        }
+        st
     }
     pub fn office() -> Self {
         ExportState {
@@ -7734,6 +7747,19 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
         let doc_pages = printed_page_sizes(app, st);
         let options = crate::export::print_layout(app, st, app.doc());
         let plan = crate::imposition::plan(&doc_pages, &options);
+        // Tiled, each sheet prints as tiles of the paper (#5746: the
+        // sketch showed one sheet and "Sheets: 1" whatever the tiles).
+        let tiling = st.tile.then(|| st.tiling());
+        let sheet_count: usize = match &tiling {
+            Some(t) => plan
+                .iter()
+                .map(|s| {
+                    let (nx, ny) = t.count(s.size);
+                    nx * ny
+                })
+                .sum(),
+            None => plan.len(),
+        };
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(220.0, 180.0), egui::Sense::hover());
             if let Some(sheet) = plan.first() {
@@ -7782,9 +7808,41 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                         );
                     }
                 }
+                // The tiles over the sheet, each with its name, as they
+                // print (overlapping by the overlap).
+                if let Some(t) = &tiling {
+                    let parts = crate::imposition::tile_parts(t, sheet.size);
+                    if parts.len() > 1 {
+                        for (part, name) in parts {
+                            let tile = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    o.x + part.x0 as f32 * k,
+                                    o.y + h - part.y1 as f32 * k,
+                                ),
+                                egui::pos2(
+                                    o.x + part.x1 as f32 * k,
+                                    o.y + h - part.y0 as f32 * k,
+                                ),
+                            );
+                            p.rect_stroke(
+                                tile,
+                                0.0,
+                                egui::Stroke::new(1.0, Tokens::text_dim()),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                tile.left_top() + egui::vec2(3.0, 2.0),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                egui::FontId::proportional(9.0),
+                                Tokens::text_dim(),
+                            );
+                        }
+                    }
+                }
             }
             ui.label(
-                egui::RichText::new(trf("print.sheets", &[("n", &plan.len().to_string())]))
+                egui::RichText::new(trf("print.sheets", &[("n", &sheet_count.to_string())]))
                     .color(Tokens::text_dim()),
             );
             if st.layout_kind == 2 {
@@ -11176,6 +11234,38 @@ pub(crate) mod tests {
         assert_eq!(dpi_for_pixels(f64::NAN, 32), None);
         assert_eq!(dpi_for_pixels(1.0, 1_000_000), Some(2400.0));
     }
+
+    /// #5766: a page of 1280 by 720 pixels of 72 dpi, kept in millimetres,
+    /// comes out 1280 by 720 at 72 dpi, not 1281 by 721; a size really a
+    /// little over a pixel still rounds up.
+    #[test]
+    fn a_page_measured_in_pixels_exports_at_its_pixel_size() {
+        let mm = |px: f64, dpi: f64| px * 25.4 / dpi;
+        for dpi in [72.0, 96.0, 150.0, 300.0] {
+            for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (1707.0, 961.0), (3.0, 7.0)] {
+                assert_eq!(
+                    export_pixels(mm(w, dpi), mm(h, dpi), dpi),
+                    (w as u32, h as u32),
+                    "{w}x{h} at {dpi}"
+                );
+                let (pw, ph, _) = tracedraw_render::ViewTransform::whole_page(
+                    mm(w, dpi),
+                    mm(h, dpi),
+                    dpi / 25.4,
+                );
+                assert_eq!((pw, ph), (w as u32, h as u32), "{w}x{h} at {dpi}");
+            }
+        }
+        assert_eq!(export_pixels(mm(1280.01, 72.0), 10.0, 72.0).0, 1281);
+        // Export for Web takes the drawing's own pixels when it is
+        // measured in them, 96 dpi otherwise.
+        use crate::app::Units;
+        assert_eq!(ExportState::web_for(Units::Pixels, 72.0).dpi, 72.0);
+        assert_eq!(ExportState::web_for(Units::Millimeters, 300.0).dpi, 96.0);
+        assert_eq!(ExportState::web_for(Units::Pixels, f64::NAN).dpi, 96.0);
+        let st = ExportState::web_for(Units::Pixels, 72.0);
+        assert_eq!(export_pixels(mm(1280.0, 72.0), mm(720.0, 72.0), st.render_dpi()), (1280, 720));
+    }
     use super::*;
 
     #[test]
@@ -12475,6 +12565,43 @@ mod booklet_fields_tests {
             let o = crate::export::print_layout(&app, &st, app.doc());
             assert_eq!(o.booklet.up, up);
         }
+    }
+
+    /// #5746: tiled, the sketch counts the tiles that print, as many as
+    /// the print makes (it said "Sheets: 1" whatever the tiles), and
+    /// draws them with their names.
+    #[test]
+    fn the_sketch_counts_the_tiles_of_a_poster() {
+        let ctx = crate::theme::ui_context();
+        let app = App::headless();
+        let mut st = PrintState::default();
+        st.tile = true;
+        st.fit_to_page = false;
+        st.scale = 300.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| print_layout_fields(&app, ui, &mut st));
+        out.textures_delta.clear();
+        let shown: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let printed = crate::export::print_sheets(&app, &st).pages.len();
+        assert!(printed > 1, "{printed}");
+        assert!(
+            shown.contains(&trf("print.sheets", &[("n", &printed.to_string())])),
+            "{printed}: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "A1") && shown.iter().any(|t| t == "B2"), "{shown:?}");
     }
 
     /// The summary under the sketch counts the pages that print, not the

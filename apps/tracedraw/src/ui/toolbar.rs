@@ -1674,21 +1674,34 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     .all(|s| matches!(s.kind, ShapeKind::Text { .. })) =>
             {
                 // Text selected with the Pick tool: the object fields, then
-                // the text fields. A text fitted to a path also gets how it
-                // follows the path (placement, distance, mirrors) first; a
-                // separate arm for it came after this one and was never
-                // reached (#193).
-                object_properties(app, ui);
-                vsep(ui);
-                if app.fitted_text().is_some() {
-                    crate::ui::text_path_bar::text_path_bar(app, ui);
-                    vsep(ui);
-                }
+                // the text fields. With Options > Edit "Text fields first"
+                // (off at first) the text fields come first, where the Text
+                // tool's bar has them, so the font, size and style controls
+                // stay put when a double click starts editing the text
+                // (#5536). A text fitted to a path also gets how it follows
+                // the path (placement, distance, mirrors); a separate arm
+                // for it came after this one and was never reached (#193).
                 if let Some(first) = shapes.first() {
                     let id = first.id;
                     app.sync_text_defaults_from(id);
                 }
-                text_properties(app, ui);
+                if app.settings.text_fields_first {
+                    text_properties(app, ui);
+                    vsep(ui);
+                    object_properties(app, ui);
+                    if app.fitted_text().is_some() {
+                        vsep(ui);
+                        crate::ui::text_path_bar::text_path_bar(app, ui);
+                    }
+                } else {
+                    object_properties(app, ui);
+                    vsep(ui);
+                    if app.fitted_text().is_some() {
+                        crate::ui::text_path_bar::text_path_bar(app, ui);
+                        vsep(ui);
+                    }
+                    text_properties(app, ui);
+                }
                 crate::ui::propbar::sep(ui);
                 crate::ui::propbar::wrap_part(app, ui);
                 crate::ui::propbar::arrange_part(app, ui);
@@ -5273,6 +5286,72 @@ mod tests {
         assert_eq!(after.style, BalloonStyle::Thought, "the selected balloon");
         assert_eq!(after.body, before.body, "same box");
         assert_eq!(after.tip, before.tip, "same tail tip");
+    }
+
+    /// #5536: with Options > Edit "Text fields first", the font, size and
+    /// style controls sit at the same place on the bar with text selected
+    /// by the Pick tool and with the same text in the Text tool (what a
+    /// double click switches to), and the object fields come after them.
+    /// Off (the default) the object fields still come first.
+    #[test]
+    fn the_text_controls_keep_their_place_when_text_goes_into_editing() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.settings.text_fields_first = true;
+        app.start_text(tracedraw_core::geometry::Point::new(10.0, 20.0), None);
+        app.text_insert("Hello");
+        app.finish_text();
+        let id = app.selection[0];
+        let ctx = crate::theme::ui_context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(6000.0, 60.0));
+        // The left edge of the first text on the bar that is `label`.
+        let left_of = |app: &mut App, label: &str| -> Option<f32> {
+            let mut found = None;
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| property_bar(app, ui),
+                );
+                out.textures_delta.clear();
+                found = out
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().min.x)
+                        }
+                        _ => None,
+                    })
+                    .reduce(f32::min);
+            }
+            found
+        };
+        // The bold, italic, underline and strikethrough buttons.
+        app.select(vec![id]);
+        app.set_tool(Tool::Pick);
+        let picked = left_of(&mut app, "B").expect("Bold on the Pick bar");
+        let size_picked = left_of(&mut app, "U").expect("Underline on the Pick bar");
+        app.set_tool(Tool::Text);
+        let editing = left_of(&mut app, "B").expect("Bold on the Text bar");
+        let size_editing = left_of(&mut app, "U").expect("Underline on the Text bar");
+        assert!((picked - editing).abs() < 1.0, "{picked} against {editing}");
+        assert!(
+            (size_picked - size_editing).abs() < 1.0,
+            "{size_picked} against {size_editing}"
+        );
+        // The object fields (the X of the position) come after them.
+        app.set_tool(Tool::Pick);
+        let x_label = left_of(&mut app, "X:").expect("the X field on the Pick bar");
+        assert!(x_label > picked, "{x_label} after {picked}");
+        // Off, the bar is as before: the object fields first.
+        app.settings.text_fields_first = false;
+        let bold = left_of(&mut app, "B").expect("Bold on the Pick bar");
+        let x_label = left_of(&mut app, "X:").expect("the X field on the Pick bar");
+        assert!(x_label < bold, "{x_label} before {bold}");
     }
 
     /// #1892: with a drawing tool and nothing selected, the property bar

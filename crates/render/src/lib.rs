@@ -49,6 +49,26 @@ pub struct ViewTransform {
     pub stretch_y: f64,
 }
 
+/// Whole pixels for a side of `v` pixels: rounded up, but a size a
+/// rounding error over a whole number (1280 px of a page measured in
+/// pixels, through millimetres and back, or kept by a file to the
+/// micrometre) is that number, not one more (#5766: a 1280 by 720 px
+/// page came out 1281 by 721). Up to [`PIXEL_HAIR`] of a pixel is such
+/// an error.
+pub fn whole_pixels(v: f64) -> f64 {
+    let snapped = v.round();
+    if (v - snapped).abs() <= PIXEL_HAIR.max(1e-6 * v.abs()) {
+        snapped
+    } else {
+        v.ceil()
+    }
+}
+
+/// The share of a pixel a size may lie over a whole number and still
+/// count as that number in [`whole_pixels`]: far less than anything a
+/// pixel shows.
+pub const PIXEL_HAIR: f64 = 0.005;
+
 impl ViewTransform {
     /// A page of `width` by `height` mm at `zoom` pixels per mm as a
     /// picture of whole pixels: the page's size rounded up, as the
@@ -59,7 +79,7 @@ impl ViewTransform {
     /// picture's width, height and the view.
     pub fn whole_page(width: f64, height: f64, zoom: f64) -> (u32, u32, ViewTransform) {
         let px = |mm: f64| {
-            let v = (mm * zoom).ceil();
+            let v = whole_pixels(mm * zoom);
             // A size that is not a number asks for a picture too large
             // to make, as before (no picture rather than a wrong one).
             if v.is_nan() {
@@ -745,6 +765,66 @@ pub fn moved_reach(doc: &Document, ids: &[ShapeId], from: Affine, to: Affine) ->
         }
     }
     region.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
+}
+
+/// Whether a drag of the top level objects `ids` of `page` over `visible`
+/// (page mm, the part of the page in the window) may be shown as the
+/// page drawn once without them with them drawn once alone laid over it
+/// where the drag takes them, the same pixels as drawing the page again:
+/// each of them plain (no effects, shadow, transparency mask, overprint
+/// or text wrap around it, so it paints the same over anything and
+/// changes nothing beneath), no lens on the page, and nothing drawn
+/// after the first of them that is not one of them reaching into
+/// `visible` (it would be drawn beneath them) (#5757).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn moves_as_a_layer(doc: &Document, page: PageId, ids: &[ShapeId], visible: Rect) -> bool {
+    fn plain(s: &Shape) -> bool {
+        s.effects.is_empty()
+            && s.shadow.is_none()
+            && s.opacity_mask.is_none()
+            && !s.overprint_fill
+            && !s.overprint_outline
+            && !s.wrap_text
+            && match &s.kind {
+                ShapeKind::Group { children } => children.iter().all(plain),
+                ShapeKind::ClipFrame { frame, contents } => plain(frame) && contents.iter().all(plain),
+                _ => true,
+            }
+    }
+    let moved: std::collections::HashSet<ShapeId> = ids.iter().copied().collect();
+    if moved.is_empty() {
+        return false;
+    }
+    let Ok(layers) = doc.layers_drawn_for_page(page) else {
+        return false;
+    };
+    if page_reach_in(doc, &layers).0 {
+        return false;
+    }
+    let mut map = PageBounds::default();
+    let (mut seen, mut found) = (false, 0usize);
+    for l in layers.iter().filter(|l| l.visible) {
+        for s in &l.shapes {
+            if moved.contains(&s.id) {
+                if !plain(s) {
+                    return false;
+                }
+                seen = true;
+                found += 1;
+                continue;
+            }
+            if !seen {
+                continue;
+            }
+            match bounds_walk(s, Affine::IDENTITY, &mut map, &doc.symbols) {
+                Reach::Nothing => {}
+                Reach::Inside(r) if r.x1 < visible.x0 || r.x0 > visible.x1 || r.y1 < visible.y0 || r.y0 > visible.y1 => {}
+                _ => return false,
+            }
+        }
+    }
+    // Every one of them a top level object of a layer drawn.
+    found == moved.len()
 }
 
 /// Whether something on `page` has a fill that a picture drawn with
@@ -6614,7 +6694,8 @@ fn wide_box_blur(pm: &mut Pixmap, radius: i32, passes: usize) {
         accel::box_blur(pm, radius, passes);
         return;
     }
-    let k = (radius + BLUR_REACH - 1) / BLUR_REACH;
+    // Saturating: a softness of any size in a file stays a number.
+    let k = radius.saturating_add(BLUR_REACH - 1) / BLUR_REACH;
     let (w, h) = (pm.width(), pm.height());
     let ku = k as u32;
     let (sw, sh) = (w.div_ceil(ku), h.div_ceil(ku));
@@ -6701,7 +6782,11 @@ fn shade_shadow(
     // width each spread it over three and a half times that, and the
     // shadow of a small object or a thin letter came out so faint it
     // could hardly be seen, at any opacity (#4848).
-    let radius = (blur * zoom / 2.0).round() as i32;
+    // A blur wider than the layer spreads it evenly all the same: kept
+    // within the layer's side, a softness of any size in a file (1e30)
+    // made a radius past what the passes can count (a crash).
+    let side = f64::from(layer.width().max(layer.height()));
+    let radius = (blur * zoom / 2.0).round().clamp(0.0, side) as i32;
     let feathered = radius > 0;
     if feathered {
         match sh.feather_direction {
@@ -6929,7 +7014,7 @@ pub fn merge_blend(merge: tracedraw_core::live::MergeMode) -> tiny_skia::BlendMo
         M::Saturation => B::Saturation,
         M::Color => B::Color,
         M::Lightness => B::Luminosity,
-        M::Invert => B::Exclusion,
+        M::Invert => B::SourceOver,
         M::And | M::Or | M::Xor => B::Xor,
         M::Behind => B::DestinationOver,
         M::Screen => B::Screen,
@@ -6948,7 +7033,9 @@ pub fn merge_blend(merge: tracedraw_core::live::MergeMode) -> tiny_skia::BlendMo
 /// leaves the backdrop as it is and darker source colours darken it,
 /// #2512), Texturize (the backdrop multiplied by the source's lightness)
 /// and Lightness (the source's HSL lightness with the backdrop's hue and
-/// saturation), which are mixed pixel by pixel here.
+/// saturation), which are mixed pixel by pixel here, and Invert (the
+/// source's opposite colour laid over as it is: a black object under a
+/// see-through mask lights what lies beneath with white, #5778).
 pub fn composite_layer(
     target: &mut Pixmap,
     layer: &Pixmap,
@@ -6956,6 +7043,31 @@ pub fn composite_layer(
     merge: tracedraw_core::live::MergeMode,
 ) {
     use tracedraw_core::live::MergeMode as M;
+    if merge == M::Invert {
+        let mut inverted = layer.clone();
+        for px in inverted.pixels_mut() {
+            // Premultiplied: the opposite of a colour c at coverage a is
+            // a - c.
+            let a = px.alpha();
+            if let Some(np) = tiny_skia::PremultipliedColorU8::from_rgba(
+                a - px.red().min(a),
+                a - px.green().min(a),
+                a - px.blue().min(a),
+                a,
+            ) {
+                *px = np;
+            }
+        }
+        target.draw_pixmap(
+            at.0,
+            at.1,
+            inverted.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        return;
+    }
     let mix: fn([f32; 3], [f32; 3]) -> [f32; 3] = match merge {
         M::Subtract => |cb, cs| {
             [
@@ -8752,8 +8864,8 @@ pub fn render_area_image_on_desk(
     if !(area.width() > 0.0 && area.height() > 0.0) || !zoom.is_finite() || zoom <= 0.0 {
         return None;
     }
-    let w = (area.width() * zoom).ceil().clamp(1.0, 8192.0) as u32;
-    let h = (area.height() * zoom).ceil().clamp(1.0, 8192.0) as u32;
+    let w = whole_pixels(area.width() * zoom).clamp(1.0, 8192.0) as u32;
+    let h = whole_pixels(area.height() * zoom).clamp(1.0, 8192.0) as u32;
     let view = ViewTransform {
         zoom,
         origin_x: -area.x0 * zoom,
@@ -8849,8 +8961,8 @@ pub fn render_page_image_with(
 ) -> Option<Pixmap> {
     let p = doc.page(page).ok()?;
     let zoom = dpi / 25.4;
-    let w = (p.size.width * zoom).ceil() as u32;
-    let h = (p.size.height * zoom).ceil() as u32;
+    let w = whole_pixels(p.size.width * zoom) as u32;
+    let h = whole_pixels(p.size.height * zoom) as u32;
     let view = ViewTransform {
         zoom,
         origin_x: 0.0,
@@ -11716,6 +11828,26 @@ mod tests {
         assert_eq!(px(&wild, 24, 50), px(&plain, 24, 50));
     }
 
+    /// A shadow, glow or inner shadow softness of any size, as a damaged
+    /// or hand-written file may hold (1e30 mm), draws without a crash: the
+    /// blur radius went past what an i32 holds.
+    #[test]
+    fn huge_shadow_softness_draws_without_a_crash() {
+        use tracedraw_core::geometry::Vec2;
+        use tracedraw_core::live::{Effect, MergeMode};
+        for blur in [1e30, 1e9, f64::MAX] {
+            let mut s = rect(1, Rect::new(30.0, 30.0, 70.0, 70.0), Color::BLACK);
+            s.effects = vec![
+                Effect::OuterShadow { offset: Vec2::new(2.0, 0.0), color: Color::BLACK, opacity: 1.0, blur, merge: MergeMode::Normal },
+                Effect::Glow { inner: false, color: Color::WHITE, opacity: 1.0, blur, merge: MergeMode::Normal },
+                Effect::InnerShadow { offset: Vec2::ZERO, color: Color::WHITE, opacity: 1.0, blur, merge: MergeMode::Normal, spread: 0.0 },
+            ];
+            s.shadow = Some(tracedraw_core::Shadow { blur, opacity: 1.0, ..Default::default() });
+            let (doc, page) = doc_with(vec![s]);
+            assert!(render_page_image(&doc, page, 25.4).is_some(), "{blur}");
+        }
+    }
+
     /// The layer effects drawn by the renderer (#1141): an outer shadow
     /// and an outer glow beneath, outside the object; an inner glow along
     /// the inside edge; a Gaussian blur softening the edge; fill opacity
@@ -12328,6 +12460,32 @@ mod tests {
         );
         assert_eq!(px(&target, 0, 0), (40, 120, 220));
         assert_eq!(px(&target, 1, 0), (0, 65, 165));
+    }
+
+    /// Invert lays the source's opposite colour over what lies beneath:
+    /// a black object merged so, through a half see-through mask, lights
+    /// blue with white (#5778: drawn as exclusion, black left blue as it
+    /// was, and over nothing showed black).
+    #[test]
+    fn invert_lays_the_opposite_colour_over() {
+        let mut target = Pixmap::new(3, 1).unwrap();
+        let mut layer = Pixmap::new(3, 1).unwrap();
+        let blue = tiny_skia::ColorU8::from_rgba(40, 120, 220, 255).premultiply();
+        target.pixels_mut()[0] = blue;
+        target.pixels_mut()[1] = blue;
+        layer.pixels_mut()[0] = tiny_skia::ColorU8::from_rgba(0, 0, 0, 255).premultiply();
+        layer.pixels_mut()[1] = tiny_skia::ColorU8::from_rgba(0, 0, 0, 128).premultiply();
+        layer.pixels_mut()[2] = tiny_skia::ColorU8::from_rgba(255, 0, 0, 255).premultiply();
+        composite_layer(
+            &mut target,
+            &layer,
+            (0, 0),
+            tracedraw_core::live::MergeMode::Invert,
+        );
+        assert_eq!(px(&target, 0, 0), (255, 255, 255));
+        let (r, g, b) = px(&target, 1, 0);
+        assert!((146..=149).contains(&r) && (186..=189).contains(&g), "{r} {g} {b}");
+        assert_eq!(px(&target, 2, 0), (0, 255, 255));
     }
 
     /// Behind shows the source only where the backdrop is clear.
@@ -15061,9 +15219,12 @@ mod tests {
                     .apply(&mut doc)
                     .unwrap();
             }
-            tracedraw_core::Command::Combine { shapes: ids }
-                .apply(&mut doc)
-                .unwrap();
+            tracedraw_core::Command::Combine {
+                shapes: ids,
+                style: None,
+            }
+            .apply(&mut doc)
+            .unwrap();
             doc.layer(layer).unwrap().shapes[0].clone()
         } else {
             let mut path = circle(20.0);
@@ -17163,6 +17324,19 @@ mod band_tests {
         assert!(seen, "the middle comes among the first");
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(render_page_progressive(&doc, page, &opts, &cancel, 0, &|_, _| ()).is_none());
+    }
+
+    /// #5766: a size a hair over a whole number of pixels is that
+    /// number; more than a hair over still takes the next pixel.
+    #[test]
+    fn a_hair_over_a_whole_pixel_is_that_pixel() {
+        assert_eq!(whole_pixels(1280.0000000001), 1280.0);
+        assert_eq!(whole_pixels(1280.0013), 1280.0);
+        assert_eq!(whole_pixels(1279.9999), 1280.0);
+        assert_eq!(whole_pixels(1280.01), 1281.0);
+        assert_eq!(whole_pixels(1280.4), 1281.0);
+        assert_eq!(whole_pixels(0.3), 1.0);
+        assert!(whole_pixels(f64::NAN).is_nan());
     }
 
     /// A page drawn on one thread is the page drawn whole (large enough

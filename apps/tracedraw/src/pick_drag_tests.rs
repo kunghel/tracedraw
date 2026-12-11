@@ -15990,6 +15990,81 @@ fn arrow_keys_nudge_the_selected_guidelines() {
     assert!(close(y(&app), 150.0 + step - sup), "{}", y(&app));
 }
 
+/// With guidelines selected and no object, C, E and P put them on the
+/// middle of the page: C across (vertical lines), E along (horizontal
+/// lines), P both; locked ones stay, one undo step per press (#5594).
+#[test]
+fn align_keys_centre_the_selected_guidelines_on_the_page() {
+    use tracedraw_core::document::{Guide, GuideLine};
+    let (ctx, mut app, _id) = setup();
+    app.add_guide(Guide::horizontal(10.0));
+    app.add_guide(Guide::vertical(20.0));
+    app.add_guide(Guide::vertical(30.0));
+    app.set_guides_locked(&[2], true);
+    let mid = app.page_rect().center();
+    let press = |app: &mut App, k: egui::Key| {
+        frame(&ctx, app, vec![key(k, Modifiers::NONE)], Modifiers::NONE);
+        frame(&ctx, app, Vec::new(), Modifiers::NONE);
+    };
+    let steps = |app: &App| {
+        app.engine
+            .history_labels()
+            .0
+            .iter()
+            .filter(|l| **l == "Centre Guidelines")
+            .count()
+    };
+    app.select_all_guides();
+    // C moves the vertical guidelines across; the horizontal one and the
+    // locked one stay.
+    press(&mut app, egui::Key::C);
+    let g = app.page_guides();
+    assert_eq!(g[0].line, GuideLine::Horizontal { y: 10.0 });
+    assert_eq!(g[1].line, GuideLine::Vertical { x: mid.x });
+    assert_eq!(g[2].line, GuideLine::Vertical { x: 30.0 });
+    assert_eq!(steps(&app), 1);
+    // The same press again moves nothing and adds no step.
+    press(&mut app, egui::Key::C);
+    assert_eq!(steps(&app), 1);
+    // E moves the horizontal one along.
+    press(&mut app, egui::Key::E);
+    assert_eq!(
+        app.page_guides()[0].line,
+        GuideLine::Horizontal { y: mid.y }
+    );
+    assert_eq!(steps(&app), 2);
+    // P centres a slanted one on both axes, keeping its angle.
+    app.add_guide(Guide {
+        line: GuideLine::Angled {
+            x: 5.0,
+            y: 6.0,
+            angle: 30.0,
+        },
+        ..Guide::horizontal(0.0)
+    });
+    app.selected_guides = vec![3];
+    press(&mut app, egui::Key::P);
+    assert_eq!(
+        app.page_guides()[3].line,
+        GuideLine::Angled {
+            x: mid.x,
+            y: mid.y,
+            angle: 30.0
+        }
+    );
+    assert_eq!(steps(&app), 3);
+    // One undo step takes it back.
+    app.undo();
+    assert_eq!(
+        app.page_guides()[3].line,
+        GuideLine::Angled {
+            x: 5.0,
+            y: 6.0,
+            angle: 30.0
+        }
+    );
+}
+
 /// Ctrl+A with a guideline selected selects every guideline of the page,
 /// not the objects; with no guideline selected it selects the objects as
 /// before (#1753).
@@ -25062,6 +25137,57 @@ fn a_wheel_zoom_can_bring_the_pointed_spot_to_the_middle() {
     }
 }
 
+/// #5839: with "Center mouse when zooming with the mouse wheel" on, a
+/// second notch that comes before the system has moved the pointer to the
+/// middle (the pointer still reads where it was) does not pan the drawing
+/// again: the spot first pointed at stays in the middle.
+#[test]
+fn quick_notches_keep_the_centred_spot_before_the_pointer_moves() {
+    let (ctx, mut app, _) = setup();
+    app.settings.wheel_zoom_centers = true;
+    let center = app.canvas_rect.center();
+    let at = center + egui::vec2(-150.0, -100.0);
+    let spot = app.view.to_page(at);
+    let notch = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    };
+    frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(at)],
+        Modifiers::NONE,
+    );
+    // Two notches a frame apart, the pointer not moved by the system yet.
+    frame(&ctx, &mut app, vec![notch.clone()], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![notch.clone()], Modifiers::NONE);
+    for _ in 0..30 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let now = app.view.to_page(center);
+    assert!(
+        close(now.x, spot.x) && close(now.y, spot.y),
+        "{spot:?} is now at {now:?}"
+    );
+    // The system moves the pointer to the middle: a notch there zooms
+    // about the same spot.
+    frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(center)],
+        Modifiers::NONE,
+    );
+    frame(&ctx, &mut app, vec![notch], Modifiers::NONE);
+    for _ in 0..30 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let now = app.view.to_page(center);
+    assert!(close(now.x, spot.x) && close(now.y, spot.y), "{now:?}");
+    assert!(app.wheel_warp.is_none());
+}
+
 /// Options > Tools > Zoom/Pan, Pan tool: a right click opens the context
 /// menu at first, or zooms out.
 #[test]
@@ -31876,28 +32002,40 @@ fn the_text_bar_has_more_settings_and_a_plus_list() {
 /// Paragraph text selected with the Pick tool: the object fields come
 /// first, and the Bullets button is still in view on the bar without
 /// sliding it, next to the alignment, as with the Text tool (#3586,
-/// #3592).
+/// #3592). With Options > Edit "Text fields first" the text fields come
+/// first, so the button sits at the same place as with the Text tool
+/// (#5536).
 #[test]
 fn bullets_stay_in_view_with_paragraph_text_picked() {
     use crate::ui::text_bar;
     let (ctx, mut app, _) = setup();
     let id = paragraph_frame(&ctx, &mut app, 12);
-    let mut at = Vec::new();
-    for tool in [Tool::Pick, Tool::Text] {
-        app.set_tool(tool);
-        app.select(vec![id]);
-        for _ in 0..3 {
-            frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    for first in [false, true] {
+        app.settings.text_fields_first = first;
+        let mut at = Vec::new();
+        for tool in [Tool::Pick, Tool::Text] {
+            app.set_tool(tool);
+            app.select(vec![id]);
+            for _ in 0..3 {
+                frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+            }
+            let b = text_bar::bullets_rect(&ctx).expect("the Bullets button on the bar");
+            // The window is 1600 wide: in view, short of the bar's » button.
+            assert!(
+                b.left() > 0.0 && b.right() < 1600.0 - 2.0 * crate::ui::overflow::BUTTON,
+                "{tool:?}: {b:?}"
+            );
+            at.push(b);
         }
-        let b = text_bar::bullets_rect(&ctx).expect("the Bullets button on the bar");
-        // The window is 1600 wide: in view, short of the bar's » button.
-        assert!(
-            b.left() > 0.0 && b.right() < 1600.0 - 2.0 * crate::ui::overflow::BUTTON,
-            "{tool:?}: {b:?}"
-        );
-        at.push(b);
+        if first {
+            assert!(
+                (at[0].left() - at[1].left()).abs() < 1.0,
+                "the text fields keep their place: {at:?}"
+            );
+        } else {
+            assert!(at[0].left() > at[1].left(), "the object fields come first");
+        }
     }
-    assert!(at[0].left() > at[1].left(), "the object fields come first");
 }
 
 /// Ctrl+Shift+L turns bullets on and off (#3593): for the selected

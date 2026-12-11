@@ -5854,11 +5854,21 @@ impl<'a> Ctx<'a> {
                 .rem_euclid(360.0);
             let pb = (shape.transform * shape.local_path()).bounding_box();
             let (s, e) = (shape.transform * start, shape.transform * end);
+            // An object turned, slanted or stretched keeps its fill's angle
+            // as the run lies on the page less the object's own turn
+            // (#5807: rays slanted and stretched, their points 4.7
+            // degrees off the angle in the object's own space and 4.8
+            // off it on the page, the object being turned by -4.8).
+            let [a, b, ..] = shape.transform.as_coeffs();
+            let page_turn = ((e - s).y.atan2((e - s).x).to_degrees()
+                - b.atan2(a).to_degrees()
+                - fill_angle.unwrap_or(f64::NAN))
+            .rem_euclid(360.0);
             let plain = shape.effects.is_empty()
                 && pb.width() > 1e-9
                 && pb.height() > 1e-9
                 && (e - s).hypot() > 1e-9
-                && !(0.5..=359.5).contains(&turn);
+                && (!(0.5..=359.5).contains(&turn) || !(0.5..=359.5).contains(&page_turn));
             if let Fill::Fountain(f) = &mut shape.fill {
                 if f.kind == FountainKind::Linear && f.handles.is_none() && plain {
                     let place = |p: Point| Fountain::page_to_rel(pb, p);
@@ -7004,14 +7014,17 @@ impl<'a> Ctx<'a> {
     /// record names such a fill; other records (not seen in version 15)
     /// keep the reading of the opacity argument. Version 13 files hold the
     /// same record (#1257, pages 1 and 2 of the reporter's version 13
-    /// file, a fountain of greys in colour model 9).
+    /// file, a fountain of greys in colour model 9), and version 14 is
+    /// read the same.
     fn read_graded_transparency_v15(
         &mut self,
         d: &'a [u8],
         arg: Arg,
     ) -> Option<(Mask, Option<(Point, Point)>)> {
-        // Seen in versions 13 and 15 alike; no version 14 file seen.
-        if !matches!(self.v, 13 | 15) || arg.end.checked_sub(arg.off)? < 8 + 117 {
+        // Seen in versions 13 and 15 alike; version 14, between them,
+        // is read the same (no version 14 file seen; TraceDraw writes
+        // the record in 13 to 15, #5725).
+        if !(13..=15).contains(&self.v) || arg.end.checked_sub(arg.off)? < 8 + 117 {
             return None;
         }
         let data = d.get(..arg.end)?;
@@ -7185,9 +7198,13 @@ impl<'a> Ctx<'a> {
     /// two light grey panels at 50 percent over teal, and its reference
     /// pictures show them as a darker teal of the same hue (each channel
     /// about 0.89 of the teal beneath, which a 50 percent multiply by a
-    /// grey of 0.78 gives; a Normal mix gave a pale grey). Other codes
-    /// are named in a warning and merge as Normal. Later versions keep
-    /// the mode in the style string.
+    /// grey of 0.78 gives; a Normal mix gave a pale grey). The codes are
+    /// the style string's ([`style_merge_mode`]): 6 is Invert, which the
+    /// version 15 file of #5778 holds on a black rectangle under a bitmap
+    /// pattern transparency, a white glow in its reference picture (read
+    /// as Normal it came out black). Codes outside that list are named in
+    /// a warning and merge as Normal. Later versions keep the mode in the
+    /// style string.
     fn read_transparency_merge(
         &mut self,
         d: &'a [u8],
@@ -7207,13 +7224,15 @@ impl<'a> Ctx<'a> {
         let body = r.pos - 1;
         match self.reader_at(data, body + 77).u32() {
             None | Some(0) => MergeMode::Normal,
-            Some(9) => MergeMode::Multiply,
-            Some(code) => {
-                self.report.warn(format!(
-                    "transparency merge mode {code} not read; object merged as Normal"
-                ));
-                MergeMode::Normal
-            }
+            Some(code) => match style_merge_mode(i64::from(code)) {
+                Some(m) => m,
+                None => {
+                    self.report.warn(format!(
+                        "transparency merge mode {code} not read; object merged as Normal"
+                    ));
+                    MergeMode::Normal
+                }
+            },
         }
     }
 
@@ -11639,6 +11658,32 @@ pub(crate) mod tests {
             panic!("a fountain");
         };
         assert!(f.handles.is_none());
+        // #5807: a stretched and turned object keeps the angle of its run
+        // as it lies on the page less the object's turn. A square twice
+        // as tall, turned 30 degrees: the diagonal run (45 degrees in the
+        // object's own space) lies at 93.43 on the page, and its fill's
+        // angle is 63.43. The run is placed; the rays of the reporter's
+        // logo, slanted and stretched, were left to the angle and the
+        // edge pad, their colours far off.
+        let stretched_turned = [0.866_025_4, -1.0, 0.0, 0.5, 1.732_050_8, 0.0];
+        let along = fountain_fild_v13(
+            1,
+            1,
+            40,
+            63_434_949,
+            50,
+            &[((254, 183, 0), 0), ((255, 255, 255), 100)],
+        );
+        let (doc, _) = fountain_square_v13_with(
+            along,
+            stretched_turned,
+            Some([25_400, 25_400, 76_200, 76_200]),
+        );
+        let shape = first_shape(&doc);
+        let Fill::Fountain(f) = &shape.fill else {
+            panic!("a fountain");
+        };
+        assert!(f.handles.is_some(), "the run of a stretched, turned object is placed");
     }
 
     /// A fountain fill's angle is measured from its object's own x axis:
@@ -17852,11 +17897,21 @@ pub(crate) mod tests {
             }] => assert!((v - 0.5).abs() < 1e-6, "{v}"),
             other => panic!("{other:?}"),
         }
-        // A code not known yet: Normal, named in a warning.
-        let (s, rep) = doc_of(record(50.0, 6));
+        // Code 6, as in the style string: Invert (#5778).
+        let (s, _) = doc_of(record(50.0, 6));
+        assert!(
+            matches!(
+                s.effects.as_slice(),
+                [Effect::Transparency { merge: MergeMode::Invert, .. }]
+            ),
+            "{:?}",
+            s.effects
+        );
+        // A code not known: Normal, named in a warning.
+        let (s, rep) = doc_of(record(50.0, 5));
         assert!((s.opacity - 0.5).abs() < 1e-9, "{}", s.opacity);
         assert!(
-            rep.warnings.iter().any(|w| w.contains("merge mode 6")),
+            rep.warnings.iter().any(|w| w.contains("merge mode 5")),
             "{:?}",
             rep.warnings
         );
