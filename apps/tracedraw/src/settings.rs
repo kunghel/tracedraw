@@ -375,6 +375,9 @@ pub struct Settings {
     /// The Welcome Screen tab was closed: it shows as its house alone
     /// until the Welcome Screen is shown again (#677).
     pub welcome_tab_closed: bool,
+    /// The Special thanks card was shown on the Welcome Screen once; it
+    /// does not come back (`ui::thanks`).
+    pub thanks_card_seen: bool,
     /// The Crop tool cuts an upright picture's pixels instead of putting
     /// it in a clip frame (#1913).
     pub crop_picture_pixels: bool,
@@ -750,16 +753,17 @@ pub struct Settings {
     #[serde(default)]
     pub single_instance: bool,
     /// Customization > Appearance: dialogs open in the middle of the
-    /// window and stay there; off, they move by their title bar and open
-    /// where they were left.
-    #[serde(default = "default_true")]
+    /// window and stay there; off (the default), they move by their title
+    /// bar and open where they were left.
+    #[serde(default)]
     pub center_dialogs: bool,
     /// Customization > Appearance: shadows under menus and dialogs (off
     /// draws less, for slower graphics).
     #[serde(default = "default_true")]
     pub ui_shadows: bool,
-    /// The thank-you for the stars on GitHub was shown once
-    /// (`ui::stars_show`).
+    /// The thank-you for the stars on GitHub was shown once at a start
+    /// (0.60.1); it now plays only from Help > About, and this is kept so
+    /// settings files keep reading the same.
     #[serde(default)]
     pub stars_milestone_shown: bool,
     /// Customization > Appearance: open menus let the window show
@@ -823,8 +827,8 @@ pub struct Settings {
     #[serde(default = "default_undo_levels")]
     pub undo_levels: usize,
     /// Options > General: Undo and Redo select the objects the step
-    /// changed (#4658). On by default.
-    #[serde(default = "default_true")]
+    /// changed (#4658). Off by default: the selection stays as it is.
+    #[serde(default)]
     pub undo_selects_changed: bool,
     /// Options > Display.
     #[serde(default = "default_true")]
@@ -1020,9 +1024,9 @@ pub struct Settings {
     /// tab stops of a paragraph with no stops of its own, mm (#1852).
     #[serde(default = "default_tab_spacing")]
     pub default_tab_mm: f64,
-    /// Options > Tools > Pick: unfilled objects can be picked inside (on
-    /// by default).
-    #[serde(default = "default_true")]
+    /// Options > Tools > Pick: unfilled objects can be picked inside (off
+    /// by default: a click picks an unfilled object on its outline).
+    #[serde(default)]
     pub treat_all_filled: bool,
     /// Options > Tools > Pick: text is picked only on its letters, not
     /// anywhere in its box, so objects seen through the letters' holes
@@ -1058,8 +1062,9 @@ pub struct Settings {
     #[serde(default = "default_focus_visibility")]
     pub focus_visibility: u8,
     /// Options > TraceDraw > Edit: a double click on a group brings it
-    /// into focus.
-    #[serde(default = "default_true")]
+    /// into focus (off by default; Bring into Focus in the context menu
+    /// does it either way).
+    #[serde(default)]
     pub focus_double_click: bool,
     /// The name comments are signed with (empty: the drawing's author).
     #[serde(default)]
@@ -1156,6 +1161,12 @@ pub struct Settings {
     /// Off by default: the object picked last is the one cut (#3898).
     #[serde(default)]
     pub trim_last_cuts: bool,
+    /// Tools > Options: Advanced mode shows every setting; off, the
+    /// Options show only the everyday ones. Hiding a setting never
+    /// changes it. A new installation starts with it off; preferences
+    /// from a version without the box get it on, once (upgrade 15).
+    #[serde(default)]
+    pub options_advanced: bool,
     /// Options > Edit > Area Fill: live fills as objects of their own
     /// (#5064): with Live on the Area Fill bar, each area becomes an
     /// object listed in the Objects panel, its lines left ungrouped, and
@@ -1352,9 +1363,9 @@ pub struct Settings {
     #[serde(default)]
     pub color_mgmt_apply_button: bool,
     /// Options > Tools > Zoom/Pan > Smooth zoom: a wheel notch zooms in
-    /// a short glide, shorter for faster wheel turns (on by default);
-    /// off, each notch zooms at once (#1648, #895).
-    #[serde(default = "default_true")]
+    /// a short glide, shorter for faster wheel turns; off (the default),
+    /// each notch zooms at once (#1648, #895).
+    #[serde(default)]
     pub smooth_zoom: bool,
     /// Options > Tools > Zoom/Pan: a wheel turned fast zooms more for
     /// each notch, up to [`crate::view_motion::MAX_WHEEL_BOOST`] times
@@ -1603,10 +1614,11 @@ pub struct Settings {
     #[serde(default)]
     pub custom_hyphens: Vec<(String, String, String)>,
     /// Text typed (finished) or pasted and imported with a defined word
-    /// turns hyphenation on, so the custom hyphens break its lines.
-    #[serde(default = "default_true")]
+    /// turns hyphenation on, so the custom hyphens break its lines (off
+    /// by default: hyphenation is turned on by hand).
+    #[serde(default)]
     pub hyphens_when_typing: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hyphens_when_pasting: bool,
     /// The Objects docker's thumbnail size, interface points (16 to 96).
     #[serde(default = "default_object_thumb")]
@@ -1652,7 +1664,7 @@ pub struct Settings {
     #[serde(default)]
     pub ai: crate::ai::AiPrefs,
     /// Tools > Options > AI: AI features on (they still need a service
-    /// set up with the user's key).
+    /// set up with the user's key). Off by default.
     #[serde(default = "ai_enabled_default")]
     pub ai_enabled: bool,
     /// Tools > Options > AI > Vectorization: the vectorization service
@@ -1735,6 +1747,20 @@ pub struct Settings {
     /// first.
     #[serde(default)]
     pub eyedropper_through_transparency: bool,
+    /// Options > Edit: with objects selected, a plain click of the Color
+    /// Eyedropper gives them the fill and outline of the object clicked;
+    /// Shift+click gives them the colour clicked on, as their fill or
+    /// outline, whichever is chosen (X with the keys below), and Alt the
+    /// other one (#5666). Off at first: the eyedropper as it was.
+    #[serde(default)]
+    pub eyedropper_to_selection: bool,
+    /// Options > Edit: X chooses the fill or the outline for the
+    /// eyedropper's Shift+click, Shift+X swaps the fill and outline
+    /// colours of the selection and D gives it the default fill and
+    /// outline (#5666), in place of the Eraser and Graph Paper keys. Off at
+    /// first: the keys as they were.
+    #[serde(default)]
+    pub fill_outline_keys: bool,
     /// Options > Edit: a new object takes the fill and outline of the
     /// object selected last instead of the default ones (#5665). Off at
     /// first.
@@ -1964,7 +1990,7 @@ fn default_desktop() -> [u8; 3] {
 }
 
 /// How many one-time upgrades `Settings::upgrade` knows.
-const UPGRADES: u32 = 13;
+const UPGRADES: u32 = 15;
 
 fn default_outline_units() -> String {
     "pt".into()
@@ -2361,7 +2387,7 @@ pub struct NodePrefs {
     pub unselected_filled: bool,
     /// The first node of every subpath and the last node of every open
     /// one are triangles turned along the curve, showing its direction
-    /// (#3038). On by default, so the parts of a broken curve show which
+    /// (#3038). Off by default; on, the parts of a broken curve show which
     /// way a cutting plotter follows them (#2578).
     pub show_direction: bool,
     /// With the Pick tool, one selected object marks every node (a
@@ -2380,9 +2406,9 @@ pub struct NodePrefs {
     /// itself (#1679).
     pub object_pick_distance: f32,
     /// The Shape tool shows a corner widget inside the corners of a curve
-    /// (or of the chosen nodes), dragged to round them (#635). On by
-    /// default; it can be turned off in Options > Nodes and Handles so it
-    /// does not get in the way of node editing (#884). Rectangles keep
+    /// (or of the chosen nodes), dragged to round them (#635). Off by
+    /// default, so nothing gets in the way of node editing (#884); Options
+    /// > Nodes and Handles turns it on. Rectangles keep
     /// their own corner rounding either way.
     pub corner_widgets: bool,
     /// Dragging a corner widget rounds its own corner, Ctrl+click
@@ -2393,7 +2419,7 @@ pub struct NodePrefs {
     /// Rounded corners follow node edits (#3265): moving nodes, or
     /// bending a segment, beside a rounded corner rounds it again with
     /// its radius where its sides now run, so it stays a rounded corner
-    /// with its widget. Off: the arc stays as it was drawn, as before.
+    /// with its widget. Off (the default): the arc stays as it was drawn.
     pub corners_follow_edits: bool,
     /// Nodes are outlined in a colour for their type, cusp, smooth or
     /// symmetrical, besides their shape (#3000). Off by default.
@@ -2414,13 +2440,13 @@ impl Default for NodePrefs {
             main_rgb: [0x00, 0x8C, 0xFF],
             secondary_rgb: [0xFF, 0x00, 0x00],
             unselected_filled: true,
-            show_direction: true,
+            show_direction: false,
             mark_every_node: false,
             pick_distance: 6.0,
             object_pick_distance: 3.0,
-            corner_widgets: true,
+            corner_widgets: false,
             corner_one_at_a_time: true,
-            corners_follow_edits: true,
+            corners_follow_edits: false,
             color_by_type: false,
             cusp_rgb: [0xE0, 0x60, 0x00],
             smooth_rgb: [0x10, 0x9A, 0x30],
@@ -3298,12 +3324,16 @@ pub struct PanelPrefs {
     /// its viewer, sliders and palette views.
     pub color_model: String,
     pub color_views: [bool; 3],
-    /// The Color docker's Lock and Apply while choosing; Apply while
-    /// choosing is on unless turned off: a colour picked in the docker
-    /// went nowhere until Fill was pressed, and the choice was forgotten
-    /// on the next start (#5182).
+    /// The Color docker's Lock and Apply while choosing, kept between
+    /// starts (#5182). Apply while choosing is off at first: a colour
+    /// picked in the docker goes to the selection with Fill or Outline.
     pub color_lock: bool,
     pub color_live: bool,
+    /// The Color docker's wheel viewer and harmonies row, and the rule of
+    /// the harmonies (#5664); off at first.
+    pub color_wheel: bool,
+    pub color_harmonies: bool,
+    pub color_harmony: crate::palette_gen::Rule,
     /// Align and Distribute: the target (`AlignTo::id`), Use Outline and
     /// where Distribute spreads (`DistributeTo::id`).
     pub align_to: String,
@@ -3326,7 +3356,10 @@ impl Default for PanelPrefs {
             color_model: "CMYK".into(),
             color_views: [true, true, false],
             color_lock: false,
-            color_live: true,
+            color_live: false,
+            color_wheel: false,
+            color_harmonies: false,
+            color_harmony: crate::palette_gen::Rule::Complementary,
             align_to: "active".into(),
             align_use_outline: false,
             distribute_to: "selection".into(),
@@ -3591,6 +3624,7 @@ impl Default for Settings {
             mark_own_features: false,
             last_run_version: String::new(),
             welcome_tab_closed: false,
+            thanks_card_seen: false,
             crop_picture_pixels: true,
             table: Default::default(),
             units: "mm".into(),
@@ -3642,7 +3676,7 @@ impl Default for Settings {
             object_style_library: Vec::new(),
             startup: Startup::default(),
             undo_levels: default_undo_levels(),
-            undo_selects_changed: true,
+            undo_selects_changed: false,
             show_tooltips: true,
             hover_opens_lists: false,
             arrowhead_list_preview: false,
@@ -3688,14 +3722,14 @@ impl Default for Settings {
             backup: BackupPrefs::default(),
             text_increment_pt: default_text_increment(),
             default_tab_mm: default_tab_spacing(),
-            treat_all_filled: true,
+            treat_all_filled: false,
             text_on_letters: false,
             text_click_inside_shape: false,
             text_frames_grow: false,
             text_fit_frame_double_click: false,
             text_edit_unwarped: false,
             focus_visibility: default_focus_visibility(),
-            focus_double_click: true,
+            focus_double_click: false,
             comment_author: String::new(),
             follow_text_size: true,
             follow_high_contrast: true,
@@ -3719,6 +3753,7 @@ impl Default for Settings {
             custom_miter_limit: false,
             new_miter_limit: default_new_miter_limit(),
             trim_last_cuts: false,
+            options_advanced: false,
             live_fills_as_objects: false,
             group_text_on_path: false,
             opentype_near_selection: false,
@@ -3757,7 +3792,7 @@ impl Default for Settings {
             page_tabs_multi_select: false,
             export_all_objects_choice: false,
             color_mgmt_apply_button: false,
-            smooth_zoom: true,
+            smooth_zoom: false,
             zoom_wheel_speed: false,
             eased_zoom: false,
             space_shortcut: false,
@@ -3832,7 +3867,7 @@ impl Default for Settings {
             system_save_dialog: default_system_save_dialog(),
             system_save_options: false,
             single_instance: false,
-            center_dialogs: true,
+            center_dialogs: false,
             ui_shadows: true,
             stars_milestone_shown: false,
             translucent_menus: false,
@@ -3881,8 +3916,8 @@ impl Default for Settings {
             text_docker_ticked: Vec::new(),
             recent_glyphs: Vec::new(),
             custom_hyphens: Vec::new(),
-            hyphens_when_typing: true,
-            hyphens_when_pasting: true,
+            hyphens_when_typing: false,
+            hyphens_when_pasting: false,
             object_thumb_size: default_object_thumb(),
             master_in_front: [false; 3],
             desktop_takes_objects_beside_page: false,
@@ -3894,7 +3929,7 @@ impl Default for Settings {
             printing: Default::default(),
             formats: Default::default(),
             ai: Default::default(),
-            ai_enabled: true,
+            ai_enabled: false,
             ai_vectorize: Default::default(),
             ai_image: None,
             mcp_window: false,
@@ -3914,6 +3949,8 @@ impl Default for Settings {
             eyedropper_sample_after_apply: false,
             eyedropper_outline_click: false,
             eyedropper_through_transparency: false,
+            eyedropper_to_selection: false,
+            fill_outline_keys: false,
             new_objects_take_last_style: false,
             enter_opens_tool_options: false,
             text_key_edits_selected_text: false,
@@ -4060,7 +4097,13 @@ impl Settings {
     ///    "FOGRA39", the old default, follows the drawing's CMYK profile
     ///    (#3829); 11. the same view on every page; 12. Shift, not
     ///    Ctrl, keeps lines being drawn to the constrain angle; 13. a
-    ///    clip frame's contents show no dashed outlines.
+    ///    clip frame's contents show no dashed outlines; 14. corner
+    ///    widgets, corners following node edits, curve direction marks,
+    ///    Treat all objects as filled, a double click bringing a group
+    ///    into focus, Smooth zoom, pictures imported as links, the Color
+    ///    panel's Apply while choosing, Undo selecting what changed,
+    ///    automatic custom hyphenation, dialogs held in the middle and
+    ///    the AI features (unless a service was set up) start off.
     pub fn upgrade(mut self) -> Settings {
         self.autocorrect.upgrade();
         self.quick_export_folders
@@ -4163,6 +4206,39 @@ impl Settings {
         if self.upgrades < 13 {
             self.clip_contents_outline = false;
         }
+        // These were on by default and work unlike the usual editing of
+        // a vector drawing program: the Shape tool's corner widgets on
+        // curves and corners rounded again after node edits, the
+        // direction marks on every curve's nodes, unfilled objects picked
+        // inside, a double click bringing a group into focus, the wheel
+        // zoom's glide, pictures imported as links to their files, the
+        // Color panel applying a colour while it is chosen, Undo and Redo
+        // changing the selection, hyphenation turned on by itself for
+        // custom hyphens, dialogs held in the middle of the window and
+        // the AI features. Off once; turned on afterwards they stay on.
+        if self.upgrades < 14 {
+            self.nodes.corner_widgets = false;
+            self.nodes.corners_follow_edits = false;
+            self.nodes.show_direction = false;
+            self.treat_all_filled = false;
+            self.focus_double_click = false;
+            self.smooth_zoom = false;
+            self.formats.import_link_pictures = false;
+            self.panels.color_live = false;
+            self.undo_selects_changed = false;
+            self.hyphens_when_typing = false;
+            self.hyphens_when_pasting = false;
+            self.center_dialogs = false;
+            // AI stays on where a service was set up by the user.
+            if !self.ai_set_up() {
+                self.ai_enabled = false;
+            }
+        }
+        // Tools > Options opens in Advanced mode for whoever had the
+        // program before the box was there, so nothing they knew is gone.
+        if self.upgrades < 15 {
+            self.options_advanced = true;
+        }
         self.upgrades = self.upgrades.max(UPGRADES);
         self.migrate_ai();
         migrate_command_keys(&mut self.shortcuts);
@@ -4170,6 +4246,17 @@ impl Settings {
         migrate_command_keys(&mut self.text_shortcuts);
         migrate_command_keys(&mut self.effect_shortcuts);
         self
+    }
+
+    /// The user set up an AI service: a model, an address or a key of
+    /// their own, for the AI features or for Vectorize with AI.
+    fn ai_set_up(&self) -> bool {
+        let a = &self.ai;
+        let v = &self.ai_vectorize;
+        [&a.model, &a.endpoint, &a.key, &a.image_model, &v.endpoint, &v.api_id, &v.key]
+            .iter()
+            .any(|t| !t.trim().is_empty())
+            || self.ai_image.is_some()
     }
 
     /// Fold the separate image service of older versions into the one AI
@@ -4453,7 +4540,7 @@ pub fn migrate_ai(
 }
 
 fn ai_enabled_default() -> bool {
-    true
+    false
 }
 
 fn default_open_zoom_percent() -> f32 {
@@ -4723,6 +4810,23 @@ mod tests {
         );
     }
 
+    /// A new installation opens the Options in the everyday view;
+    /// preferences from a version without Advanced mode get it on, once,
+    /// and the choice saved after that stays (also when it is off).
+    #[test]
+    fn advanced_options_on_for_older_preferences_only_once() {
+        assert!(!Settings::default().options_advanced);
+        assert!(!Settings::default().upgrade().options_advanced);
+        let old: Settings =
+            serde_json::from_str(r#"{"upgrades": 13}"#).expect("old preferences");
+        let mut s = old.upgrade();
+        assert!(s.options_advanced, "an upgrade keeps every setting in sight");
+        s.options_advanced = false;
+        let saved = serde_json::to_string(&s).expect("saved");
+        let again: Settings = serde_json::from_str(&saved).expect("read back");
+        assert!(!again.upgrade().options_advanced, "turned off, it stays off");
+    }
+
     #[test]
     fn older_preferences_get_objects_treated_as_filled_once() {
         // Saved by an older version: switched off, no upgrades recorded.
@@ -4730,16 +4834,89 @@ mod tests {
             serde_json::from_str(r#"{"treat_all_filled": false}"#).expect("old preferences");
         assert_eq!(old.upgrades, 0);
         let s = old.upgrade();
-        assert!(s.treat_all_filled);
+        // Upgrade 1 turned it on, upgrade 14 turns it off again: a click
+        // picks an unfilled object on its outline, as usual.
+        assert!(!s.treat_all_filled);
         assert_eq!(s.upgrades, UPGRADES);
-        // Switched off again after the upgrade, it stays off.
+        // Switched on after the upgrade, it stays on.
         let mut s = s;
-        s.treat_all_filled = false;
+        s.treat_all_filled = true;
         let saved = serde_json::to_string(&s).expect("saved");
         let again: Settings = serde_json::from_str(&saved).expect("read back");
-        assert!(!again.upgrade().treat_all_filled);
+        assert!(again.upgrade().treat_all_filled);
         // New preferences start up to date.
         assert_eq!(Settings::default().upgrades, UPGRADES);
+    }
+
+    #[test]
+    fn behaviour_unlike_the_usual_editing_starts_off() {
+        // New preferences: off.
+        let fresh = Settings::default();
+        assert!(!fresh.nodes.corner_widgets);
+        assert!(!fresh.nodes.corners_follow_edits);
+        assert!(!fresh.nodes.show_direction);
+        assert!(!fresh.treat_all_filled);
+        assert!(!fresh.focus_double_click);
+        assert!(!fresh.smooth_zoom);
+        assert!(!fresh.formats.import_link_pictures);
+        assert!(!fresh.panels.color_live && !fresh.undo_selects_changed);
+        assert!(!fresh.hyphens_when_typing && !fresh.hyphens_when_pasting);
+        assert!(!fresh.center_dialogs && !fresh.ai_enabled);
+        // Saved by 0.60 with everything on (upgrade 13 done): off once.
+        let mut old = Settings::default();
+        old.upgrades = 13;
+        old.nodes.corner_widgets = true;
+        old.nodes.corners_follow_edits = true;
+        old.nodes.show_direction = true;
+        old.treat_all_filled = true;
+        old.focus_double_click = true;
+        old.smooth_zoom = true;
+        old.formats.import_link_pictures = true;
+        old.panels.color_live = true;
+        old.undo_selects_changed = true;
+        old.hyphens_when_typing = true;
+        old.hyphens_when_pasting = true;
+        old.center_dialogs = true;
+        old.ai_enabled = true;
+        let saved = serde_json::to_string(&old).expect("saved");
+        let read: Settings = serde_json::from_str(&saved).expect("read");
+        let s = read.upgrade();
+        assert_eq!(s.upgrades, UPGRADES);
+        assert!(!s.nodes.corner_widgets && !s.nodes.corners_follow_edits);
+        assert!(!s.nodes.show_direction && !s.treat_all_filled);
+        assert!(!s.focus_double_click && !s.smooth_zoom);
+        assert!(!s.formats.import_link_pictures);
+        assert!(!s.panels.color_live && !s.undo_selects_changed);
+        assert!(!s.hyphens_when_typing && !s.hyphens_when_pasting);
+        assert!(!s.center_dialogs && !s.ai_enabled);
+        // Turned on again afterwards, each stays on.
+        let mut s = s;
+        s.nodes.corner_widgets = true;
+        s.nodes.show_direction = true;
+        s.treat_all_filled = true;
+        s.focus_double_click = true;
+        s.smooth_zoom = true;
+        s.formats.import_link_pictures = true;
+        s.panels.color_live = true;
+        s.undo_selects_changed = true;
+        s.center_dialogs = true;
+        s.ai_enabled = true;
+        let saved = serde_json::to_string(&s).expect("saved");
+        let again: Settings = serde_json::from_str(&saved).expect("read back");
+        let again = again.upgrade();
+        assert!(again.nodes.corner_widgets && again.nodes.show_direction);
+        assert!(again.treat_all_filled && again.focus_double_click);
+        assert!(again.smooth_zoom && again.formats.import_link_pictures);
+        assert!(again.panels.color_live && again.undo_selects_changed);
+        assert!(again.center_dialogs && again.ai_enabled);
+        // Untouched choices are kept by the upgrade.
+        assert_eq!(again.wheel_zooms, Settings::default().wheel_zooms);
+        // AI set up with the user's own service before: it stays on.
+        let mut ai = Settings::default();
+        ai.upgrades = 13;
+        ai.ai_enabled = true;
+        ai.ai.model = "my-model".into();
+        assert!(ai.upgrade().ai_enabled);
     }
 
     /// Duplicate's old default offset becomes none, once; an offset of
@@ -5085,8 +5262,9 @@ mod tests {
                 && partial.print_preview_options
         );
         assert!(partial.zoom_relative_1to1 && !partial.wheel_zoom_centers);
-        // Smooth zoom on, 15 % a notch, for settings from before (#1648).
-        assert!(partial.smooth_zoom);
+        // Each notch zooms at once (Smooth zoom off), 15 % a notch, for
+        // settings from before (#1648).
+        assert!(!partial.smooth_zoom);
         assert_eq!(partial.wheel_zoom_step, 15.0);
         assert!((partial.wheel_zoom_factor() - 1.15).abs() < 1e-6);
         let mut odd = Settings::default();

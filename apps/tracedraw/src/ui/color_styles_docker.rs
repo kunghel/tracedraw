@@ -691,6 +691,22 @@ fn harmony_editor(app: &mut App, ui: &mut Ui) {
                 let name = if let Some(hn) = whole {
                     app.change_color_styles(cs::set_rule(&st, &hn, h));
                     hn
+                } else if sel.len() > 1 {
+                    // Several styles picked, not one harmony: they take
+                    // the rule as a harmony of their own (#6117).
+                    let c = cs::rule_on(&st, &sel, &tr(h.key()), h);
+                    let name = sel
+                        .iter()
+                        .filter_map(|&i| st.get(i))
+                        .find_map(|s| {
+                            c.styles
+                                .iter()
+                                .find(|n| n.name == s.name)
+                                .and_then(|n| n.harmony.clone())
+                        })
+                        .unwrap_or_default();
+                    app.change_color_styles(c);
+                    name
                 } else {
                     let base = sel.first().and_then(|&i| st.get(i)).map_or(app.mixer_color, |s| s.color);
                     let c = cs::new_harmony(&st, &tr(h.key()), h.colors(base));

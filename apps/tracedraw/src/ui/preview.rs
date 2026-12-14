@@ -509,6 +509,15 @@ struct ThumbOut {
     del: bool,
 }
 
+/// The width of a page's name and buttons under it in Page Overview.
+const SORTER_LABEL_W: f32 = 130.0;
+
+/// The pages' places in Page Overview at the last frame (for tests).
+#[cfg(test)]
+fn sorter_rects_id() -> egui::Id {
+    egui::Id::new("page_overview_rects")
+}
+
 /// One page of Page Overview: its picture, name and buttons.
 #[allow(clippy::too_many_arguments)]
 fn sorter_thumb(
@@ -525,7 +534,15 @@ fn sorter_thumb(
     let mut out = ThumbOut::default();
     let thumb_h = 150.0f32;
     let thumb_w = (thumb_h as f64 * size.width / size.height.max(1e-6)) as f32;
-    ui.vertical(|ui| {
+    // Its own room, the width of the page or of its name and buttons:
+    // asked for whole, so a Grid row wraps before a page that does not
+    // fit (#6105: laid out as it went, every page stayed on one row).
+    let row_h = ui.spacing().interact_size.y;
+    let room = egui::vec2(thumb_w.max(40.0).max(SORTER_LABEL_W), thumb_h + row_h + 4.0);
+    ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+        // The spacing between the pages is not the spacing of the page's
+        // own name and buttons (#6106: they spread apart with it).
+        ui.spacing_mut().item_spacing = ui.ctx().global_style().spacing.item_spacing;
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(thumb_w.max(40.0), thumb_h),
             egui::Sense::click_and_drag(),
@@ -610,7 +627,7 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.heading(tr("menu.view.page_sorter"));
         if ui.ibutton("preview.back_to_page").clicked() {
-            app.page_sorter = false;
+            app.set_page_sorter(false);
         }
         if ui.ibutton("menu.layout.insert_page").clicked() {
             app.add_page();
@@ -646,7 +663,7 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
     let active = app.page;
     let picked = app.overview_picked.clone();
     let mut outs: Vec<ThumbOut> = Vec::with_capacity(n);
-    let mut each = |ui: &mut Ui| {
+    let each = |ui: &mut Ui, outs: &mut Vec<ThumbOut>| {
         for (i, (id, name, size)) in pages.iter().enumerate() {
             outs.push(sorter_thumb(
                 ui,
@@ -661,30 +678,82 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
             ));
         }
     };
-    match layout {
-        L::Grid => {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.spacing_mut().item_spacing.y = gap.max(4.0);
-                ui.horizontal_wrapped(|ui| each(ui));
-            });
+    // With pages past the window (#6107): the scroll bar always shows
+    // (the wheel scrolls along a row of pages already), Space and a drag
+    // pan, and the current page chosen elsewhere (the Pages panel) is
+    // brought into view.
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let pan_id = egui::Id::new("page_overview_pan");
+    let (space, delta, primary) = ui.input(|i| {
+        (
+            i.key_down(egui::Key::Space),
+            i.pointer.delta(),
+            i.pointer.primary_down(),
+        )
+    });
+    let pan = space && primary;
+    let seen_page: Option<tracedraw_core::PageId> = ui.data(|d| d.get_temp(pan_id));
+    let bring = seen_page != Some(active);
+    ui.data_mut(|d| d.insert_temp(pan_id, active));
+    if bring && seen_page.is_some() && !picked.contains(&active) {
+        // Chosen elsewhere: the pick outline goes to it too.
+        app.overview_picked = vec![active];
+    }
+    let mut offset: Option<egui::Vec2> = None;
+    let scroll_id = egui::Id::new("page_overview_scroll");
+    if let Some(state) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(scroll_id)) {
+        let mut o = state.offset;
+        if pan {
+            o -= delta;
         }
-        L::Vertical => {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = gap.max(4.0);
-                ui.vertical(|ui| each(ui));
-            });
-        }
-        L::Horizontal => {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.horizontal(|ui| each(ui));
-            });
+        if o != state.offset {
+            offset = Some(o.max(egui::Vec2::ZERO));
         }
     }
+    let mut area = match layout {
+        L::Horizontal => egui::ScrollArea::horizontal(),
+        _ => egui::ScrollArea::vertical(),
+    }
+    .id_salt(scroll_id)
+    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+    if let Some(o) = offset {
+        area = match layout {
+            L::Horizontal => area.horizontal_scroll_offset(o.x),
+            _ => area.vertical_scroll_offset(o.y),
+        };
+    }
+    area.show(ui, |ui| {
+        match layout {
+            L::Grid => {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().item_spacing.y = gap.max(4.0);
+                ui.horizontal_wrapped(|ui| each(ui, &mut outs));
+            }
+            L::Vertical => {
+                ui.spacing_mut().item_spacing.y = gap.max(4.0);
+                ui.vertical(|ui| each(ui, &mut outs));
+            }
+            L::Horizontal => {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.horizontal(|ui| each(ui, &mut outs));
+            }
+        }
+        if bring {
+            if let Some(r) = pages
+                .iter()
+                .position(|(id, _, _)| *id == active)
+                .and_then(|i| outs.get(i))
+                .and_then(|o| o.rect)
+            {
+                ui.scroll_to_rect(r, None);
+            }
+        }
+    });
     // Dragging pages to another place; Shift copies them (#5721).
     let drag_id = egui::Id::new("page_overview_drag");
     let rects: Vec<egui::Rect> = outs.iter().filter_map(|o| o.rect).collect();
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(sorter_rects_id(), rects.clone()));
     let (pointer, down, released, shift, ctrl) = ui.input(|i| {
         (
             i.pointer.interact_pos(),
@@ -700,7 +769,8 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
     let mut del: Option<tracedraw_core::PageId> = None;
     for (i, o) in outs.iter().enumerate() {
         let id = pages[i].0;
-        if o.drag_started {
+        // Space held: the drag pans the view, not the pages.
+        if o.drag_started && !space {
             if !app.overview_picked.contains(&id) {
                 app.overview_picked = vec![id];
             }
@@ -720,7 +790,7 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
         }
         if o.double {
             goto = Some(i);
-            app.page_sorter = false;
+            app.set_page_sorter(false);
         }
         if let Some(to) = o.mv {
             mv = Some((id, to));
@@ -785,6 +855,65 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
     use tracedraw_core::geometry::Rect;
+
+    /// Page Overview with ten pages in a window 900 px wide: Grid wraps
+    /// them into rows inside the window (#6105: one row ran past its
+    /// edge), and more spacing moves the pages apart but leaves each
+    /// page's name and buttons together under it (#6106).
+    #[test]
+    fn the_overview_grid_wraps_and_spacing_moves_only_the_pages() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        app.show_welcome = false;
+        for _ in 0..9 {
+            app.add_page();
+        }
+        app.settings.page_overview_layout = crate::settings::PageOverviewLayout::Grid;
+        let ctx = crate::theme::ui_context();
+        let run = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                ..Default::default()
+            };
+            let mut shapes = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| page_sorter(app, ui));
+            out.textures_delta.clear();
+            shapes.append(&mut out.shapes);
+            let rects: Vec<egui::Rect> = ctx.data(|d| d.get_temp(sorter_rects_id())).unwrap_or_default();
+            (rects, shapes)
+        };
+        let (rects, _) = run(&mut app);
+        assert_eq!(rects.len(), 10);
+        assert!(rects.iter().all(|r| r.right() <= 900.0), "{rects:?}");
+        let rows = {
+            let mut tops: Vec<i32> = rects.iter().map(|r| r.top().round() as i32).collect();
+            tops.dedup();
+            tops.len()
+        };
+        assert!(rows >= 2, "{rows} rows: {rects:?}");
+        // How far the first page's delete button is from the page's
+        // left edge.
+        let button_at = |shapes: &[egui::epaint::ClippedShape], r: egui::Rect| {
+            shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "x" => Some(t.pos),
+                    _ => None,
+                })
+                .filter(|p| p.y > r.bottom() && p.y < r.bottom() + 40.0 && p.x > r.left())
+                .map(|p| p.x - r.left())
+                .fold(f32::MAX, f32::min)
+        };
+        app.settings.page_overview_gap = 10.0;
+        let (near, shapes) = run(&mut app);
+        let narrow = button_at(&shapes, near[0]);
+        app.settings.page_overview_gap = 120.0;
+        let (far, shapes) = run(&mut app);
+        let wide = button_at(&shapes, far[0]);
+        assert!(far[1].left() - far[0].right() > near[1].left() - near[0].right() + 50.0);
+        assert!(narrow < 200.0, "{narrow}");
+        assert!((wide - narrow).abs() < 1.0, "the buttons stay together: {narrow} {wide}");
+    }
 
     /// Page miniatures (#2932): one page drawn a frame, the next one the
     /// frame after, a drawn page kept while the drawing stays the same and

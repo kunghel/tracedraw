@@ -150,8 +150,23 @@ fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
     else {
         return None;
     };
-    (o1 == o2
-        && f1 == f2
+    // The frame grown or shrunk to its text, its width and top edge kept
+    // (Options > Text > Frames grow with their text): its own lines are
+    // all that change while nothing wraps around it and no other text
+    // follows it (#6066: every new line made a full step).
+    let grown_alone = || match (f1, f2) {
+        (Some(a), Some(b)) => {
+            let top = o1.y + a.height;
+            a.width == b.width
+                && o1.x == o2.x
+                && (o2.y + b.height - top).abs() <= 1e-9 * top.abs().max(1.0)
+                && p1.inside.is_none()
+                && p2.inside.is_none()
+                && doc.frame_stands_alone(*shape)
+        }
+        _ => false,
+    };
+    (((o1 == o2 && f1 == f2) || grown_alone())
         && op1 == op2
         && p1.baseline_grid_mm == p2.baseline_grid_mm
         && p1.flow == p2.flow)
@@ -290,6 +305,19 @@ impl Engine {
             || self.single_shape_run.is_some_and(|(id, base, now)| {
                 id == shape && base <= since_revision && now == self.revision
             })
+    }
+
+    /// True when every revision recorded since `since_revision` changed
+    /// one and the same object in its place: its characters or styles,
+    /// its outline, its paint or its link. No object came, went, moved to
+    /// another slot, was shown or hidden, or became another kind of
+    /// object, so an index of where objects of a kind sit still holds
+    /// (#6076).
+    pub fn slots_unchanged_since(&self, since_revision: u64) -> bool {
+        self.revision == since_revision
+            || self
+                .single_shape_run
+                .is_some_and(|(_, base, now)| base <= since_revision && now == self.revision)
     }
 
     fn note_single_shape_edit(&mut self, shape: ShapeId, before_rev: u64) {
@@ -2123,6 +2151,88 @@ mod tests {
         assert!(e.redo_label().is_none());
     }
 
+    /// #6066: a paragraph frame that grows with its text (width and top
+    /// edge kept) stays an edit of that text alone, so the editing
+    /// overlay keeps its background; with an object wrapping text in the
+    /// drawing the flow is worked out again, the frame now reaching it.
+    #[test]
+    fn a_frame_growing_with_its_text_stays_a_lone_text_edit() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::{rect_path, Point, Size};
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let text_id = e.new_shape_id();
+        // Top edge at y = 200 (y up): each line takes 5 mm more.
+        let kind = |lines: usize| {
+            let h = 5.0 * lines as f64;
+            ShapeKind::Text {
+                spans: vec![TextSpan::new(&"line\n".repeat(lines), "Sans", 12.0)],
+                origin: Point::new(10.0, 200.0 - h),
+                frame: Some(Size::new(60.0, h)),
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            }
+        };
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(text_id, kind(1)),
+        })
+        .unwrap();
+        let start_rev = e.revision();
+        e.run_with_label(
+            &Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(2),
+            },
+            "Edit Text",
+        )
+        .unwrap();
+        crate::text_flow::refreshes_for_test(true);
+        for n in 3..8 {
+            e.amend(&Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(n),
+            })
+            .unwrap();
+            assert!(e.unchanged_except(text_id, start_rev), "line {n}");
+        }
+        assert_eq!(crate::text_flow::refreshes_for_test(true), 0);
+        // A width change is no growth with the text.
+        let mut wider = kind(8);
+        if let ShapeKind::Text { frame, .. } = &mut wider {
+            *frame = Some(Size::new(70.0, 40.0));
+        }
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: wider,
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        // Something wrapping text in the drawing: the frame may reach it.
+        let wrap_id = e.new_shape_id();
+        let mut block = Shape::new(
+            wrap_id,
+            ShapeKind::Path {
+                path: rect_path(Rect::new(0.0, 100.0, 100.0, 120.0), 0.0),
+                closed: true,
+            },
+        );
+        block.wrap_text = true;
+        e.run(&Command::AddShape {
+            layer,
+            shape: block,
+        })
+        .unwrap();
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: kind(8),
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        let rev = e.revision();
+        e.run(&cmd).unwrap();
+        assert!(!e.unchanged_except(text_id, rev));
+    }
+
     /// #3902, #3904: amending an isolated text object mutates in place
     /// without cloning unrelated curves on the page when the document is
     /// unshared, tracks single-shape runs across characters, and still
@@ -2190,6 +2300,8 @@ mod tests {
                 "unshared amend should not clone bystander paths"
             );
             assert!(e.unchanged_except(text_id, start_rev));
+            // #6076: every object is still in its slot.
+            assert!(e.slots_unchanged_since(start_rev));
         }
         // Editing another shape breaks the single-shape run.
         assert!(!e.unchanged_except(curve_id, start_rev));
@@ -2199,6 +2311,7 @@ mod tests {
         })
         .unwrap();
         assert!(!e.unchanged_except(text_id, start_rev));
+        assert!(!e.slots_unchanged_since(start_rev));
 
         // Undo the fill, then one Undo takes all four characters back.
         e.undo().unwrap();

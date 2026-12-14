@@ -433,9 +433,12 @@ pub fn vector_base(
     }
     let mut c = shape.clone();
     c.raster_fx = None;
-    // A blend's steps are drawn beside the picture, not in it.
-    c.effects
-        .retain(|e| !tracedraw_core::document::beside_picture(e));
+    // A blend's steps are drawn beside the picture, not in it; a merge
+    // mode is drawn with the picture, over what lies beneath it (#6144).
+    c.effects.retain(|e| {
+        !tracedraw_core::document::beside_picture(e)
+            && !tracedraw_core::document::mixes_with_backdrop(e)
+    });
     // Fountain fills lie on the page box, so they are turned and mirrored
     // the way the picture will be turned back on the page, or a turned or
     // mirrored object's gradient ran the wrong way in its picture (#3983).
@@ -1746,6 +1749,61 @@ mod tests {
             .expect("in the page")
             .demultiply();
         [px.red(), px.green(), px.blue(), px.alpha()]
+    }
+
+    /// #6144: an object with a bitmap Gaussian blur and a uniform
+    /// transparency in a merge mode mixes with what lies beneath it in
+    /// that mode: each mode its own colour, the blur kept. The picture
+    /// was made with the merge mode on nothing, so every mode looked like
+    /// Normal.
+    #[test]
+    fn a_blurred_pictures_merge_mode_mixes_with_the_backdrop() {
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::live::MergeMode;
+        use tracedraw_core::{Color, Fill, ShapeKind};
+        let mut app = crate::app::App::headless();
+        let rect = |app: &mut crate::app::App, r: Rect, c: Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: r,
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.select(vec![id]);
+            app.apply_fill(Fill::Solid(c));
+            app.apply_outline_color(None);
+            id
+        };
+        rect(&mut app, Rect::new(10.0, 10.0, 90.0, 90.0), Color::rgb8(120, 40, 30));
+        let top = rect(&mut app, Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb8(200, 120, 100));
+        let mut blur = super::new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 6.0);
+        app.add_bitmap_effect(blur);
+        let mut seen = Vec::new();
+        for merge in [MergeMode::Normal, MergeMode::Multiply, MergeMode::Add, MergeMode::Difference] {
+            app.select(vec![top]);
+            let set = crate::effects_ui::TransparencySettings {
+                kind: 0,
+                amount: 50.0,
+                merge,
+                target: 2,
+                ..Default::default()
+            };
+            use crate::mixed::TransparencyField as F;
+            app.patch_transparency(&set, &[F::Kind, F::Amount, F::Merge, F::Target]);
+            app.sync_raster_fx();
+            assert!(app.doc().find_shape(top).and_then(|s| s.picture()).is_some());
+            seen.push((merge, pixel_at(&app, 50.0, 50.0)));
+        }
+        for (i, (m, p)) in seen.iter().enumerate() {
+            for (n, q) in &seen[i + 1..] {
+                assert_ne!(p[..3], q[..3], "{m:?} and {n:?} look alike: {seen:?}");
+            }
+        }
+        // Multiply darkens the backdrop, Add lightens it.
+        let (normal, multiply, add) = (seen[0].1, seen[1].1, seen[2].1);
+        assert!(multiply[0] < normal[0] && add[0] > normal[0], "{seen:?}");
     }
 
     #[test]

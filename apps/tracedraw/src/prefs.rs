@@ -304,8 +304,8 @@ pub struct FormatPrefs {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drop_files_grouped: bool,
     /// A picture File > Import brings in stays linked to its file (Image >
-    /// Update from Link, read again when the file changes); off, it is
-    /// embedded only (#3089).
+    /// Update from Link, read again when the file changes); off (the
+    /// default), it is embedded only (#3089).
     pub import_link_pictures: bool,
     /// The `.cdr` version Save As starts at (#613).
     pub cdr_version: u16,
@@ -380,7 +380,7 @@ impl Default for FormatPrefs {
             import_place: ImportPlace::AsInFile,
             import_with_cursor: true,
             drop_files_grouped: false,
-            import_link_pictures: true,
+            import_link_pictures: false,
             cdr_version: tracedraw_cdr::write::NEWEST_VERSION,
             save_new_as_cdr: false,
             remember_save_options: false,

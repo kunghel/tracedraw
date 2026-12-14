@@ -425,13 +425,15 @@ mod tests {
         assert_eq!(d.endpoint(), "http://localhost:11434/v1/chat/completions");
         // A local server needs no key to be ready.
         let mut app = App::headless();
+        app.settings.ai_enabled = true;
         app.settings.ai = d.clone();
         app.settings.ai.model = "llama3.2".into();
         assert!(app.ai_drawing_ready());
         d.endpoint = "http://my-box:9000/v1/chat/completions".into();
         assert_eq!(crate::ai::preset_of(&d), None);
-        // Older preference files turn AI features on.
+        // AI features start off, for older preference files too: the
+        // user turns them on with a service of their own.
         let old: crate::settings::Settings = serde_json::from_str("{}").expect("read");
-        assert!(old.ai_enabled);
+        assert!(!old.ai_enabled);
     }
 }

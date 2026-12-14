@@ -180,6 +180,35 @@ pub(crate) fn clipboard_events(events: &[egui::Event]) -> (bool, bool, Option<St
     out
 }
 
+/// Shift+Delete cuts and Ctrl+Insert copies everywhere, in a text being
+/// typed as on the drawing. The windowing layer turns them into a cut and
+/// a copy request on Windows only; elsewhere Shift+Delete came as Delete,
+/// so the text or the objects were deleted and nothing reached the
+/// clipboard (#6306). `windows`: the layer already did it.
+pub fn clipboard_keys(raw: &mut egui::RawInput, windows: bool) {
+    if windows {
+        return;
+    }
+    for e in raw.events.iter_mut() {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers: m,
+            ..
+        } = e
+        {
+            let ctrl = m.ctrl || m.command;
+            let cut = *key == egui::Key::Delete && m.shift && !ctrl && !m.alt;
+            let copy = *key == egui::Key::Insert && ctrl && !m.shift && !m.alt;
+            if cut {
+                *e = egui::Event::Cut;
+            } else if copy {
+                *e = egui::Event::Copy;
+            }
+        }
+    }
+}
+
 /// The modifiers when a paste event arrived, before later key releases in
 /// the same frame. Shift+Insert is a normal paste, not a pointer paste.
 fn paste_event_modifiers(events: &[egui::Event], fallback: Modifiers) -> Modifiers {
@@ -2795,6 +2824,14 @@ impl App {
                 // a click sampled or applied nothing (#2897).
                 if response.clicked() || response.drag_stopped_by(PointerButton::Primary) {
                     let attrs = self.tool == Tool::AttributesEyedropper;
+                    // Options > Edit: from the object clicked straight
+                    // onto the selection (#5666).
+                    if !attrs
+                        && !mods.ctrl
+                        && self.eyedropper_to_selection_click(p, mods.shift, mods.alt)
+                    {
+                        return;
+                    }
                     let sampling = !self.eyedropper_apply || mods.ctrl;
                     // Alt+click reads the picture under the shapes drawn
                     // over it, as when tracing a photo by hand (#4083).
@@ -3530,9 +3567,13 @@ impl App {
                 }
                 if let Some(s) = self.doc().find_shape(id).cloned() {
                     if matches!(s.kind, ShapeKind::Text { .. }) {
-                        // Straight into editing that text, caret at the end.
+                        // Straight into editing that text, the caret where
+                        // the double click was (#5884); it went to the end.
                         self.select(vec![id]);
                         self.edit_selected_text();
+                        if let Some(idx) = self.text_hit_char(p) {
+                            self.text_set_caret_at(idx, false);
+                        }
                     } else {
                         self.select(vec![id]);
                         self.set_tool(Tool::Shape);
@@ -3985,6 +4026,15 @@ impl App {
             }
             return;
         }
+        // A third click selects the paragraph, a fourth all the text
+        // (#5884): they only put the caret down, and the word the double
+        // click selected went away.
+        if response.triple_clicked_by(PointerButton::Primary) && on_edited {
+            if let Some(idx) = self.text_hit_char(p) {
+                self.text_select_paragraph_at(idx);
+            }
+            return;
+        }
         if response.clicked_by(PointerButton::Primary) {
             if on_edited {
                 if let Some(idx) = self.text_hit_char(p) {
@@ -4018,13 +4068,14 @@ impl App {
         if hit.is_some_and(|id| self.edit_text_inside(id, p)) {
             return true;
         }
+        // In focus mode the hit is the group's own text (#6102: looked
+        // for on the layer only, it was not found and a click on its
+        // letters started a new frame over it).
         match hit {
             Some(id)
                 if matches!(
-                    self.doc()
-                        .shape(id)
-                        .map(|(_, s)| matches!(s.kind, ShapeKind::Text { .. })),
-                    Ok(true)
+                    self.doc().find_shape(id).map(|s| &s.kind),
+                    Some(ShapeKind::Text { .. })
                 ) =>
             {
                 if self.text_edit.as_ref().is_some_and(|t| t.shape != id) {
@@ -4182,7 +4233,12 @@ impl App {
         if self.three_point_base.is_some() {
             if response.clicked_by(PointerButton::Primary) {
                 if let Some((a, b)) = self.three_point_base.take() {
-                    self.finish_three_point(a, b, p, constrain);
+                    // Ctrl at the third click of the curve makes the bow
+                    // too, as it always did, whichever key constrains
+                    // lines being drawn (#6242).
+                    let arc = constrain
+                        || (self.tool == Tool::ThreePointCurve && (mods.ctrl || mods.command));
+                    self.finish_three_point(a, b, p, arc);
                 }
             }
             return;
@@ -4432,7 +4488,13 @@ impl App {
             .filter(|c| c.dragging_handle)
             .and_then(|c| c.nodes.last().map(|n| n.0));
         let constrain = self.constrain_held(&mods);
+        // A 2-point line dragged from its first node pulls no handle: its
+        // end is the line's second node, held to the angle and slid onto
+        // the grid as a clicked one is (#5401).
+        let line_drag = self.tool == Tool::TwoPointLine
+            && self.curve.as_ref().is_some_and(|c| c.nodes.len() == 1);
         let p = match handle_from {
+            Some(_) if line_drag => self.curve_point(p, constrain),
             Some(node) if constrain => constrain_from(node, p, self.constrain_step()),
             Some(_) => p,
             None => self.curve_point(p, constrain),
@@ -7093,8 +7155,11 @@ impl App {
             }
         }
         // With guidelines selected and no object, C, E and P put them on
-        // the middle of the page (#5594).
-        if self.selection.is_empty()
+        // the middle of the page (#5594). Only with the Pick tool, the
+        // one that selects and edits guidelines: with another tool the
+        // keys stay its shortcuts, whatever guideline was selected last.
+        if matches!(self.tool, Tool::Pick | Tool::FreeformPick)
+            && self.selection.is_empty()
             && !self.selected_guides.is_empty()
             && !nodes_chosen
             && self.curve.is_none()
@@ -7138,6 +7203,22 @@ impl App {
                     self.distribute(d);
                     return;
                 }
+            }
+        }
+        // Options > Edit: X, Shift+X and D for the fill and outline
+        // (#5666), before the tools those keys pick.
+        if self.settings.fill_outline_keys {
+            if first_pressed(Key::X, Modifiers::NONE) {
+                self.toggle_color_target();
+                return;
+            }
+            if first_pressed(Key::X, Modifiers::SHIFT) {
+                self.swap_colors();
+                return;
+            }
+            if first_pressed(Key::D, Modifiers::NONE) {
+                self.default_fill_outline();
+                return;
             }
         }
         // Tool shortcuts: user overrides from Options, then the defaults.

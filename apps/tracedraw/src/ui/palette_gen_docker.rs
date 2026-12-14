@@ -488,7 +488,7 @@ pub fn palette_generator(app: &mut App, ui: &mut Ui) {
     let out = g.output();
     let any = !app.selection.is_empty();
     if crate::ui::docker_form::wide_button(ui, "palgen.apply_selection", any, &keyed("palgen.apply_selection")) {
-        app.apply_palette_to_selection(&out);
+        app.apply_generated_palette(&out, g.current);
     }
     ui.horizontal_wrapped(|ui| {
         if ui.add(Ib::new("palgen.to_document")).rich_tip(keyed("palgen.to_document")).clicked() {

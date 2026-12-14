@@ -968,6 +968,18 @@ impl App {
         true
     }
 
+    /// Apply to Selection: one object takes the colour picked in the
+    /// palette (`picked`); more objects share the palette out. One object
+    /// always took the lightest colour, whatever was picked (#6156).
+    pub fn apply_generated_palette(&mut self, colors: &[Color], picked: usize) -> bool {
+        if self.selection.len() == 1 {
+            if let Some(c) = colors.get(picked) {
+                return self.apply_palette_to_selection(std::slice::from_ref(c));
+            }
+        }
+        self.apply_palette_to_selection(colors)
+    }
+
     /// The palette's colours added to the document palette, one step.
     pub fn palette_to_document(&mut self, colors: &[Color]) {
         let mut all = self.doc().palette.clone();
@@ -1334,6 +1346,38 @@ mod tests {
         assert_eq!(app.settings.saved_palettes[0].tags, vec!["a".to_string(), "b".to_string()]);
         let i = app.palette_as_user_palette("Gen", &colors).expect("palette");
         assert_eq!(app.palettes[i].colors.len(), 3);
+    }
+
+    /// #6156: Apply to Selection with one object selected fills it with
+    /// the colour picked in the palette, not the lightest; with more the
+    /// palette is shared out as before.
+    #[test]
+    fn one_object_takes_the_picked_colour() {
+        let colors = vec![
+            Color::rgb8(0xdd, 0x66, 0x4d),
+            Color::rgb8(0xf2, 0xb8, 0xac),
+            Color::rgb8(0xe3, 0x96, 0x85),
+            Color::rgb8(0xf9, 0xee, 0xec),
+        ];
+        let mut app = App::headless();
+        let mut ids = Vec::new();
+        for w in [100.0, 10.0] {
+            ids.push(
+                app.new_shape(ShapeKind::Rect {
+                    rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, w, w),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect"),
+            );
+        }
+        let fill = |app: &App, id| app.doc().find_shape(id).expect("s").fill.clone();
+        app.select(vec![ids[0]]);
+        assert!(app.apply_generated_palette(&colors, 2));
+        assert_eq!(fill(&app, ids[0]), tracedraw_core::Fill::Solid(colors[2]), "the picked colour");
+        app.select(ids.clone());
+        assert!(app.apply_generated_palette(&colors, 2));
+        assert_eq!(fill(&app, ids[0]), tracedraw_core::Fill::Solid(colors[3]), "the lightest on the largest");
     }
 
     /// #5711: eight reds go on the page as one group of rectangles in

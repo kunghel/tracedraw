@@ -305,6 +305,7 @@ pub(crate) fn paint_fx(ui: &Ui, r: Rect, on: bool) {
 /// The tip of an object's "fx" mark: its effects, each marked when it is
 /// switched off, and what a click does.
 fn effects_tip(s: &Shape) -> String {
+    let s = fx_wearer(s);
     let mut tip = String::new();
     for (e, on) in s.effect_stack() {
         tip.push_str(&tr(crate::ui::effects_docker::effect_key(&e)));
@@ -333,9 +334,24 @@ fn bitmap_effects_of(s: &Shape) -> &[tracedraw_core::document::BitmapEffect] {
     }
 }
 
+/// The object whose effects an object's row stands for: the object, or
+/// for a clip frame without effects of its own, its frame, which keeps
+/// the effects of the object the contents were placed in. Its row lost
+/// the "fx" mark, so they could not be seen or switched there (#6182).
+fn fx_wearer(s: &Shape) -> &Shape {
+    let wears = |s: &Shape| {
+        !s.effects.is_empty() || !s.parked_effects.is_empty() || !bitmap_effects_of(s).is_empty()
+    };
+    match &s.kind {
+        ShapeKind::ClipFrame { frame, .. } if !wears(s) && wears(frame) => frame,
+        _ => s,
+    }
+}
+
 /// Whether an object's row shows the "fx" mark: it has effects, live ones
 /// or bitmap effects (#4680), and whether any of them is drawn.
 fn fx_mark(s: &Shape) -> Option<bool> {
+    let s = fx_wearer(s);
     let bitmap = bitmap_effects_of(s);
     (!s.effects.is_empty() || !s.parked_effects.is_empty() || !bitmap.is_empty())
         .then(|| !s.effects.is_empty() || bitmap.iter().any(|e| e.visible))
@@ -354,6 +370,10 @@ pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
     };
     let mut cmds = Vec::new();
     for sid in ids {
+        // A clip frame's effects are on its frame (#6182).
+        let Some(sid) = app.doc().find_shape(sid).map(|s| fx_wearer(s).id) else {
+            continue;
+        };
         let Some(shape) = app.doc().find_shape(sid) else {
             continue;
         };
@@ -1367,10 +1387,11 @@ fn layer_rows(
         let has = aimed
             .iter()
             .any(|id| app.doc().layer(*id).is_ok_and(|l| whole || !l.shapes.is_empty()));
+        // Cut takes only objects that can be selected (#6226).
         let cuttable = aimed.iter().any(|id| {
-            app.doc()
-                .layer(*id)
-                .is_ok_and(|l| !l.shapes.is_empty() && !l.locked)
+            app.doc().layer(*id).is_ok_and(|l| {
+                l.visible && !l.locked && l.shapes.iter().any(|s| s.visible && !s.locked)
+            })
         });
         let range_available = layer
             .page_range
@@ -3463,9 +3484,10 @@ fn target_layers(app: &App, clicked: LayerId) -> Vec<LayerId> {
 }
 
 /// Select the objects of the aimed layers that can be (shown and not
-/// locked), in document order; the layer selection is let go. A layer
-/// with a page range first goes to a page it shows on; false when it
-/// shows on none.
+/// locked, on a layer shown and not locked), in document order; the
+/// layer selection is let go. A layer with a page range first goes to a
+/// page it shows on; false when it shows on none, or when no object can
+/// be selected, so Cut and Copy on the layer then do nothing (#6226).
 fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     let aimed = target_layers(app, layer);
     if app
@@ -3478,7 +3500,9 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     }
     let mut ids: Vec<ShapeId> = Vec::new();
     for l in app.doc().all_layers() {
-        if aimed.contains(&l.id) {
+        // A hidden or locked layer picked with the others keeps its
+        // objects out of reach, as on the canvas (#6226).
+        if aimed.contains(&l.id) && l.visible && !l.locked {
             for s in &l.shapes {
                 if s.visible && !s.locked {
                     ids.push(s.id);
@@ -3488,8 +3512,9 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     }
     app.picked_layer = Some(layer);
     app.selected_layers.clear();
+    let any = !ids.is_empty();
     app.select(ids);
-    true
+    any
 }
 
 /// Options > Edit > "Copy and paste whole layers" (#5389): Copy on a
@@ -5361,10 +5386,17 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
             }
         }
     }
-    if let Some(id) = select.filter(|id| !select_clip_content(app, *id)) {
+    let key = egui::Id::new("objects_docker_anchor");
+    if let Some(id) = select.filter(|id| select_clip_content(app, *id)) {
+        // Into a clip frame's contents: a Shift+click there counts from
+        // the content clicked, not from a row outside the frame or from
+        // the last row (#6234).
+        ui.data_mut(|d| d.insert_temp(key, id));
+        select = None;
+    }
+    if let Some(id) = select {
         app.selected_layers.clear();
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
-        let key = egui::Id::new("objects_docker_anchor");
         let anchor: Option<ShapeId> = ui.data(|d| d.get_temp(key));
         let anchor = select_row(app, id, &act.row_order, anchor, shift, ctrl);
         ui.data_mut(|d| d.insert_temp(key, anchor));
@@ -5372,9 +5404,19 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
         // stays where it is scrolled, not jumping back to the first
         // selected row on a Ctrl+click (#3822).
         ui.data_mut(|d| d.insert_temp(egui::Id::new(SEEN_SELECTION), app.selection.clone()));
-        if let Some(layer) = layer_holding(app, id) {
-            app.picked_layer = Some(layer);
-        }
+        pick_clicked_rows_layer(app, id);
+    }
+}
+
+/// The layer of the object whose row was clicked becomes the one drawn
+/// on, when the click left that object selected; a Ctrl+click that takes
+/// it out of the selection keeps the layer drawn on as it was (#6233).
+fn pick_clicked_rows_layer(app: &mut App, id: ShapeId) {
+    if !app.selection.contains(&id) {
+        return;
+    }
+    if let Some(layer) = layer_holding(app, id) {
+        app.picked_layer = Some(layer);
     }
 }
 
@@ -5508,8 +5550,11 @@ fn select_row(
         } else {
             Vec::new()
         };
+        // A set of what is picked keeps a range of many thousand rows
+        // linear: `picked.contains` for each row was quadratic (#6216).
+        let mut seen: std::collections::HashSet<ShapeId> = picked.iter().copied().collect();
         for r in range.into_iter().filter(free) {
-            if !picked.contains(&r) {
+            if seen.insert(r) {
                 picked.push(r);
             }
         }
@@ -5614,6 +5659,28 @@ pub(crate) mod tests {
         assert_eq!(app.selection, vec![rows[4]]);
     }
 
+    /// #6216: Ctrl+Shift adds a range to what is picked, in the rows'
+    /// order, each object once, also when the range repeats rows or holds
+    /// objects already picked.
+    #[test]
+    fn ctrl_shift_range_adds_each_object_once_in_row_order() {
+        let mut app = App::headless();
+        let ids: Vec<ShapeId> = (0..6)
+            .map(|_| app.new_shape(rect_kind()).expect("shape"))
+            .collect();
+        let mut rows: Vec<ShapeId> = ids.iter().rev().copied().collect();
+        // A row shown twice (an object listed again further down).
+        rows.insert(3, rows[1]);
+        let a = select_row(&mut app, rows[5], &rows, None, false, false);
+        select_row(&mut app, rows[2], &rows, Some(a), true, true);
+        let want = vec![rows[5], rows[2], rows[3], rows[4]];
+        assert_eq!(app.selection, want);
+        let mut once = app.selection.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), app.selection.len());
+    }
+
     /// #4680: the "fx" mark also shows on an object with bitmap effects,
     /// and switches them off (hidden, kept in its list) and back on, with
     /// its live effects.
@@ -5641,6 +5708,30 @@ pub(crate) mod tests {
         set_object_effects_on(&mut app, a, true);
         let s = app.doc().find_shape(a).unwrap();
         assert!(bitmap_effects_of(s)[0].visible, "shown again");
+    }
+
+    /// #6182: an object with effects made into a clip frame keeps them on
+    /// its frame; the clip frame's row shows the "fx" mark for them and
+    /// switches them off and on (the mark was gone).
+    #[test]
+    fn a_clip_frames_row_shows_and_switches_its_frames_effects() {
+        let mut app = App::headless();
+        let frame = app.new_shape(rect_kind()).expect("frame");
+        let inner = app.new_shape(rect_kind()).expect("inner");
+        app.edit_bitmap_effects(frame, "Add Effect", |l| {
+            l.push(crate::fx::new_effect("gaussian_blur"))
+        });
+        app.place_inside(vec![inner], frame);
+        let clip = app.doc().find_shape(frame).expect("clip frame");
+        assert!(matches!(clip.kind, ShapeKind::ClipFrame { .. }), "{:?}", clip.kind);
+        assert_eq!(fx_mark(clip), Some(true), "the mark shows the frame's effect");
+        assert!(effects_tip(clip).contains(&tr("fx.gaussian_blur")));
+        set_object_effects_on(&mut app, frame, false);
+        let clip = app.doc().find_shape(frame).unwrap();
+        assert_eq!(fx_mark(clip), Some(false), "switched off from the row");
+        set_object_effects_on(&mut app, frame, true);
+        let clip = app.doc().find_shape(frame).unwrap();
+        assert_eq!(fx_mark(clip), Some(true), "and back on");
     }
 
     /// #4680: the "fx" mark of an object row switches its effects off and
@@ -7545,6 +7636,80 @@ mod drag_tests {
         assert_eq!(app.selected_guides, vec![1, 4, 0], "a hidden one is not picked");
         select_guide_row(&mut app, 2, false, false);
         assert_eq!(app.selected_guides, vec![2]);
+    }
+
+    /// #6226: Select the Layer's Objects, Cut and Copy on layers picked
+    /// together take only the objects of the layers shown and not locked;
+    /// with none to take, Cut does nothing, the selected guideline included.
+    #[test]
+    fn layer_commands_leave_hidden_and_locked_layers_and_guides_alone() {
+        let mut app = App::headless();
+        let mut layers = Vec::new();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            new_layer(&mut app);
+            let layer = app.picked_layer.expect("new layer");
+            layers.push(layer);
+            shapes.push(app.new_shape(rect_kind()).expect("shape"));
+        }
+        app.run(Command::SetLayerVisible {
+            layer: layers[1],
+            visible: false,
+        });
+        app.run(Command::SetLayerLocked {
+            layer: layers[2],
+            locked: true,
+        });
+        app.selected_layers = layers.clone();
+        assert!(select_layer_objects(&mut app, layers[0]));
+        assert_eq!(app.selection, vec![shapes[0]]);
+
+        // Nothing left to take: no selection, and Cut leaves the guide.
+        app.run(Command::SetLayerLocked {
+            layer: layers[0],
+            locked: true,
+        });
+        app.select(Vec::new());
+        app.add_guide(tracedraw_core::document::Guide::vertical(10.0));
+        select_guide_row(&mut app, 0, false, false);
+        assert_eq!(app.selected_guides, vec![0]);
+        let document = app.doc().clone();
+        app.selected_layers = layers.clone();
+        if select_layer_objects(&mut app, layers[0]) {
+            app.cut();
+        }
+        assert!(app.selection.is_empty());
+        assert_eq!(app.doc(), &document);
+    }
+
+    /// #6233: a Ctrl+click that takes an object out of the selection
+    /// leaves the layer drawn on as it was; a click that selects an object
+    /// makes its layer the one drawn on.
+    #[test]
+    fn ctrl_deselecting_an_object_keeps_the_layer_drawn_on() {
+        let mut app = App::headless();
+        new_layer(&mut app);
+        let layer_a = app.picked_layer.expect("layer a");
+        let a = app.new_shape(rect_kind()).expect("a");
+        new_layer(&mut app);
+        let layer_b = app.picked_layer.expect("layer b");
+        let b = app.new_shape(rect_kind()).expect("b");
+        let rows = vec![b, a];
+        let anchor = select_row(&mut app, a, &rows, None, false, false);
+        pick_clicked_rows_layer(&mut app, a);
+        assert_eq!(app.picked_layer, Some(layer_a));
+        let anchor = select_row(&mut app, b, &rows, Some(anchor), false, true);
+        pick_clicked_rows_layer(&mut app, b);
+        assert_eq!(app.picked_layer, Some(layer_b));
+        let anchor = select_row(&mut app, a, &rows, Some(anchor), false, true);
+        pick_clicked_rows_layer(&mut app, a);
+        assert_eq!(app.selection, vec![b]);
+        assert_eq!(app.picked_layer, Some(layer_b));
+        // The last selected row taken out too: still B's layer.
+        select_row(&mut app, b, &rows, Some(anchor), false, true);
+        pick_clicked_rows_layer(&mut app, b);
+        assert!(app.selection.is_empty());
+        assert_eq!(app.picked_layer, Some(layer_b));
     }
 
     fn rect_kind() -> ShapeKind {

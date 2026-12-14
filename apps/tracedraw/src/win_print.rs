@@ -12,7 +12,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, GetDeviceCaps, ResetDCW, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE,
     DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DM_COLLATE, DM_COPIES, DM_IN_BUFFER, DM_IN_PROMPT,
-    DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERSIZE, HALFTONE, HDC, SRCCOPY,
+    DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HALFTONE, HDC,
+    SRCCOPY,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EndDocPrinter, EndPagePrinter, GetPrinterDriverW,
@@ -180,6 +181,10 @@ pub fn edit_job_settings(printer: &str, owner: isize) -> Result<bool, String> {
     if answer != 1 {
         return Ok(false);
     }
+    // The paper chosen there becomes the dialog's sheet (#5812).
+    if let Some(paper) = out.paper(&p, &name, printer) {
+        crate::printers::set_chosen_paper(paper);
+    }
     if let Ok(mut kept) = JOB_SETTINGS.lock() {
         kept.retain(|(n, _)| n != printer);
         kept.push((printer.to_string(), out));
@@ -222,6 +227,33 @@ impl DevMode {
             return Err(format!("DocumentProperties: error {}", last_error()));
         }
         Ok(DevMode(buf))
+    }
+
+    /// The paper the settings ask for: its own width and length when the
+    /// driver gives them, else the size of the driver's paper they name;
+    /// and the orientation.
+    fn paper(&mut self, p: &Printer, name: &[u16], printer: &str) -> Option<crate::printers::ChosenPaper> {
+        let (fields, id, length, width, orientation) = {
+            let d = self.get();
+            let a = unsafe { d.Anonymous1.Anonymous1 };
+            (d.dmFields, a.dmPaperSize, a.dmPaperLength, a.dmPaperWidth, a.dmOrientation)
+        };
+        let own = (fields & DM_PAPERWIDTH != 0 && fields & DM_PAPERLENGTH != 0 && width > 0 && length > 0)
+            .then(|| (f64::from(width) / 10.0, f64::from(length) / 10.0));
+        let size = own.or_else(|| {
+            (fields & DM_PAPERSIZE != 0)
+                .then(|| papers(name, &port(p)))?
+                .into_iter()
+                .find(|&(i, _, _)| i == id)
+                .map(|(_, w, h)| (w, h))
+        })?;
+        let landscape = (fields & DM_ORIENTATION != 0)
+            .then_some(orientation == DMORIENT_LANDSCAPE as i16);
+        Some(crate::printers::ChosenPaper {
+            printer: printer.to_string(),
+            size: tracedraw_core::geometry::Size::new(size.0, size.1),
+            landscape,
+        })
     }
 
     fn get(&mut self) -> &mut DEVMODEW {

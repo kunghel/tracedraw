@@ -1254,6 +1254,7 @@ mod tests {
     fn app() -> App {
         let mut app = App::headless();
         app.settings.ai = AiPrefs::default();
+        app.settings.ai_enabled = true;
         app.ai.key = "sk-test".into();
         app
     }

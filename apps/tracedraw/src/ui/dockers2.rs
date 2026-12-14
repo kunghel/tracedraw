@@ -4091,7 +4091,7 @@ fn pages(app: &mut App, ui: &mut Ui) {
             .rich_tip(crate::ui::tips::keyed("menu.view.page_sorter"))
             .clicked()
         {
-            app.page_sorter = !app.page_sorter;
+            app.set_page_sorter(!app.page_sorter);
         }
     });
     // The master pages and what they are applied to (#4733).

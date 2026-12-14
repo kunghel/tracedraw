@@ -186,6 +186,140 @@ pub fn preview_document(bytes: &[u8]) -> Option<Document> {
     read_drawing(bytes)
 }
 
+/// What the Preview Pane's worker has to tell ([`PreviewWork::take`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewNews {
+    /// The drawing is read: the sizes (mm) of its pages.
+    Read(Vec<(f64, f64)>),
+    /// The file is not a drawing that can be read.
+    Unreadable,
+    /// A page asked with [`PreviewWork::draw`] is drawn (`None` when it
+    /// could not be), with the layout it was asked for.
+    Page {
+        index: usize,
+        layout: u32,
+        picture: Option<(u32, u32, Vec<u8>)>,
+    },
+}
+
+/// The Preview Pane's reading and drawing, on a thread of its own
+/// (#5735): the file manager waits on the pane's window, so a large
+/// drawing read or drawn on the window's thread held the whole file
+/// manager up each time the file was saved again. The window asks and
+/// goes on; what is made is collected with [`PreviewWork::take`] when
+/// the worker tells. Dropping this ends the worker after the page it is
+/// drawing.
+pub struct PreviewWork {
+    jobs: std::sync::mpsc::Sender<(usize, u32, u32)>,
+    news: std::sync::Arc<std::sync::Mutex<Vec<PreviewNews>>>,
+    /// The layout pages are wanted for; 0 once nobody wants any.
+    layout: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    read: std::sync::mpsc::Receiver<bool>,
+}
+
+impl PreviewWork {
+    /// Start reading the drawing in `bytes`. `tell` is called on the
+    /// worker's thread each time there is news; `keep` is dropped when
+    /// the worker ends. `None` when no thread could be made.
+    pub fn start<K: Send + 'static>(
+        bytes: Vec<u8>,
+        keep: K,
+        tell: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
+        Self::start_with(bytes, keep, tell, preview_document)
+    }
+
+    fn start_with<K: Send + 'static>(
+        bytes: Vec<u8>,
+        keep: K,
+        tell: impl Fn() + Send + 'static,
+        read: impl FnOnce(&[u8]) -> Option<Document> + Send + 'static,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let (jobs, asked) = std::sync::mpsc::channel::<(usize, u32, u32)>();
+        let (first, read_done) = std::sync::mpsc::channel();
+        let news = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let layout = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let (out, wanted) = (news.clone(), layout.clone());
+        std::thread::Builder::new()
+            .name("preview".into())
+            .spawn(move || {
+                let _keep = keep;
+                let say = |n: PreviewNews| {
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                    if wanted.load(Ordering::SeqCst) != 0 {
+                        tell();
+                    }
+                };
+                let doc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&bytes)))
+                    .ok()
+                    .flatten();
+                // The file's bytes are not needed once the drawing is read.
+                drop(bytes);
+                let _ = first.send(doc.is_some());
+                let Some(doc) = doc else {
+                    say(PreviewNews::Unreadable);
+                    return;
+                };
+                say(PreviewNews::Read(page_sizes(&doc)));
+                for (index, width, layout) in asked {
+                    // Asked for a width the pane no longer has, or by a
+                    // pane that is gone: not drawn.
+                    if wanted.load(Ordering::SeqCst) != layout {
+                        continue;
+                    }
+                    let picture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        page_bgra(&doc, index, width)
+                    }))
+                    .ok()
+                    .flatten();
+                    say(PreviewNews::Page {
+                        index,
+                        layout,
+                        picture,
+                    });
+                }
+            })
+            .ok()?;
+        Some(PreviewWork {
+            jobs,
+            news,
+            layout,
+            read: read_done,
+        })
+    }
+
+    /// Whether the drawing could be read, when that is known within
+    /// `wait`; `None` while it is still being read.
+    pub fn read_within(&self, wait: std::time::Duration) -> Option<bool> {
+        self.read.recv_timeout(wait).ok()
+    }
+
+    /// Pages are wanted for layout `layout` (not 0) from now: those asked
+    /// for another and not yet begun are not drawn.
+    pub fn lay_out(&self, layout: u32) {
+        self.layout
+            .store(layout.max(1), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Ask for page `index`, `width` pixels across, for layout `layout`.
+    /// Comes back at once; the picture is told of later.
+    pub fn draw(&self, index: usize, width: u32, layout: u32) {
+        let _ = self.jobs.send((index, width, layout));
+    }
+
+    /// What was made since the last call, oldest first.
+    pub fn take(&self) -> Vec<PreviewNews> {
+        std::mem::take(&mut *self.news.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for PreviewWork {
+    fn drop(&mut self) {
+        self.layout.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The first page of the drawing in `bytes` (a `.tdraw` file), with what
 /// lies beside it on the desktop (#2357), drawn with its long side `size` pixels on white paper: width, height and RGBA
 /// pixels (straight, not premultiplied). `None` when the file cannot be
@@ -360,10 +494,10 @@ mod com {
     /// Counted as a live object while a thumbnail is still being drawn
     /// after its answer was given, so the library is not unloaded under
     /// the thread.
-    struct Busy;
+    pub(crate) struct Busy;
 
     impl Busy {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             LIVE.fetch_add(1, Ordering::SeqCst);
             Busy
         }
@@ -891,6 +1025,100 @@ mod tests {
         assert_eq!(&px[..4], &[255, 255, 255, 255]);
         assert!(page_bgra(&doc, doc.pages.len(), 300).is_none());
         assert!(preview_document(b"not a drawing").is_none());
+    }
+
+    /// #5735: the Preview Pane's drawing is read and drawn off the
+    /// thread that asks, which is never held up: a slow file is not
+    /// waited for, pages come later with the layout they were asked for,
+    /// those of a layout the pane left are not drawn, and the worker ends
+    /// with the pane.
+    #[test]
+    fn the_preview_pane_reads_and_draws_off_the_thread_that_asks() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let long = Duration::from_secs(120);
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sample.tdraw"))
+            .expect("sample");
+        let want = page_sizes(&preview_document(&bytes).expect("read"));
+
+        // A drawing that takes long to read: started and asked about in
+        // no time, and told of once it is read.
+        let (tx, told) = channel();
+        let kept = std::sync::Arc::new(());
+        let start = Instant::now();
+        let work = PreviewWork::start_with(
+            bytes.clone(),
+            kept.clone(),
+            move || {
+                let _ = tx.send(());
+            },
+            |b| {
+                std::thread::sleep(Duration::from_millis(1500));
+                preview_document(b)
+            },
+        )
+        .expect("a worker");
+        assert_eq!(work.read_within(Duration::from_millis(50)), None);
+        work.draw(0, 300, 1);
+        assert!(work.take().is_empty());
+        assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+        told.recv_timeout(long).expect("told of the reading");
+        assert_eq!(work.read_within(long), Some(true));
+        assert_eq!(work.take(), vec![PreviewNews::Read(want.clone())]);
+        told.recv_timeout(long).expect("told of the page");
+        match work.take().as_slice() {
+            [PreviewNews::Page {
+                index: 0,
+                layout: 1,
+                picture: Some((w, h, px)),
+            }] => {
+                assert_eq!(*w, 300);
+                assert_eq!(px.len(), (w * h * 4) as usize);
+                assert_eq!(&px[..4], &[255, 255, 255, 255]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A page of a layout the pane has left is not drawn; one of the
+        // layout it has now is, and a page that is not there gives none.
+        work.lay_out(2);
+        work.draw(0, 300, 1);
+        work.draw(0, 200, 2);
+        work.draw(want.len(), 200, 2);
+        told.recv_timeout(long).expect("told");
+        told.recv_timeout(long).expect("told");
+        let news = work.take();
+        assert_eq!(news.len(), 2, "{news:?}");
+        assert!(matches!(
+            &news[0],
+            PreviewNews::Page { index: 0, layout: 2, picture: Some((200, _, _)) }
+        ));
+        assert_eq!(
+            news[1],
+            PreviewNews::Page {
+                index: want.len(),
+                layout: 2,
+                picture: None
+            }
+        );
+        // The worker ends with the pane, and what it kept goes with it.
+        assert_eq!(std::sync::Arc::strong_count(&kept), 2);
+        drop(work);
+        let end = Instant::now();
+        while std::sync::Arc::strong_count(&kept) > 1 && end.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&kept), 1);
+        assert!(told.try_recv().is_err());
+
+        // Not a drawing: known at once, and told.
+        let (tx, told) = channel();
+        let work = PreviewWork::start(b"not a drawing".to_vec(), (), move || {
+            let _ = tx.send(());
+        })
+        .expect("a worker");
+        assert_eq!(work.read_within(long), Some(false));
+        told.recv_timeout(long).expect("told");
+        assert_eq!(work.take(), vec![PreviewNews::Unreadable]);
     }
 
     /// #4455: the setup and the Store package register the preview handler

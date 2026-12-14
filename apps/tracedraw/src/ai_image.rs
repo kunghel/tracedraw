@@ -2206,6 +2206,7 @@ mod tests {
     #[test]
     fn nothing_is_sent_while_ai_is_off_or_not_set_up() {
         let mut app = App::headless();
+        app.settings.ai_enabled = true;
         app.ai_image.fake = Some(|_| panic!("nothing may be sent"));
         app.ai_image.prompt = "a cat".into();
         // The usual service makes drawings only.

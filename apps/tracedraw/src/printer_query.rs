@@ -36,6 +36,24 @@ pub fn lpstat(program: impl AsRef<OsStr>, limit: usize, timeout: Duration) -> io
     run(&["-l", "-p", "-d"]).or_else(|_| run(&["-p", "-d"]))
 }
 
+/// The printers' names alone, one a line (`lpstat -e`): the one list
+/// that is not put in the system's language. CUPS on macOS answers in
+/// the language of the desktop whatever `LC_ALL` says (#6167).
+pub fn lpstat_names(
+    program: impl AsRef<OsStr>,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    output(
+        Command::new(program.as_ref())
+            .arg("-e")
+            .env("LC_ALL", "C")
+            .env("LANG", "C"),
+        limit,
+        timeout,
+    )
+}
+
 /// Return a complete successful query only. Limits apply while bytes are
 /// read, before parsing, and a failed or timed-out child is killed/reaped.
 fn output(command: &mut Command, limit: usize, timeout: Duration) -> io::Result<Vec<u8>> {

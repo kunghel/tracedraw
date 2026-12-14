@@ -486,7 +486,8 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
         );
         let mods = painter.ctx().input(|i| i.modifiers);
         let arc = match app.tool {
-            Tool::ThreePointCurve => app.constrain_held(&mods),
+            // The constrain key or Ctrl at the third point: a bow (#6242).
+            Tool::ThreePointCurve => app.constrain_held(&mods) || mods.ctrl || mods.command,
             // Ctrl at the third point: the circle on the base (#4086).
             Tool::ThreePointEllipse => mods.ctrl || mods.command,
             _ => false,
@@ -1411,7 +1412,8 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // Not while something is previewed or only part of the drawing
     // shows: the backdrop is the drawing as it stands.
     #[cfg(not(target_arch = "wasm32"))]
-    let backdrop = if preview.is_none()
+    let backdrop = if app.raster.borrow().resident_tiles().is_empty() && preview.is_none()
+        && !app.raster.borrow().waiting_for_cold_tiles()
         && app.render_focus().is_none()
         && app.view_mode != crate::app::ViewMode::Pixels
     {
@@ -1493,10 +1495,26 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         Vec::new()
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let resident_drawn = {
+        let raster = app.raster.borrow();
+        let parts = raster.resident_tiles();
+        let uv = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for &(texture, at, clip) in parts {
+            painter.with_clip_rect(clip).image(texture, at, uv, Color32::WHITE);
+        }
+        !parts.is_empty()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let resident_drawn = false;
+    if resident_drawn {
+        crate::multipage::paint_over_current_page(painter, paper, &over_page);
+        app.paint_edited_text_overlay(painter, rect);
+    }
     // The temporary picture's paper can cover the page border when it
     // is scaled (#5346). Repaint only the exposed spans so artwork that
     // crosses the page edge still covers it during the zoom.
-    if let Some((tex, at)) = main {
+    if let Some((tex, at)) = main.filter(|_| !resident_drawn) {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut cover_border = !app.raster.borrow().picture_at_zoom(view.zoom);
         // The bands of the new picture done so far, sharp over the last
@@ -1525,13 +1543,14 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
                 }
             }
         }
+        let uv = app.raster.borrow().picture_uv(tex);
         if covered.is_empty() {
-            painter.image(tex, at, full, Color32::WHITE);
+            painter.image(tex, at, uv, Color32::WHITE);
         } else {
             for part in outside(at.intersect(rect), covered) {
                 painter
                     .with_clip_rect(part)
-                    .image(tex, at, full, Color32::WHITE);
+                    .image(tex, at, uv, Color32::WHITE);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1543,6 +1562,15 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             paint_zoom_page_border(app, doc, revision, painter, shown, paper);
         }
         app.paint_edited_text_overlay(painter, rect);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if main.is_none() {
+        if let Some((texture, at, _)) =
+            app.raster.borrow().incoming(view, painter.ctx().pixels_per_point())
+        {
+            let uv = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.with_clip_rect(rect).image(texture, at, uv, Color32::WHITE);
+        }
     }
     // A contour or shadow being dragged: the object alone, small, until
     // the page's picture shows the drag's latest state (D#4226).
@@ -4077,6 +4105,12 @@ pub(crate) struct CanvasMarkers {
     clips: Vec<(usize, usize)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a canvas marker index was built on this thread.
+    pub(crate) static MARKER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl App {
     pub(crate) fn for_canvas_marker(&self, text: bool, mut visit: impl FnMut(&tracedraw_core::Shape)) {
         let Ok(page) = self.doc().page(self.page) else {
@@ -4084,8 +4118,17 @@ impl App {
         };
         let key = (self.engine.instance(), self.engine.revision(), self.page);
         let mut index = self.canvas_markers.borrow_mut();
+        // Typing in one text, dragging one curve's node or painting one
+        // object keeps every object in its slot: the index stands (#6076).
+        if let Some((instance, revision, page)) = index.key {
+            if instance == key.0 && page == key.2 && self.engine.slots_unchanged_since(revision) {
+                index.key = Some(key);
+            }
+        }
         if index.key != Some(key) {
             index.key = Some(key);
+            #[cfg(test)]
+            MARKER_BUILDS.with(|n| n.set(n.get() + 1));
             index.text.clear();
             index.clips.clear();
             for (layer, l) in page.layers.iter().enumerate().filter(|(_, l)| l.visible) {

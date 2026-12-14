@@ -14,6 +14,10 @@ mod text_strips;
 pub use text_strips::{set_tiny_text_strips, tiny_text_strips, with_tiny_text_strips_here};
 mod quick_curves;
 pub use quick_curves::{quick_curves, set_quick_curves, with_quick_curves_here};
+#[cfg(not(target_arch = "wasm32"))]
+mod viewport_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+pub use viewport_tiles::render_page_viewport_tiles;
 pub use image_cache::{
     fine_resampling, set_fine_resampling, set_sharpen_reduced, set_smooth_bitmaps, sharpen_reduced,
     smooth_bitmaps,
@@ -147,6 +151,13 @@ pub struct Preview {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PageBounds {
     boxes: std::collections::HashMap<ShapeId, Rect>,
+    /// Local contour paths of the borrowed shapes in these bounds.
+    contours: Option<std::sync::Arc<tracedraw_core::live::ContourCache>>,
+    /// Lazily prepared for text in layers borrowed from the immutable page.
+    text_keys: std::collections::HashMap<
+        usize,
+        std::sync::OnceLock<Option<tracedraw_core::document::text_outline::PreparedKey>>,
+    >,
     /// Where each group (and clip frame) can paint, page mm: the union of
     /// what its objects' outlines reach. Groups holding an object whose
     /// reach is not its box (effects, shadows, bitmap effects, symbols)
@@ -162,6 +173,12 @@ struct PageBounds {
 impl PageBounds {
     fn get(&self, id: &ShapeId) -> Option<&Rect> {
         self.boxes.get(id)
+    }
+
+    fn text_key(&self, shape: &Shape) -> Option<tracedraw_core::document::text_outline::PreparedKey> {
+        use tracedraw_core::document::text_outline::{TextRequest, prepare_key};
+        let slot = self.text_keys.get(&std::ptr::from_ref(shape).addr())?;
+        *slot.get_or_init(|| TextRequest::from_kind(&shape.kind).and_then(|req| prepare_key(&req)))
     }
 }
 
@@ -268,9 +285,11 @@ fn effects_stay_inside(s: &Shape) -> bool {
 fn page_bounds_in(layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol]) -> PageBounds {
     let mut map = PageBounds::default();
     for layer in layers {
+        // Owned layers with resolved fields are rebuilt for the next view.
+        let borrowed = layer.visible && matches!(layer, std::borrow::Cow::Borrowed(_));
         let mut top = Vec::with_capacity(layer.shapes.len());
         for s in &layer.shapes {
-            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, borrowed) {
                 Reach::Inside(r) => Some(r),
                 // Hidden: [`Renderer::out_of_sight`] says so at once.
                 Reach::Nothing | Reach::Anywhere => None,
@@ -298,10 +317,11 @@ fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Re
     // holds them without being laid out: preparing a page laid out every
     // frame on it, off the view or not (#4952). Those drawn are laid
     // out when they are drawn.
-    let own = match (s.picture(), s.text_frame_envelope()) {
-        (_, Some(e)) => s.transform.transform_rect_bbox(e),
-        (Some(p), None) => s.bounds().union(p.bounds()),
-        (None, None) => s.bounds(),
+    let own = if let Some(envelope) = s.text_frame_envelope() {
+        s.transform.transform_rect_bbox(envelope)
+    } else {
+        let own = map.text_key(s).map_or_else(|| s.bounds(), |key| s.bounds_with_text_key(key));
+        s.picture().map_or(own, |picture| own.union(picture.bounds()))
     };
     let b = if parent == Affine::IDENTITY {
         own
@@ -315,22 +335,37 @@ fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Re
 /// Where `s` (inside `parent`) can paint, recording the boxes and reaches
 /// the renderer needs in `map`: the walk of [`page_bounds_in`].
 #[cfg(not(target_arch = "wasm32"))]
-fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol]) -> Reach {
+fn bounds_walk(
+    s: &Shape,
+    parent: Affine,
+    map: &mut PageBounds,
+    symbols: &[tracedraw_core::Symbol],
+    borrowed: bool,
+) -> Reach {
+    let borrowed = borrowed && s.visible;
+    if borrowed {
+        tracedraw_core::live::ContourCache::register(&mut map.contours, s);
+    }
+    // Only retain lookup keys. The text engine still budgets the outlines.
+    const TEXT_KEYS_KEPT: usize = 128 * 1024;
+    if borrowed && matches!(s.kind, ShapeKind::Text { .. }) && map.text_keys.len() < TEXT_KEYS_KEPT {
+        map.text_keys.entry(std::ptr::from_ref(s).addr()).or_default();
+    }
     let b = cache_shape_box(s, parent, map);
     let t = parent * s.transform;
     let inner = match &s.kind {
         ShapeKind::Group { children } => {
             let mut r = Reach::Nothing;
             for c in children {
-                r = r.union(bounds_walk(c, t, map, symbols));
+                r = r.union(bounds_walk(c, t, map, symbols, borrowed));
             }
             Some(r)
         }
         ShapeKind::ClipFrame { frame, contents } => {
             // Nothing shows past the frame.
-            let r = bounds_walk(frame, t, map, symbols);
+            let r = bounds_walk(frame, t, map, symbols, borrowed);
             for c in contents {
-                bounds_walk(c, t, map, symbols);
+                bounds_walk(c, t, map, symbols, borrowed);
             }
             Some(r)
         }
@@ -732,22 +767,40 @@ pub fn render_page_progressive(
 /// shadow, a fill drawn on a coarser grid, a table of contents.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Option<Rect> {
+    redraw_regions(before, after, page)?
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| a.union(b))
+}
+
+/// The paint reach of the changed objects in the two drawings, separately.
+/// Either side can be empty if those objects did not paint in that drawing.
+/// The same safety checks as [`redraw_region`] apply.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn redraw_regions(before: &Document, after: &Document, page: PageId) -> Option<[Option<Rect>; 2]> {
     let changed = after.drawn_changes_on_page(before, page)?;
     if !page_redraws_in_parts(before, page) || !page_redraws_in_parts(after, page) {
         return None;
     }
     let mut map = PageBounds::default();
-    let mut region: Option<Rect> = None;
+    let mut regions: [Option<Rect>; 2] = [None, None];
     for (was, now) in changed {
-        for (s, symbols) in [(was, &before.symbols), (now, &after.symbols)] {
-            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+        for (region, (s, symbols)) in regions
+            .iter_mut()
+            .zip([(was, &before.symbols), (now, &after.symbols)])
+        {
+            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, false) {
                 Reach::Nothing => {}
-                Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
+                Reach::Inside(r) => *region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
             }
         }
     }
-    region.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
+    if regions.iter().any(Option::is_some) && regions.iter().flatten().all(|r| r.is_finite()) {
+        Some(regions)
+    } else {
+        None
+    }
 }
 
 /// Whether a part of `page` drawn alone, all objects in it in paint
@@ -779,7 +832,7 @@ pub fn moved_reach(doc: &Document, ids: &[ShapeId], from: Affine, to: Affine) ->
         let shape = doc.find_shape(*id)?;
         let parent = doc.parent_transform(*id)?;
         for t in [from, to] {
-            match bounds_walk(shape, t * parent, &mut map, &doc.symbols) {
+            match bounds_walk(shape, t * parent, &mut map, &doc.symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
@@ -838,7 +891,7 @@ pub fn moves_as_a_layer(doc: &Document, page: PageId, ids: &[ShapeId], visible: 
             if !seen {
                 continue;
             }
-            match bounds_walk(s, Affine::IDENTITY, &mut map, &doc.symbols) {
+            match bounds_walk(s, Affine::IDENTITY, &mut map, &doc.symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) if r.x1 < visible.x0 || r.x0 > visible.x1 || r.y1 < visible.y0 || r.y0 > visible.y1 => {}
                 _ => return false,
@@ -909,12 +962,19 @@ pub struct ProgressivePage {
     page: PageId,
     reach: std::sync::OnceLock<(bool, f64)>,
     bounds: std::sync::OnceLock<PageBounds>,
+    tiles: viewport_tiles::TileCache,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProgressivePage {
     pub fn new(document: std::sync::Arc<Document>, page: PageId) -> Self {
-        Self { document, page, reach: Default::default(), bounds: Default::default() }
+        Self {
+            document,
+            page,
+            reach: Default::default(),
+            bounds: Default::default(),
+            tiles: Default::default(),
+        }
     }
 
     pub fn matches(&self, document: &Document, page: PageId) -> bool {
@@ -948,6 +1008,71 @@ fn prepared_zoom_matches_uncached_zoom_and_rejects_other_snapshots() {
         let cached = render_page_progressive_prepared(&doc, page, &opts, &cancel, 100, &|_, _| {}, Some(&prepared)).expect("cached");
         let fresh = render_page_progressive(&doc, page, &opts, &cancel, 100, &|_, _| {}).expect("fresh");
         assert_eq!(cached.data(), fresh.data());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn prepared_contour_paths_match_fresh_bands_with_shadow() {
+    let mut doc = Document::new("contours", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let page = doc.pages[0].id;
+    let layer = doc.pages[0].layers[0].id;
+    let mut shape = Shape::new(
+        ShapeId(100),
+        ShapeKind::Rect {
+            rect: Rect::new(15.0, 20.0, 75.0, 80.0),
+            radius: 5.0,
+            corners: None,
+        },
+    );
+    shape.fill = Fill::Solid(Color::BLACK);
+    shape.shadow = Some(tracedraw_core::Shadow {
+        offset: tracedraw_core::geometry::Vec2::new(3.0, -4.0),
+        opacity: 0.8,
+        blur: 2.0,
+        ..Default::default()
+    });
+    shape.effects.push(tracedraw_core::live::Effect::Contour {
+        steps: 2,
+        offset: 0.6,
+        outside: true,
+        to_center: false,
+        both: true,
+        fill_to: Color::WHITE,
+        outline_to: None,
+        fill_end_to: None,
+        color_blend: 0,
+        corners: None,
+        accel_objects: 0.0,
+        accel_colors: 0.0,
+    });
+    doc.layer_mut(layer).unwrap().shapes.push(shape);
+    let layers = doc.layers_drawn_for_page(page).unwrap();
+    let cached = page_bounds_in(&layers, &doc.symbols);
+    assert!(cached.contours.is_some());
+    let mut uncached = page_bounds_in(&layers, &doc.symbols);
+    uncached.contours = None;
+    for (zoom, band_top) in [(4.0, 80.0), (4.0, 138.0), (6.0, 132.0), (6.0, 232.0)] {
+        let opts = RenderOptions {
+            width: 480,
+            height: 192,
+            view: ViewTransform {
+                zoom,
+                origin_x: 0.0,
+                origin_y: zoom * 100.0 - band_top,
+                stretch_y: 1.0,
+            },
+            complex_effects: true,
+            paper: false,
+            ..Default::default()
+        };
+        let paint = |bounds: &PageBounds| {
+            render_page_whole_layers(&doc, page, &opts, None, Some(bounds), Some(&layers))
+                .expect("band rendered")
+        };
+        let fresh = paint(&uncached);
+        assert!(fresh.data().chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert_eq!(paint(&cached).data(), fresh.data());
     }
 }
 
@@ -1391,6 +1516,19 @@ fn bitmap_level(m: Affine) -> u32 {
     ((1.0 / scale).log2().floor().max(0.0) as u32).min(image_cache::MAX_LEVEL)
 }
 
+fn bitmap_misses_target(full: Affine, source: (f64, f64), target: (u32, u32)) -> bool {
+    let [sx, shear_y, shear_x, sy, _, _] = full.as_coeffs();
+    if shear_y != 0.0 || shear_x != 0.0 || sx == 0.0 || sy == 0.0 {
+        return false;
+    }
+    let ink = full.transform_rect_bbox(Rect::new(0.0, 0.0, source.0, source.1));
+    // Leave room for device-pixel snapping and the missing-image outline.
+    let ink = ink.inflate(2.0, 2.0);
+    ink.is_finite()
+        && (ink.x1 < 0.0 || ink.y1 < 0.0 || ink.x0 > f64::from(target.0)
+            || ink.y0 > f64::from(target.1))
+}
+
 /// A picture's pixels-to-screen map `m` (a `w` x `h` picture) made to
 /// cover whole screen pixels when it is upright (not turned or
 /// slanted): its edges rounded to the nearest pixel boundary, so two
@@ -1808,6 +1946,12 @@ fn render_page_in_bands(
     if cores < 2 || (w as u64) * (h as u64) < 250_000 || h < BAND_ALIGN * 4 {
         return None;
     }
+    // Focus at 0 % visibility (the text being typed in) draws the objects
+    // in focus alone: the page's layers, their reach and boxes would be
+    // worked out for nothing (#6078).
+    if rest_hidden(opts) {
+        return None;
+    }
     // The page's layers resolved once for the reach, the boxes and every
     // band: resolving them looks through all their objects for fields to
     // fill in (#4594).
@@ -1970,6 +2114,10 @@ fn render_page_whole_layers(
     bounds: Option<&PageBounds>,
     layers: Option<&[PaintLayer<'_>]>,
 ) -> Option<Pixmap> {
+    // The shape and the bounds and silhouette of its shadow use the same paths.
+    let _contours = bounds
+        .and_then(|bounds| bounds.contours.as_ref())
+        .map(|cache| cache.enter());
     let mut pixmap = render_memory::pixmap(opts.width.max(1), opts.height.max(1))?;
     let page = doc.page(page).ok()?;
     let screen = opts.view.affine();
@@ -1993,6 +2141,8 @@ fn render_page_whole_layers(
     let resolved;
     let layers = match layers {
         Some(l) => l,
+        // Nothing of the layers is drawn: not resolved either (#6078).
+        None if rest_hidden => &[],
         None => {
             #[cfg(test)]
             PAINT_RESOLVES.with(|n| n.set(n.get() + 1));
@@ -2000,11 +2150,22 @@ fn render_page_whole_layers(
             &resolved[..]
         }
     };
+    // A plain picture on top that covers the whole target opaquely: what
+    // lies beneath it cannot show, so drawing starts with it (#4446).
+    // Looked for before the paper is laid: on the paper every pixel is
+    // opaque, so a see-through picture zoomed in until it filled the
+    // window hid the objects beneath it, its clear parts showing white
+    // (#6258).
+    let cut = if rest_hidden {
+        None
+    } else {
+        covering_picture(&mut r, layers, opts)
+    };
     // White paper under the objects, for merge modes to mix with (#4787).
     // It stays a pixel inside the page's edge: the window draws its own
     // paper and the page border just outside it, and paper that reached
     // a pixel past the edge covered the border's left side (#5061).
-    if opts.paper && !rest_hidden {
+    if opts.paper && !rest_hidden && cut.is_none() {
         let at = paper_pixels(screen.transform_rect_bbox(page.rect()));
         if let Some(rect) = tiny_skia::Rect::from_ltrb(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32) {
             let mut paint = tiny_skia::Paint::default();
@@ -2013,13 +2174,6 @@ fn render_page_whole_layers(
             r.pixmap.fill_rect(rect, &paint, Transform::identity(), None);
         }
     }
-    // A plain picture on top that covers the whole target opaquely: what
-    // lies beneath it cannot show, so drawing starts with it (#4446).
-    let cut = if rest_hidden {
-        None
-    } else {
-        covering_picture(&mut r, layers, opts)
-    };
     // A frame of a live drag: what lies beneath the first moved object,
     // kept by an earlier frame of the same drag, and drawing starts at
     // that object (#4482, #4518); or, first, kept as this frame reaches
@@ -2100,7 +2254,7 @@ fn render_page_whole_layers(
                     if b.x1 < visible.x0 || b.x0 > visible.x1 || b.y1 < visible.y0 || b.y0 > visible.y1 {
                         continue;
                     }
-                } else if r.flat_polygon_misses_band(shape) {
+                } else if r.flat_vector_shadow_misses_band(shape) {
                     continue;
                 }
             }
@@ -2495,19 +2649,31 @@ impl Renderer<'_> {
             .then_some(r)
     }
 
-    /// Test a cached plain polygon with a flat shadow against the band target.
+    /// Test a cached simple vector with a flat shadow against the band target.
     /// Both the caster and the cast must miss it. The shadow's pixel halo
     /// depends on the view, so it cannot be stored in the page's bounds cache.
-    fn flat_polygon_misses_band(&self, shape: &Shape) -> bool {
+    fn flat_vector_shadow_misses_band(&self, shape: &Shape) -> bool {
+        use tracedraw_core::live::Effect;
+
+        let extra = match shape.effects.as_slice() {
+            [] | [Effect::Grain { .. }] => 0,
+            [Effect::GaussianBlur { radius, pins }] if radius.is_finite() && pins.is_empty() => {
+                3 * (radius * self.zoom).round().clamp(0.0, 64.0) as u32 + 1
+            }
+            _ => return false,
+        };
         let Some(shadow) = shape.shadow.as_ref() else {
             return false;
         };
         if self.flags.wireframe
             || !self.zoom.is_finite()
             || self.zoom <= 0.0
-            || !matches!(shape.kind, ShapeKind::Polygon { complex: None, .. })
+            || !matches!(shape.kind, ShapeKind::Polygon { complex: None, .. }
+                | ShapeKind::Rect { .. } | ShapeKind::Ellipse { arc: None, .. })
             || !matches!(shape.fill, Fill::Solid(_) | Fill::None)
-            || !shape.effects.is_empty()
+            || shape.spline.is_some()
+            || shape.common_shape.is_some()
+            || shape.opacity_mask.is_some()
             || !shape.extra_fills.is_empty()
             || !shape.extra_strokes.is_empty()
             || shape.raster_fx.is_some()
@@ -2529,7 +2695,7 @@ impl Renderer<'_> {
         let stroke_pad = shape.stroke.as_ref().map_or(0.0, |stroke| {
             (outline * self.zoom).max(stroke.miter_ratio().max(2.0))
         });
-        let pad = stroke_pad + 2.0;
+        let pad = stroke_pad + 2.0 + f64::from(extra);
         let body = self.screen.transform_rect_bbox(base).inflate(pad, pad);
         let (w, h) = (self.pixmap.width(), self.pixmap.height());
         if !body.is_finite()
@@ -2543,7 +2709,14 @@ impl Renderer<'_> {
         // On a flat shadow the silhouette transform only uses the offset.
         shadow.opacity <= 0.0
             || Self::reach_of(shape, Affine::IDENTITY, base).is_some_and(|extent| {
-                shadow_pixels_over(shadow, base, extent, self.screen, self.zoom, w, h).is_none()
+                // The object-layer blur can carry the already blurred cast
+                // into the target. Test the original cast on a larger target.
+                let grow = f64::from(extra);
+                let screen = Affine::translate((grow, grow)) * self.screen;
+                shadow_pixels_over(
+                    shadow, base, extent, screen, self.zoom,
+                    w.saturating_add(2 * extra), h.saturating_add(2 * extra),
+                ).is_none()
             })
     }
 
@@ -2750,6 +2923,51 @@ impl Renderer<'_> {
         true
     }
 
+    /// Feed the cached glyph points straight to the rasterizer. Keep the
+    /// layout, page and screen transforms separate for exact rounding.
+    fn draw_cached_solid_text(&mut self, shape: &Shape, transform: Affine) -> bool {
+        use tracedraw_core::document::text_outline::{shared_outline, TextRequest};
+        let (ShapeKind::Text { spans, origin, frame, align, para, on_path }, Fill::Solid(color)) = (&shape.kind, &shape.fill) else {
+            return false;
+        };
+        if self.flags.wireframe || shape.stroke.is_some() || shape.shadow.is_some()
+            || shape.opacity != 1.0
+        {
+            return false;
+        }
+        let request = TextRequest {
+            spans, frame: *frame, align: *align, para, on_path: on_path.as_ref(),
+        };
+        let Some(outline) = shared_outline(&request) else { return false; };
+        if outline.elements().is_empty() {
+            return true;
+        }
+        let shift = if request.on_path.is_some() {
+            Affine::translate(origin.to_vec2())
+        } else {
+            tracedraw_core::document::text_layout_shift(
+                *origin, request.frame, false, request.para.columns_from_right(),
+            )
+        };
+        #[cfg(test)]
+        PATHS_DRAWN.with(|n| n.set(n.get() + 1));
+        let screen = self.screen;
+        if let Some(sk) = to_sk_path_mapped(
+            outline.as_ref(), |p| screen * (transform * (shift * p)),
+            || screen * (transform * (shift * outline.as_ref())),
+        ) {
+            let mut paint = Paint::default();
+            paint.anti_alias = self.flags.anti_alias;
+            paint.blend_mode = self.blend_for(shape.overprint_fill);
+            paint.set_color(sk_color(*color));
+            self.pixmap.fill_path(
+                &sk, &paint, shape_fill_rule(shape, self.flags.text_outline),
+                Transform::identity(), None,
+            );
+        }
+        true
+    }
+
     fn draw_shape(&mut self, shape: &Shape, parent: Affine) {
         if self
             .cancel
@@ -2885,7 +3103,24 @@ impl Renderer<'_> {
                 // leaves out is drawn as it is (live test of 0.41: the
                 // target was ignored).
                 // An outline set behind the fill is drawn first.
-                for (part, faded) in tracedraw_core::live::transparency_parts(&main, target) {
+                // The object's blur, grain or feather stay on it: they
+                // were dropped with the other effects, so a blurred object
+                // given a merge mode came out sharp (#6144).
+                let soft: Vec<_> = shape
+                    .effects
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            tracedraw_core::live::Effect::GaussianBlur { .. }
+                                | tracedraw_core::live::Effect::Grain { .. }
+                                | tracedraw_core::live::Effect::Feather { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                for (mut part, faded) in tracedraw_core::live::transparency_parts(&main, target) {
+                    part.effects.clone_from(&soft);
                     if faded {
                         self.draw_with_mask(&part, parent, &mask, merge);
                     } else {
@@ -3215,7 +3450,10 @@ impl Renderer<'_> {
                 return;
             }
         }
-        let local = render_local_outline(shape);
+        if self.draw_cached_solid_text(shape, transform) {
+            return;
+        }
+        let local = render_local_outline(shape, self.bounds);
         if local.elements().is_empty() {
             return;
         }
@@ -3317,6 +3555,12 @@ impl Renderer<'_> {
                         rect.x0,
                         rect.y1,
                     ]);
+                if shape.stroke.is_none()
+                    && shape.extra_strokes.is_empty()
+                    && bitmap_misses_target(full, (w0, h0), (self.pixmap.width(), self.pixmap.height()))
+                {
+                    return;
+                }
                 // Drawn much smaller than its pixels: from a reduced level
                 // of the picture near the size drawn (#853).
                 let level = bitmap_level(full);
@@ -3749,14 +3993,7 @@ impl Renderer<'_> {
                 opacity,
                 ..Default::default()
             };
-            self.pixmap.draw_pixmap(
-                x as i32,
-                y as i32,
-                layer.as_ref(),
-                &paint,
-                Transform::identity(),
-                None,
-            );
+            draw_sparse_layer(self.pixmap, (x as i32, y as i32), &layer, &paint);
         }
     }
 
@@ -3791,10 +4028,19 @@ impl Renderer<'_> {
         let t = Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32);
         let mut paint = Paint::default();
         paint.anti_alias = self.flags.anti_alias;
+        // Enlarged, it keeps square pixels as in the normal view: with
+        // Smooth enlarged pictures off, and a black and white picture
+        // always (#6289, #4989, #2922).
+        let enlarged = m[0].hypot(m[1]).min(m[2].hypot(m[3])) > 1.0;
+        let quality = if level == 0 && enlarged && (png_is_black_white(png) || !self.flags.smooth_bitmaps) {
+            tiny_skia::FilterQuality::Nearest
+        } else {
+            tiny_skia::FilterQuality::Bilinear
+        };
         paint.shader = tiny_skia::Pattern::new(
             pale.as_ref(),
             SpreadMode::Pad,
-            tiny_skia::FilterQuality::Bilinear,
+            quality,
             1.0,
             t,
         );
@@ -5393,37 +5639,35 @@ impl Renderer<'_> {
     /// fixed to the page (the same wherever the view is drawn in bands).
     fn dither_area(&mut self, sk: &SkPath, rule: FillRule) {
         let (w, h) = (self.pixmap.width(), self.pixmap.height());
-        let Some(mut mask) = tiny_skia::Mask::new(w, h) else {
+        let b = sk.bounds();
+        // Translating a curve to the mask's corner can change its edge coverage.
+        // Keep the mask at the original origin and trim only its right and bottom.
+        // Match tiny-skia's original clip for crossing paths and tiled targets.
+        const TILE_SIDE: u32 = 8191;
+        const PAD: u32 = 2;
+        let ([left, top], [mw, mh]) = if w <= TILE_SIDE && h <= TILE_SIDE
+            && b.left() >= 0.0 && b.top() >= 0.0
+            && b.right() <= w as f32 && b.bottom() <= h as f32
+        {
+            (
+                [
+                    (b.left().floor() as u32).saturating_sub(PAD),
+                    (b.top().floor() as u32).saturating_sub(PAD),
+                ],
+                [
+                    (b.right().ceil() as u32 + PAD).min(w),
+                    (b.bottom().ceil() as u32 + PAD).min(h),
+                ],
+            )
+        } else {
+            ([0, 0], [w, h])
+        };
+        let Some(mut mask) = tiny_skia::Mask::new(mw, mh) else {
             return;
         };
+        note_scratch(mw, mh);
         mask.fill_path(sk, rule, self.flags.anti_alias, Transform::identity());
-        let (ox, oy) = self.origin;
-        let m = mask.data();
-        let data = self.pixmap.data_mut();
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let i = y * w as usize + x;
-                let cover = m[i];
-                if cover == 0 {
-                    continue;
-                }
-                let d = &mut data[i * 4..i * 4 + 4];
-                let a = i32::from(d[3]);
-                if a == 0 {
-                    continue;
-                }
-                // A hash of the page pixel: an even noise from -2 to 2.
-                let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
-                let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
-                z ^= z >> 13;
-                z = z.wrapping_mul(0x9E37_79B1);
-                z ^= z >> 16;
-                let n = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
-                for c in d.iter_mut().take(3) {
-                    *c = (i32::from(*c) + n).clamp(0, a) as u8;
-                }
-            }
-        }
+        apply_gradient_dither(self.pixmap, &mask, self.origin, [left, top]);
     }
 
     /// Fill a screen-space path with any fill type.
@@ -6339,40 +6583,41 @@ impl Renderer<'_> {
                     "patb|{:x}|{placement:?}|{tile:?}|{tw}x{th}",
                     image_cache::fingerprint(png)
                 );
-                if let Some(pm) = procedural_cache_get(&key) {
-                    return Some((pm, px_to_unit(tw, th)));
-                }
-                let mut pm = Pixmap::new(tw, th)?;
-                let unit_to_px = px_to_unit(tw, th).inverse();
-                let paint = tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let picture = Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih));
-                for copy in placement.tile_copies(tile) {
-                    let t = unit_to_px * cell_inv * copy * content;
-                    if !copy_shows(t, picture, tw, th) {
-                        continue;
+                // The bands of one render ask for the same cell at once:
+                // the first works it out, the others wait and take it
+                // (#6212).
+                let pm = procedural_cached(&key, || {
+                    let mut pm = Pixmap::new(tw, th)?;
+                    let unit_to_px = px_to_unit(tw, th).inverse();
+                    let paint = tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    };
+                    let picture = Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih));
+                    for copy in placement.tile_copies(tile) {
+                        let t = unit_to_px * cell_inv * copy * content;
+                        if !copy_shows(t, picture, tw, th) {
+                            continue;
+                        }
+                        let c = t.as_coeffs();
+                        pm.draw_pixmap(
+                            0,
+                            0,
+                            img.as_ref().as_ref(),
+                            &paint,
+                            Transform::from_row(
+                                c[0] as f32,
+                                c[1] as f32,
+                                c[2] as f32,
+                                c[3] as f32,
+                                c[4] as f32,
+                                c[5] as f32,
+                            ),
+                            None,
+                        );
                     }
-                    let c = t.as_coeffs();
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        img.as_ref().as_ref(),
-                        &paint,
-                        Transform::from_row(
-                            c[0] as f32,
-                            c[1] as f32,
-                            c[2] as f32,
-                            c[3] as f32,
-                            c[4] as f32,
-                            c[5] as f32,
-                        ),
-                        None,
-                    );
-                }
-                let pm = Arc::new(pm);
-                procedural_cache_put(key, pm.clone());
+                    Some(pm)
+                })?;
                 Some((pm, px_to_unit(tw, th)))
             }
             tracedraw_core::Pattern::Vector {
@@ -6995,6 +7240,40 @@ fn shadow_pixels_over(
     ))
 }
 
+fn apply_gradient_dither(
+    pixmap: &mut Pixmap,
+    mask: &tiny_skia::Mask,
+    (ox, oy): (i32, i32),
+    [left, top]: [u32; 2],
+) {
+    let stride = pixmap.width() as usize * 4;
+    let coverage = mask.data().chunks_exact(mask.width() as usize);
+    let pixels = pixmap.data_mut().chunks_exact_mut(stride);
+    for (y, (coverage, row)) in coverage.zip(pixels).enumerate().skip(top as usize) {
+        let pixels = row.chunks_exact_mut(4);
+        for (x, (&cover, pixel)) in coverage.iter().zip(pixels).enumerate().skip(left as usize) {
+            if cover == 0 {
+                continue;
+            }
+            let [r, g, b, alpha] = pixel else { continue; };
+            let a = i32::from(*alpha);
+            if a == 0 {
+                continue;
+            }
+            // The hash must use the original target pixel even on a smaller mask.
+            let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
+            let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
+            z ^= z >> 13;
+            z = z.wrapping_mul(0x9E37_79B1);
+            z ^= z >> 16;
+            let n = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
+            for channel in [r, g, b] {
+                *channel = (i32::from(*channel) + n).clamp(0, a) as u8;
+            }
+        }
+    }
+}
+
 /// Fill in white what `shape` covers, its parent's space taken to the
 /// layer by `to_screen`, inside `clip` when given: the objects of a group
 /// each, a clip frame's filled frame and its contents only where its
@@ -7545,6 +7824,74 @@ pub fn merge_blend(merge: tracedraw_core::live::MergeMode) -> tiny_skia::BlendMo
         M::ColorDodge => B::ColorDodge,
         M::ColorBurn => B::ColorBurn,
         M::Exclusion => B::Exclusion,
+    }
+}
+
+/// Rows of a sparse layer [`draw_sparse_layer`] draws together.
+const SPARSE_BAND: usize = 16;
+
+/// Draw the premultiplied `layer` over `target` at the whole-pixel
+/// offset `at` with `paint`, as `draw_pixmap` does, laying over only the
+/// parts of it that hold any ink (#5772). A layer of an object at its
+/// opacity is mostly clear (thin outlines, curves far apart); a clear
+/// pixel leaves the target as it is, so drawing each band of rows only
+/// from its first to its last inked pixel gives the same pixels, without
+/// sending the clear ones through the general sampler. Small or dense
+/// layers are drawn whole.
+fn draw_sparse_layer(
+    target: &mut Pixmap,
+    at: (i32, i32),
+    layer: &Pixmap,
+    paint: &tiny_skia::PixmapPaint,
+) {
+    let (w, h) = (layer.width() as usize, layer.height() as usize);
+    let whole = |target: &mut Pixmap| {
+        target.draw_pixmap(at.0, at.1, layer.as_ref(), paint, Transform::identity(), None);
+    };
+    if w * h < 128 * 128 || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
+        whole(target);
+        return;
+    }
+    let px = layer.pixels();
+    let mut bands: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut drawn = 0usize;
+    for y0 in (0..h).step_by(SPARSE_BAND) {
+        let y1 = (y0 + SPARSE_BAND).min(h);
+        let (mut lo, mut hi) = (w, 0);
+        for row in y0..y1 {
+            let line = &px[row * w..(row + 1) * w];
+            if let Some(first) = line.iter().position(|p| p.alpha() != 0) {
+                lo = lo.min(first);
+                let last = line.iter().rposition(|p| p.alpha() != 0).unwrap_or(first);
+                hi = hi.max(last + 1);
+            }
+        }
+        if lo < hi {
+            drawn += (hi - lo) * (y1 - y0);
+            bands.push((lo, y0, hi - lo, y1 - y0));
+        }
+    }
+    // Dense enough that the copies cost more than they save.
+    if drawn * 4 > w * h * 3 {
+        whole(target);
+        return;
+    }
+    for (bx, by, bw, bh) in bands {
+        let Some(rect) = tiny_skia::IntRect::from_xywh(bx as i32, by as i32, bw as u32, bh as u32)
+        else {
+            continue;
+        };
+        let Some(part) = layer.clone_rect(rect) else {
+            continue;
+        };
+        target.draw_pixmap(
+            at.0 + bx as i32,
+            at.1 + by as i32,
+            part.as_ref(),
+            paint,
+            Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -9137,9 +9484,16 @@ const MAX_REACH: f64 = (1u32 << 20) as f64;
 
 /// Only shapes without an already stored path need to make a local outline.
 /// Keep the page-space and screen-space transforms separate for rounding.
-fn render_local_outline(shape: &Shape) -> std::borrow::Cow<'_, BezPath> {
+fn render_local_outline<'a>(
+    shape: &'a Shape,
+    bounds: Option<&PageBounds>,
+) -> std::borrow::Cow<'a, BezPath> {
     match &shape.kind {
         ShapeKind::Path { path, .. } => std::borrow::Cow::Borrowed(path),
+        ShapeKind::Text { .. } => {
+            let key = bounds.and_then(|boxes| boxes.text_key(shape));
+            std::borrow::Cow::Owned(shape.local_path_with_text_key(key))
+        }
         _ => std::borrow::Cow::Owned(shape.local_path()),
     }
 }
@@ -9154,10 +9508,38 @@ fn render_borrows_the_geometry_of_a_stored_path() {
     let ShapeKind::Path { path, .. } = &shape.kind else {
         unreachable!();
     };
-    let outline = render_local_outline(&shape);
+    let outline = render_local_outline(&shape, None);
     assert!(std::ptr::eq(outline.as_ref(), path));
     let t = Affine::translate((3.25, -5.5)) * Affine::rotate(0.37);
     assert_eq!(t * outline.as_ref(), t * shape.local_path());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn outline_key_slots_belong_to_borrowed_text_and_start_empty_for_envelopes() {
+    let mut doc = Document::new("text", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let page = doc.pages[0].id;
+    doc.pages[0].layers[0].shapes.push(Shape::new(
+        ShapeId(1),
+        ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("text", "sans-serif", 10.0)],
+            origin: Point::new(5.0, 5.0),
+            frame: Some(tracedraw_core::geometry::Size::new(80.0, 30.0)),
+            align: tracedraw_core::TextAlign::Left,
+            para: tracedraw_core::ParagraphStyle::default(),
+            on_path: None,
+        },
+    ));
+    let layers = doc.layers_drawn_for_page(page).expect("layers");
+    let shape = &layers[0].shapes[0];
+    let address = std::ptr::from_ref(shape).addr();
+    let boxes = page_bounds_in(&layers, &doc.symbols);
+    assert!(shape.text_frame_envelope().is_some());
+    assert!(boxes.text_keys.get(&address).expect("borrowed text slot").get().is_none());
+    let copy = shape.clone();
+    assert!(boxes.text_key(&copy).is_none());
+    let owned = std::borrow::Cow::Owned(layers[0].as_ref().clone());
+    assert!(page_bounds_in(&[owned], &doc.symbols).text_keys.is_empty());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -9176,7 +9558,7 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
     let mut outer = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![inner] });
     outer.transform = Affine::translate((14.0, 17.0));
     let mut boxes = PageBounds::default();
-    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[]) else {
+    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[], false) else {
         panic!("plain group has finite paint reach");
     };
     assert_eq!(boxes.reach.get(&ShapeId(2)), Some(&reach));
@@ -9191,7 +9573,10 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
 
     outer.shadow = Some(tracedraw_core::Shadow::default());
     let mut with_shadow = PageBounds::default();
-    assert!(matches!(bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[]), Reach::Anywhere));
+    assert!(matches!(
+        bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[], false),
+        Reach::Anywhere
+    ));
     assert_eq!(with_shadow.get(&ShapeId(3)), Some(&outer.bounds()));
 }
 
@@ -9232,11 +9617,19 @@ pub fn to_sk_path(path: &BezPath) -> Option<SkPath> {
 /// of them lands outside the square of [`MAX_REACH`], the path is cut
 /// through that same way.
 pub fn to_sk_path_in(t: Affine, path: &BezPath) -> Option<SkPath> {
+    to_sk_path_mapped(path, |p| t * p, || t * path)
+}
+
+fn to_sk_path_mapped(
+    path: &BezPath,
+    map: impl Fn(Point) -> Point,
+    materialize: impl FnOnce() -> BezPath,
+) -> Option<SkPath> {
     let mut pb = PathBuilder::with_capacity(path.elements().len(), path.elements().len() * 3);
     let m = MAX_REACH;
     let mut inside = true;
     let mut at = |p: Point| {
-        let q = t * p;
+        let q = map(p);
         // A NaN point counts as outside: the path then goes through
         // `to_sk_path` itself, whatever that does with it.
         inside &= q.x >= -m && q.x <= m && q.y >= -m && q.y <= m;
@@ -9266,7 +9659,29 @@ pub fn to_sk_path_in(t: Affine, path: &BezPath) -> Option<SkPath> {
     if inside {
         pb.finish()
     } else {
-        to_sk_path(&(t * path))
+        to_sk_path(&materialize())
+    }
+}
+
+#[test]
+fn streamed_text_fill_keeps_each_point_transform() {
+    let mut outline = BezPath::new();
+    outline.move_to((-6.0, 1.25));
+    outline.line_to((21.5, 1.5));
+    outline.quad_to((20.0, 8.5), (18.25, 12.125));
+    outline.curve_to((10.5, 19.25), (2.75, 12.0), (-6.0, 1.25));
+    outline.close_path();
+    for scale in [0.23218749463558197, MAX_REACH / 8.0] {
+        let shift = Affine::translate((7.81, -2.23));
+        let object = Affine::translate((2.125, -4.75)) * Affine::rotate(0.31);
+        let screen = Affine::translate((-5.1, 7.4)) * Affine::scale_non_uniform(scale, -scale);
+        let expected = to_sk_path_in(screen, &(object * (shift * &outline))).unwrap();
+        let streamed = to_sk_path_mapped(
+            &outline, |point| screen * (object * (shift * point)),
+            || screen * (object * (shift * &outline)),
+        ).unwrap();
+        assert_eq!(streamed.points(), expected.points());
+        assert_eq!(streamed.verbs(), expected.verbs());
     }
 }
 
@@ -10295,6 +10710,102 @@ impl CutLens {
 mod tests {
 
     #[test]
+    fn a_sparse_layer_lays_over_the_same_pixels_as_drawn_whole() {
+        // Thin rings and specks on a mostly clear layer, at offsets that
+        // leave parts of it off the picture, over a busy backdrop.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (lw, lh, at) in [(300u32, 220u32, (10, 15)), (257, 401, (-40, -7)), (512, 64, (120, 190))] {
+            let mut layer = Pixmap::new(lw, lh).expect("layer");
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            for _ in 0..12 {
+                let (cx, cy) = ((next() % lw) as f32, (next() % lh) as f32);
+                let r = 3.0 + (next() % 40) as f32;
+                paint.set_color_rgba8(next() as u8, next() as u8, next() as u8, 128 + (next() % 128) as u8);
+                if let Some(c) = tiny_skia::PathBuilder::from_circle(cx, cy, r) {
+                    let stroke = tiny_skia::Stroke { width: 1.3, ..Default::default() };
+                    layer.stroke_path(&c, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+            let mut back = Pixmap::new(400, 300).expect("back");
+            for (n, p) in back.pixels_mut().iter_mut().enumerate() {
+                let v = (n * 37 % 251) as u8;
+                *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v / 2, 255 - v, 255).expect("px");
+            }
+            for opacity in [1.0, 0.5, 0.37] {
+                let pp = tiny_skia::PixmapPaint { opacity, ..Default::default() };
+                let mut whole = back.clone();
+                whole.draw_pixmap(at.0, at.1, layer.as_ref(), &pp, Transform::identity(), None);
+                let mut sparse = back.clone();
+                draw_sparse_layer(&mut sparse, at, &layer, &pp);
+                assert!(whole.data() == sparse.data(), "{lw}x{lh} at {at:?}, opacity {opacity}");
+            }
+        }
+    }
+    #[test]
+    fn bitmap_decode_culling_keeps_subpixel_edges_and_rotated_images() {
+        let source = (24.0, 24.0);
+        let target = (128, 96);
+        let position = |x, y| {
+            Affine::translate((x, y)) * Affine::scale_non_uniform(1.25, -1.25)
+        };
+        assert!(super::bitmap_misses_target(position(-35.0, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(position(-30.4, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(position(-29.4, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(
+            position(-35.0, 50.0) * Affine::rotate(0.1), source, target,
+        ));
+    }
+
+    #[test]
+    fn offscreen_simple_shadow_culling_keeps_blurred_and_grained_casts() {
+        use tracedraw_core::{geometry::Vec2, live::Effect};
+
+        let rect = Rect::new(140.0, 24.0, 152.0, 36.0);
+        let make = |id, kind, offset, effects| {
+            let mut shape = Shape::new(ShapeId(id), kind);
+            shape.fill = Fill::Solid(Color::rgb8(90, 120, 190));
+            shape.stroke = Some(Stroke::new(Color::BLACK, 0.35));
+            shape.effects = effects;
+            shape.shadow = Some(tracedraw_core::Shadow { offset, blur: 2.2, ..Default::default() });
+            shape
+        };
+        let rounded = || ShapeKind::Rect { rect, radius: 1.0, corners: None };
+        let ellipse = || ShapeKind::Ellipse { rect, arc: None };
+        let blur = || vec![Effect::GaussianBlur { radius: 2.0, pins: Vec::new() }];
+        let grain = || vec![Effect::Grain { amount: 0.3, size: 0.13, mono: true, seed: 12 }];
+        let (doc, page) = doc_with(vec![
+            make(711, rounded(), Vec2::ZERO, vec![]),
+            make(712, rounded(), Vec2::new(-66.0, 0.0), blur()),
+            make(713, ellipse(), Vec2::ZERO, grain()),
+            make(714, ellipse(), Vec2::new(-71.0, 8.0), grain()),
+        ]);
+        let opts = RenderOptions {
+            width: 125,
+            height: 100,
+            view: ViewTransform { zoom: 1.25, origin_x: 0.0, origin_y: 100.0, stretch_y: 1.0 },
+            complex_effects: true,
+            ..Default::default()
+        };
+        let layers = doc.layers_drawn_for_page(page).expect("layers");
+        let bounds = page_bounds_in(&layers, &doc.symbols);
+        SIGHT_TESTS.with(|n| n.set(0));
+        let reference = render_page_whole_layers(&doc, page, &opts, None, None, Some(&layers)).expect("reference");
+        let reference_visits = SIGHT_TESTS.with(|n| n.replace(0));
+        let culled = render_page_whole_layers(&doc, page, &opts, None, Some(&bounds), Some(&layers)).expect("culled");
+        assert_eq!(SIGHT_TESTS.with(|n| n.get()) + 2, reference_visits);
+        assert!(!reference.data().iter().all(|&channel| channel == 0));
+        assert_eq!(culled.data(), reference.data());
+    }
+
+
+    #[test]
     fn one_bit_pictures_are_known_by_their_png() {
         // #2922: blown up, they keep hard edges.
         let mut one_bit = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
@@ -10352,6 +10863,17 @@ mod tests {
         let sharp = render_page(&doc, page, &opts).expect("render");
         assert_eq!(px(&sharp, 36, 20), (255, 0, 0));
         assert_eq!(px(&sharp, 44, 20), (0, 0, 255));
+        // The Wireframe view too (#6289): its pale greys stay two squares
+        // with smoothing off, and blend with it on.
+        opts.wireframe = true;
+        let pale_sharp = render_page(&doc, page, &opts).expect("render");
+        let (left, right) = (px(&pale_sharp, 36, 20), px(&pale_sharp, 44, 20));
+        assert_eq!(left, px(&pale_sharp, 21, 20), "one grey up to the middle");
+        assert_eq!(right, px(&pale_sharp, 59, 20), "the other grey from the middle");
+        assert_ne!(left, right);
+        opts.smooth_bitmaps = true;
+        let pale_smooth = render_page(&doc, page, &opts).expect("render");
+        assert_ne!(px(&pale_smooth, 36, 20), left, "smoothed greys blend");
     }
     /// A text and the warped outline of one fill with the nonzero rule,
     /// so letters an envelope pushes together stay filled where they
@@ -12662,6 +13184,39 @@ mod tests {
         assert_eq!(px(&pm, 25, 50), (255, 255, 255));
     }
 
+    /// #6144: a blurred object with a merge mode (a uniform transparency
+    /// in another mode than Normal) stays blurred, its edge soft, and
+    /// mixes with what lies beneath in that mode.
+    #[test]
+    fn a_merge_mode_keeps_the_objects_blur() {
+        use tracedraw_core::live::{Effect, MergeMode};
+        let drawn = |merge: MergeMode| {
+            let white = rect(1, Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            let bottom = rect(2, Rect::new(10.0, 10.0, 90.0, 90.0), Color::rgb8(20, 60, 20));
+            let mut top = rect(3, Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb8(150, 220, 150));
+            top.effects.push(Effect::GaussianBlur {
+                radius: 2.0,
+                pins: Vec::new(),
+            });
+            top.effects.push(Effect::Transparency {
+                mask: Fill::Solid(Color::rgb8(128, 128, 128)),
+                merge,
+                target: 2,
+            });
+            let (doc, page) = doc_with(vec![white, bottom, top]);
+            render_page_image(&doc, page, 25.4).unwrap()
+        };
+        let add = drawn(MergeMode::Add);
+        // Soft: the pixels just outside and just inside the edge are
+        // between the backdrop and the middle.
+        let (out, inn, mid) = (px(&add, 29, 50).1, px(&add, 31, 50).1, px(&add, 50, 50).1);
+        assert!(60 < out && out < inn && inn < mid, "{out} {inn} {mid}");
+        // Each mode mixes its own way.
+        let multiply = drawn(MergeMode::Multiply);
+        assert!(px(&multiply, 50, 50).1 < 60, "{:?}", px(&multiply, 50, 50));
+        assert_ne!(px(&multiply, 31, 50), px(&add, 31, 50));
+    }
+
     /// #3442: a Gaussian blur works on the object and what its blur
     /// spreads over, not on the whole page; an object partly off the
     /// page still blurs where it shows.
@@ -14292,6 +14847,55 @@ mod tests {
     }
 
     #[test]
+    fn dithered_curves_match_a_full_mask_at_fractional_and_clipped_edges() {
+        let mut curve = BezPath::new();
+        curve.move_to((0.17, 5.93));
+        curve.curve_to((11.87, -2.4), (30.11, -1.28), (30.03, 17.66));
+        curve.curve_to((28.77, 27.67), (0.25, 34.0), (0.17, 5.93));
+        curve.close_path();
+        curve.move_to((11.51, 8.75));
+        curve.curve_to((20.96, 7.05), (22.93, 24.79), (11.51, 8.75));
+        curve.close_path();
+        let origin = (-71, 93);
+        for (width, height, x, y, crops) in [
+            (530, 360, 101.25, 87.125, true),
+            (530, 360, 101.25, 337.125, false),
+            (530, 360, -4.25, 37.125, false),
+            (8209, 48, 8176.25, 7.125, false),
+        ] {
+            let sk = to_sk_path(&(Affine::translate((x, y)) * &curve)).unwrap();
+            for anti_alias in [false, true] {
+                for rule in [FillRule::EvenOdd, FillRule::Winding] {
+                    let mut actual = Pixmap::new(width, height).unwrap();
+                    actual.fill(tiny_skia::Color::from_rgba8(31, 114, 197, 192));
+                    let mut expected = actual.clone();
+                    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+                    mask.fill_path(&sk, rule, anti_alias, Transform::identity());
+                    apply_gradient_dither(&mut expected, &mask, origin, [0, 0]);
+                    let ((), scratch) = measure_scratch(|| {
+                        let mut renderer = Renderer {
+                            pixmap: &mut actual,
+                            screen: Affine::IDENTITY,
+                            zoom: 1.0,
+                            flags: Flags { anti_alias, ..Flags::default() },
+                            symbols: &[],
+                            preview: None,
+                            bounds: None,
+                            origin,
+                            cancel: None,
+                        };
+                        renderer.dither_area(&sk, rule);
+                    });
+                    assert!(actual.data() == expected.data(), "{x}, {y}, {anti_alias}, {rule:?}");
+                    if crops {
+                        assert!(scratch < width as usize * height as usize / 4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn free_fill_nodes_place_the_gradient() {
         use tracedraw_core::style::FountainHandles;
         let b = Rect::new(0.0, 0.0, 100.0, 10.0);
@@ -15455,6 +16059,33 @@ mod tests {
         )));
         let (edge, mid) = (img.pixel(50, 7).unwrap(), img.pixel(50, 10).unwrap());
         assert!(mid.red() > edge.red() + 60, "{edge:?} {mid:?}");
+    }
+
+    /// #6212: the bands of one render ask for the same pattern cell at
+    /// once; it is worked out once and every band gets that picture.
+    #[test]
+    fn bands_asking_for_one_cell_at_once_work_it_out_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let built = std::sync::Arc::new(AtomicUsize::new(0));
+        let key = "patb|test-6212|one cell";
+        let got: Vec<_> = std::thread::scope(|s| {
+            let hands: Vec<_> = (0..4)
+                .map(|_| {
+                    let built = built.clone();
+                    s.spawn(move || {
+                        procedural_cached(key, || {
+                            built.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Pixmap::new(4, 4)
+                        })
+                    })
+                })
+                .collect();
+            hands.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+        let first = got[0].clone().unwrap();
+        assert!(got.iter().all(|p| std::sync::Arc::ptr_eq(p.as_ref().unwrap(), &first)));
     }
 
     /// #5918: tiles larger on screen than their baked picture may be
@@ -17418,7 +18049,7 @@ mod culling_tests {
         );
         let mut map = PageBounds::default();
         assert!(matches!(
-            bounds_walk(&group, Affine::IDENTITY, &mut map, &[]),
+            bounds_walk(&group, Affine::IDENTITY, &mut map, &[], false),
             Reach::Inside(_)
         ));
         // Through the page render: the far one leaves no pixel, the near
@@ -17574,6 +18205,26 @@ mod culling_tests {
         assert!((120..=135).contains(&alpha(&faded, 20)));
         assert!((120..=135).contains(&alpha(&faded, 50)));
         assert_eq!(alpha(&faded, 80), 255);
+        // #6078: a large picture with the rest hidden is drawn whole,
+        // the page's layers not resolved at all.
+        let big = |v: f32| RenderOptions {
+            width: 800,
+            height: 800,
+            view: ViewTransform {
+                zoom: 8.0,
+                origin_x: 0.0,
+                origin_y: 800.0,
+                stretch_y: 1.0,
+            },
+            ..opts(v)
+        };
+        assert!(render_page_in_bands(&doc, page, &big(0.0), None).is_none());
+        PAINT_RESOLVES.with(|n| n.set(0));
+        let hidden = render_page(&doc, page, &big(0.0)).unwrap();
+        assert_eq!(PAINT_RESOLVES.with(|n| n.get()), 0, "no layers resolved");
+        let at = |pm: &Pixmap, x: u32| pm.pixel(x, 400).unwrap().alpha();
+        assert_eq!(at(&hidden, 160), 0);
+        assert_eq!(at(&hidden, 640), 255);
     }
 }
 
@@ -17638,25 +18289,43 @@ mod band_tests {
             stretch_y: 1.0,
         };
         let (w, h) = (680u32, 410u32);
-        let mut picture = render_page(&doc, page, &opts(w, h, vt)).expect("before");
-        let want = render_page(&after, page, &opts(w, h, vt)).expect("after");
-        // The region on whole pixels, as the canvas cuts it.
-        let x0 = (vt.zoom * region.x0 + vt.origin_x).floor().max(0.0) as u32;
-        let x1 = ((vt.zoom * region.x1 + vt.origin_x).ceil() as u32).min(w);
-        let y0 = (vt.origin_y - vt.zoom * region.y1).floor().max(0.0) as u32;
-        let y1 = ((vt.origin_y - vt.zoom * region.y0).ceil() as u32).min(h);
-        let sub = ViewTransform {
-            origin_x: vt.origin_x - x0 as f64,
-            origin_y: vt.origin_y - y0 as f64,
-            ..vt
+        let patch_picture = |changed: &Document, regions: &[Rect]| {
+            let mut picture = render_page(&doc, page, &opts(w, h, vt)).expect("before");
+            for region in regions {
+                // The region on whole pixels, as the canvas cuts it.
+                let x0 = (vt.zoom * region.x0 + vt.origin_x).floor().max(0.0) as u32;
+                let x1 = ((vt.zoom * region.x1 + vt.origin_x).ceil() as u32).min(w);
+                let y0 = (vt.origin_y - vt.zoom * region.y1).floor().max(0.0) as u32;
+                let y1 = ((vt.origin_y - vt.zoom * region.y0).ceil() as u32).min(h);
+                let sub = ViewTransform {
+                    origin_x: vt.origin_x - x0 as f64,
+                    origin_y: vt.origin_y - y0 as f64,
+                    ..vt
+                };
+                let part = render_page(changed, page, &opts(x1 - x0, y1 - y0, sub)).expect("part");
+                let pw = (x1 - x0) as usize;
+                for y in 0..(y1 - y0) as usize {
+                    let row = (y + y0 as usize) * w as usize + x0 as usize;
+                    picture.pixels_mut()[row..row + pw]
+                        .copy_from_slice(&part.pixels()[y * pw..(y + 1) * pw]);
+                }
+            }
+            picture
         };
-        let part = render_page(&after, page, &opts(x1 - x0, y1 - y0, sub)).expect("part");
-        let pw = (x1 - x0) as usize;
-        for y in 0..(y1 - y0) as usize {
-            let row = (y + y0 as usize) * w as usize + x0 as usize;
-            picture.pixels_mut()[row..row + pw].copy_from_slice(&part.pixels()[y * pw..(y + 1) * pw]);
-        }
+        let want = render_page(&after, page, &opts(w, h, vt)).expect("after");
+        let picture = patch_picture(&after, &[region]);
         assert!(picture.data() == want.data(), "the patched picture is the page after the move");
+
+        let mut farther = after.clone();
+        farther.pages[0].layers[0].shapes[1].transform = Affine::translate((105.3, 47.9));
+        let [Some(old), Some(new)] = redraw_regions(&doc, &farther, page).expect("separate reach") else {
+            panic!("both positions paint");
+        };
+        assert!(old.x1 < new.x0);
+        let fringe = 2.0 / vt.zoom;
+        let picture = patch_picture(&farther, &[old.inflate(fringe, fringe), new.inflate(fringe, fringe)]);
+        let want = render_page(&farther, page, &opts(w, h, vt)).expect("after the diagonal move");
+        assert!(picture.data() == want.data(), "both split patches reproduce the full picture");
         assert!(doc.pages[0].layers[0].shapes != after.pages[0].layers[0].shapes);
         // A blurred shadow on the moved object reaches past its box.
         let mut blurred = after.clone();
@@ -18374,6 +19043,61 @@ mod band_tests {
         let (doc, page) = page_of(small);
         let (_, cuts) = draw(&doc, page);
         assert_eq!(cuts, 0);
+    }
+
+    /// #6258: zoomed in until a see-through picture fills the window, on
+    /// the page's white paper, the yellow rectangle beneath it still shows
+    /// through its clear pixels; the paper made every pixel opaque, so the
+    /// picture was taken for one that hides everything beneath it.
+    #[test]
+    fn a_see_through_picture_filling_the_window_on_the_paper_shows_what_is_beneath() {
+        let mut pm = Pixmap::new(64, 64).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(200, 0, 0, 255));
+        for p in &mut pm.pixels_mut()[..64 * 32] {
+            *p = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+        }
+        let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
+        let page = doc.pages[0].id;
+        let mut under = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        under.fill = Fill::Solid(Color::rgb8(250, 210, 0));
+        doc.pages[0].layers[0].shapes = vec![under, picture(2, &pm, Rect::new(0.0, 0.0, 100.0, 100.0))];
+        // 40 x 40 pixels at zoom 4 in the middle of the page: all of the
+        // window inside the picture and inside the paper.
+        let opts = RenderOptions {
+            width: 40,
+            height: 40,
+            view: ViewTransform {
+                zoom: 4.0,
+                origin_x: -180.0,
+                origin_y: 220.0,
+                stretch_y: 1.0,
+            },
+            paper: true,
+            ..RenderOptions::default()
+        };
+        COVER_CUTS.with(|n| n.set(0));
+        let px = render_page_whole_in(&doc, page, &opts, None, None).expect("drawn");
+        assert_eq!(COVER_CUTS.with(|n| n.get()), 0, "not taken for a covering picture");
+        let colours: Vec<_> = px.pixels().iter().map(|p| p.demultiply()).collect();
+        assert!(
+            colours.iter().any(|c| c.red() > 240 && c.green() > 190 && c.blue() < 20),
+            "the yellow shows through the clear half"
+        );
+        assert!(
+            colours.iter().any(|c| c.red() > 190 && c.green() < 20),
+            "the picture's red half is there"
+        );
+        assert!(
+            !colours.iter().any(|c| c.red() > 245 && c.green() > 245 && c.blue() > 245),
+            "no white paper shows"
+        );
     }
 
     /// #4594: the bands of one render share the page's layers resolved

@@ -3332,6 +3332,11 @@ impl App {
                     let r = effects_reach(s);
                     (s.visible && r > 0.0).then(|| self.visual_bounds(s).inflate(r, r))
                 }))
+                .chain(
+                    shapes
+                        .iter()
+                        .filter_map(|s| picture_reach(s, Affine::IDENTITY)),
+                )
                 .fold(b, |a, r| a.union(r))
         })
     }
@@ -3612,7 +3617,7 @@ impl App {
             width_px,
             height_px,
             size_mm: bounds.width().max(0.1),
-            placement: Default::default(),
+            placement: tracedraw_core::style::PatternPlacement::with_object(),
         });
         self.set_default_properties(tracedraw_core::DefaultKind::Graphic, |p| p.fill = fill);
         self.status = tr("status.pattern_created");
@@ -4578,6 +4583,12 @@ impl App {
     /// text object. One undo step.
     pub fn apply_text_align(&mut self, a: tracedraw_core::TextAlign) {
         self.text_align = a;
+        // Table cells being edited: their text lines up in the cells
+        // (#6172); the buttons left them as they were.
+        if self.table_edit.is_some() {
+            self.set_cells_align(a);
+            return;
+        }
         let doc = self.doc();
         let mut cmds: Vec<Command> = Vec::new();
         for s in self
@@ -7676,6 +7687,35 @@ fn effects_reach(s: &Shape) -> f64 {
     own.max(inner)
 }
 
+/// The area the pictures of the bitmap effects on `s` (inside `parent`)
+/// and on the objects in it cover, in page space: a Gaussian Blur from
+/// Bitmap Effects spreads its picture past the object, and Convert to
+/// Bitmap cut it at the object's box (#6103). `None` when nothing in it
+/// is drawn as such a picture.
+fn picture_reach(s: &Shape, parent: Affine) -> Option<Rect> {
+    if !s.visible {
+        return None;
+    }
+    let to_page = parent * s.transform;
+    let own = s.picture().map(|mut p| {
+        p.transform = to_page;
+        p.bounds()
+    });
+    let own = own.filter(|r| r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite());
+    let inner = match &s.kind {
+        ShapeKind::Group { children } => children
+            .iter()
+            .filter_map(|c| picture_reach(c, to_page))
+            .reduce(|a, b| a.union(b)),
+        ShapeKind::ClipFrame { frame, .. } => picture_reach(frame, to_page),
+        _ => None,
+    };
+    match (own, inner) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The area the drop shadows of `s` (inside `parent`) and of the objects
 /// in it cover, in page space: the shadow's box grown by its feathering.
 /// `None` when nothing in it casts a shadow.
@@ -8420,6 +8460,7 @@ mod tests {
     #[test]
     fn symbol_instances_outline_their_objects_cancel_and_duplicate() {
         let mut app = App::headless();
+        app.settings.treat_all_filled = true;
         let a = symbol_of(&mut app, kurbo::Rect::new(40.0, 50.0, 100.0, 80.0));
         app.select(vec![a]);
         let lines = app.selected_outlines();
@@ -10683,6 +10724,71 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(edge <= 2, "the picture's edge is clear, at most {edge}");
+    }
+
+    /// #6103: a rectangle given a Gaussian Blur from Bitmap Effects
+    /// (drawn as a picture larger than the rectangle) keeps the whole of
+    /// its blur when converted with a transparent background: the
+    /// converted picture was the rectangle's box, the blur cut square.
+    #[test]
+    fn convert_to_bitmap_keeps_a_bitmap_effect_blur() {
+        let mut app = App::headless();
+        for id in app.selectable_ids() {
+            app.select(vec![id]);
+            app.delete_selection();
+        }
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(0.0, 0.0, 40.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.run(Command::SetFill {
+            shapes: vec![r],
+            fill: Fill::Solid(Color::rgb8(220, 0, 30)),
+        });
+        app.run(Command::SetStroke {
+            shapes: vec![r],
+            stroke: None,
+        });
+        let mut blur = crate::fx::new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 20.0);
+        app.select(vec![r]);
+        app.add_bitmap_effect(blur);
+        let pic = app
+            .doc()
+            .find_shape(r)
+            .and_then(|s| s.picture())
+            .expect("the blur's picture")
+            .bounds();
+        assert!(pic.x0 < -0.5 && pic.x1 > 40.5, "the picture spreads: {pic:?}");
+        let area = app.convert_to_bitmap_area().expect("area");
+        assert!(
+            area.x0 <= pic.x0 + 1e-6 && area.x1 >= pic.x1 - 1e-6
+                && area.y0 <= pic.y0 + 1e-6 && area.y1 >= pic.y1 - 1e-6,
+            "the area {area:?} holds the picture {pic:?}"
+        );
+        app.convert_to_bitmap(150.0, true);
+        let s = app.doc().find_shape(app.selection[0]).expect("picture");
+        let ShapeKind::Bitmap {
+            width_px,
+            height_px,
+            png,
+            ..
+        } = &s.kind
+        else {
+            panic!("a bitmap");
+        };
+        let img = crate::bitmap_fx::decode(png).expect("png");
+        let (w, h) = (*width_px, *height_px);
+        let edge = (0..w)
+            .flat_map(|x| [(x, 0), (x, h - 1)])
+            .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]))
+            .map(|(x, y)| img.get_pixel(x, y)[3])
+            .max()
+            .unwrap_or(0);
+        assert!(edge <= 8, "the picture's edge is clear, at most {edge}");
     }
 
     #[test]

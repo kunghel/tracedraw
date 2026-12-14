@@ -62,8 +62,11 @@ pub struct FontSystem {
     cached_points: AtomicUsize,
     /// The texts laid out last, by [`FontSystem::cache_key`], newest
     /// last: the caret, the marks of non-printing characters and the
-    /// outline of a text being typed share one layout (#4172).
-    laid: Mutex<std::collections::VecDeque<(TextKey, Arc<TextLayout>)>>,
+    /// outline of a text being typed share one layout (#4172). Each
+    /// entry is filled once: a second thread asking for the same text
+    /// while the first lays it out waits for that layout instead of
+    /// making its own (#6082).
+    laid: Mutex<std::collections::VecDeque<(TextKey, LaidCell)>>,
     /// Texts shaped lately, by [`FontSystem::shaping_key`].
     shaped: Mutex<ShapedCache>,
     /// Glyph outlines as the font gives them, in font units (#4946).
@@ -106,14 +109,21 @@ pub struct FontSystem {
 
 /// Register this engine as the core's text outliner (call once at startup).
 pub fn install() {
-    tracedraw_core::document::text_outline::set(|req| fonts().outline_cached(req).as_ref().clone());
+    tracedraw_core::document::text_outline::set_shared(|req| fonts().outline_cached(req));
     tracedraw_core::document::text_outline::set_bounds(|req| fonts().bounds_cached(req));
+    tracedraw_core::document::text_outline::set_prepared(
+        |req, tab_step| FontSystem::key_of(req, true, tab_step),
+        |req, key| fonts().cached_keyed(req, key).0.as_ref().clone(),
+        |req, key| fonts().measured_keyed(req, key).0,
+    );
     tracedraw_core::document::text_outline::set_glyphs(|req| fonts().glyph_layout(req));
     tracedraw_core::document::text_outline::set_glyph_indices(|req| {
         fonts().resolve_glyph_indices(req)
     });
     tracedraw_core::document::text_outline::set_lines(|req| {
-        let layout = fonts().layout(req);
+        // The layout the caret and the outline share (#4172), not one
+        // made anew for every line asked for (#6065).
+        let layout = fonts().layout_shared(req);
         // Lines past what fits the frame flow on (to a linked frame);
         // only those inside it are reported.
         layout
@@ -136,6 +146,9 @@ pub fn install() {
             .collect()
     });
 }
+
+/// One text's shared layout, made once (see `FontSystem::laid`).
+type LaidCell = Arc<std::sync::OnceLock<Arc<TextLayout>>>;
 
 /// A cached text outline, its box (`None` for an empty outline) and
 /// whether the text overflows its frame.
@@ -301,16 +314,8 @@ impl KeyWriter {
         self.len = 0;
     }
 
-    fn finish(&mut self) -> TextKey {
-        use std::hash::Hasher;
-        self.flush();
-        (u128::from(self.a.finish()) << 64) | u128::from(self.b.finish())
-    }
-}
-
-impl std::fmt::Write for KeyWriter {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let mut bytes = s.as_bytes();
+    /// Raw bytes, gathered like formatted text.
+    fn bytes(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if self.len == self.buf.len() {
                 self.flush();
@@ -320,6 +325,38 @@ impl std::fmt::Write for KeyWriter {
             self.len += n;
             bytes = &bytes[n..];
         }
+    }
+
+    /// A number as its eight bytes: no formatting, and every value,
+    /// fractions and the sign of zero included, keeps its own key (#6083).
+    fn num(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn real(&mut self, v: f64) {
+        self.num(v.to_bits());
+    }
+
+    fn flag(&mut self, v: bool) {
+        self.bytes(&[u8::from(v)]);
+    }
+
+    /// A string led by its length, so no two runs of strings share a key.
+    fn text(&mut self, s: &str) {
+        self.num(s.len() as u64);
+        self.bytes(s.as_bytes());
+    }
+
+    fn finish(&mut self) -> TextKey {
+        use std::hash::Hasher;
+        self.flush();
+        (u128::from(self.a.finish()) << 64) | u128::from(self.b.finish())
+    }
+}
+
+impl std::fmt::Write for KeyWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.bytes(s.as_bytes());
         Ok(())
     }
 }
@@ -595,6 +632,58 @@ pub fn split_weight(family: &str) -> Option<(&str, u16)> {
     weight_of(&[prev, last])
         .filter(|_| !head2.is_empty())
         .map(|w| (head2, w))
+}
+
+/// The weight a face's PostScript name gives after its hyphen
+/// ("WeissenhofGrotesk-Bold" 700, "-Regular" 400, "-MediumItalic" 500);
+/// `None` when the name has no hyphen or no weight word there.
+fn postscript_weight(name: &str) -> Option<u16> {
+    let (_, tail) = name.rsplit_once('-')?;
+    let mut tail = tail.to_ascii_lowercase();
+    for slant in ["italic", "oblique", "it"] {
+        if let Some(t) = tail.strip_suffix(slant) {
+            tail = t.to_string();
+            break;
+        }
+    }
+    match tail.as_str() {
+        "" | "regular" | "normal" | "book" | "roman" | "plain" => Some(400),
+        "bold" => Some(700),
+        t => WEIGHT_NAMES.iter().find(|(n, _)| *n == t).map(|(_, w)| *w),
+    }
+}
+
+/// Among the faces of `family` that `found` ties with (the same style,
+/// stretch and weight), the one whose name says the weight nearest
+/// `target`. Some families mark their bold face with the regular weight
+/// in its OS/2 table and name it Bold only in its style name, so the
+/// regular face and the bold one both claimed 400 and regular text could
+/// be drawn with the bold face (#6225). `found` when it ties with none.
+fn own_weight_face(
+    db: &fontdb::Database,
+    family: &str,
+    found: fontdb::ID,
+    target: u16,
+) -> fontdb::ID {
+    let Some(face) = db.face(found) else {
+        return found;
+    };
+    let named = |f: &fontdb::FaceInfo| postscript_weight(&f.post_script_name).unwrap_or(f.weight.0);
+    let off = |f: &fontdb::FaceInfo| named(f).abs_diff(target);
+    let mut best = (off(face), found);
+    for f in db.faces() {
+        let alike = f.id != found
+            && f.style == face.style
+            && f.weight == face.weight
+            && f.stretch == face.stretch
+            && f.families
+                .iter()
+                .any(|(n, _)| n.trim().eq_ignore_ascii_case(family.trim()));
+        if alike && off(f) < best.0 {
+            best = (off(f), f.id);
+        }
+    }
+    best.1
 }
 
 /// How text names a face picked from a family's styles: the family, and
@@ -4268,7 +4357,7 @@ impl FontSystem {
             style,
         };
         if let Some(id) = db.query(&exact) {
-            return Some((id, plain));
+            return Some((own_weight_face(db, family, id, plain), plain));
         }
         if let Some(id) = self.legacy_face(db, family, weight, style) {
             let id = if bold {
@@ -4376,24 +4465,26 @@ impl FontSystem {
     /// hashers (#4943: every lookup built that text, with a string for
     /// each span, on every frame).
     fn cache_key(req: &TextRequest) -> TextKey {
-        Self::key_of(req, true)
+        Self::key_of(req, true, tracedraw_core::default_tab_step().to_bits())
     }
 
     /// [`FontSystem::cache_key`]; with `paint` false the spans' "only laid
     /// out" mark is left out, as it changes what is drawn, not where the
     /// letters go (#4953).
-    fn key_of(req: &TextRequest, paint: bool) -> TextKey {
+    fn key_of(req: &TextRequest, paint: bool, tab_step: u64) -> TextKey {
         use std::fmt::Write as _;
         let mut w = KeyWriter::new();
-        let _ = write!(
-            w,
-            "{:?}|{:?}|{:?}|{}|",
-            req.frame,
-            req.align,
-            req.para,
-            // The default tab spacing (Options) moves text after tabs.
-            tracedraw_core::default_tab_step().to_bits(),
-        );
+        match req.frame {
+            Some(f) => {
+                w.flag(true);
+                w.real(f.width);
+                w.real(f.height);
+            }
+            None => w.flag(false),
+        }
+        let _ = write!(w, "{:?}|{:?}|", req.align, req.para);
+        // The default tab spacing (Options) moves text after tabs.
+        w.num(tab_step);
         if let Some(p) = req.on_path {
             // The whole path, not just its size: two ellipses have the
             // same number of elements.
@@ -4433,33 +4524,41 @@ impl FontSystem {
             );
         }
         let _ = w.write_str("|");
-        for (k, s) in req.spans.iter().enumerate() {
-            if k > 0 {
-                let _ = w.write_str("\u{1}");
-            }
-            let _ = write!(
-                w,
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
-                s.layout_only && paint,
-                s.font_family,
+        w.num(req.spans.len() as u64);
+        for s in req.spans {
+            w.flag(s.layout_only && paint);
+            w.text(&s.font_family);
+            for v in [
                 s.size_pt,
-                s.bold,
-                s.italic,
                 s.tracking_pct,
                 s.baseline_shift_pt,
                 s.offset_x_pct,
                 s.width_pct,
                 s.angle_deg,
-                s.underline,
-                s.strikethrough,
-                s.all_caps,
-                s.enclosed,
-                s.features,
-                s.position,
-                s.variations,
-                s.paragraph,
-                s.text
-            );
+            ] {
+                w.real(v);
+            }
+            w.flag(s.bold);
+            w.flag(s.italic);
+            w.flag(s.all_caps);
+            w.flag(s.enclosed);
+            let _ = write!(w, "{:?}|{:?}|{:?}|", s.underline, s.strikethrough, s.position);
+            w.num(s.features.len() as u64);
+            for f in &s.features {
+                w.text(f);
+            }
+            w.num(s.variations.len() as u64);
+            for v in &s.variations {
+                w.text(&v.tag);
+                w.real(v.value);
+            }
+            match &s.paragraph {
+                Some(p) => {
+                    let _ = write!(w, "+{p:?}|");
+                }
+                None => w.flag(false),
+            }
+            w.text(&s.text);
         }
         w.finish()
     }
@@ -4527,7 +4626,10 @@ impl FontSystem {
     /// pass measuring every text of a page let go the outlines the next
     /// render needed).
     fn measured(&self, req: &TextRequest) -> Measure {
-        let key = Self::cache_key(req);
+        self.measured_keyed(req, Self::cache_key(req))
+    }
+
+    fn measured_keyed(&self, req: &TextRequest, key: TextKey) -> Measure {
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some((_, b, o)) = c.outlines.get(&key) {
@@ -4557,7 +4659,10 @@ impl FontSystem {
     /// Cached outline and its box; shaping is expensive and the same text
     /// is asked for every frame. Hits only read their shard (#4943).
     fn cached(&self, req: &TextRequest) -> CachedOutline {
-        let key = Self::cache_key(req);
+        self.cached_keyed(req, Self::cache_key(req))
+    }
+
+    fn cached_keyed(&self, req: &TextRequest, key: TextKey) -> CachedOutline {
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some(hit) = c.outlines.get(&key) {
@@ -5537,28 +5642,32 @@ impl FontSystem {
     fn layout_keyed(&self, req: &TextRequest, key: TextKey) -> Arc<TextLayout> {
         /// Texts kept: those edited and drawn around the same time.
         const KEPT: usize = 16;
-        if let Ok(c) = self.laid.lock() {
-            if let Some((_, hit)) = c.iter().rev().find(|(k, _)| *k == key) {
-                return hit.clone();
-            }
-        }
-        let laid = Arc::new(self.layout(req));
-        if let Ok(mut c) = self.laid.lock() {
-            if !c.iter().any(|(k, _)| *k == key) {
-                c.push_back((key, laid.clone()));
-            }
-            while c.len() > KEPT {
-                c.pop_front();
-            }
-        }
-        laid
+        // The entry for this text, made empty when new: only the work for
+        // the same text waits on it, other texts lay out side by side.
+        let cell = match self.laid.lock() {
+            Ok(mut c) => match c.iter().rev().find(|(k, _)| *k == key) {
+                Some((_, cell)) => cell.clone(),
+                None => {
+                    let cell = LaidCell::default();
+                    c.push_back((key, cell.clone()));
+                    while c.len() > KEPT {
+                        c.pop_front();
+                    }
+                    cell
+                }
+            },
+            Err(_) => return Arc::new(self.layout(req)),
+        };
+        cell.get_or_init(|| Arc::new(self.layout(req))).clone()
     }
 
     /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
     #[cfg(test)]
     fn is_laid(&self, req: &TextRequest) -> bool {
         let key = Self::cache_key(req);
-        self.laid.lock().is_ok_and(|c| c.iter().any(|(k, _)| *k == key))
+        self.laid
+            .lock()
+            .is_ok_and(|c| c.iter().any(|(k, cell)| *k == key && cell.get().is_some()))
     }
 
     /// The glyphs of a text object as its fonts draw them, placed as
@@ -5922,6 +6031,7 @@ impl FontSystem {
                 on_path: None,
             },
             false,
+            tracedraw_core::default_tab_step().to_bits(),
         );
         let mut w = KeyWriter::new();
         let _ = write!(w, "{}|{}|{all:x}", self.generation(), size_scale.to_bits());
@@ -6519,7 +6629,16 @@ impl FontSystem {
                     let advance = advance_of(&m_est, first, prev_para);
                     let (c0, y0) = row_at(y, col, advance, &m_est);
                     let (mut c, mut ty) = (c0, y0);
-                    let nudge = (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25);
+                    let shaped_inside = wrap.iter().any(|r| r.inside);
+                    // Inside a shape the first line comes down only as far
+                    // as the outline asks: a quarter line each step put it
+                    // up to that much too low, and a balloon's last line
+                    // fell out of it (discussion #5749).
+                    let nudge = if shaped_inside {
+                        0.25
+                    } else {
+                        (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25)
+                    };
                     let min_w = m_est.size.max(1.0);
                     let mut guard = 0usize;
                     // The parts of the line, the drop cap taken from the
@@ -6559,6 +6678,17 @@ impl FontSystem {
                             segs.retain(|(s, e)| e - s >= cap_w + min_w);
                             if let Some(first) = segs.first_mut() {
                                 first.0 += cap_w;
+                            }
+                        }
+                        // Inside a shape, a part of a line too short for
+                        // the next word is passed over, not filled with
+                        // the word cut letter by letter (the tail of a
+                        // speech balloon, discussion #5749), unless the
+                        // word is wider than the column itself.
+                        if shaped_inside {
+                            let need = br.next_piece_width();
+                            if need <= hi - lo {
+                                segs.retain(|(s, e)| e - s >= need - 1e-9);
                             }
                         }
                         if !segs.is_empty() {
@@ -6805,8 +6935,7 @@ impl FontSystem {
                     let a = orient(a, c, m.ascent * scale);
                     if span_drawn(c.span) {
                         place_glyph(collect, a, c, &mut line_glyphs);
-                        let gp = a * c.path.as_ref().clone();
-                        line_path.extend(gp.elements().iter().copied());
+                        extend_moved(&mut line_path, a, &c.path);
                     }
                     pen_x += c.advance;
                 }
@@ -6840,8 +6969,7 @@ impl FontSystem {
                             m.ascent,
                         );
                         place_glyph(collect, a, g, &mut line_glyphs);
-                        let gp = a * g.path.as_ref().clone();
-                        line_path.extend(gp.elements().iter().copied());
+                        extend_moved(&mut line_path, a, &g.path);
                         bpen += g.advance;
                     }
                 }
@@ -7060,8 +7188,7 @@ impl FontSystem {
                                     let a = Affine::translate((mx + d.x_offset, y + d.y_offset));
                                     let a = orient(a, d, metrics[g.span].ascent);
                                     place_glyph(collect, a, d, &mut line_glyphs);
-                                    let gp = a * d.path.as_ref().clone();
-                                    line_path.extend(gp.elements().iter().copied());
+                                    extend_moved(&mut line_path, a, &d.path);
                                     mx += d.advance;
                                 }
                                 lx += w;
@@ -7111,8 +7238,7 @@ impl FontSystem {
                                 metrics[g.span].ascent,
                             ) * Affine::scale_non_uniform(w / t.advance, 1.0);
                             place_glyph(collect, a, &stretched, &mut line_glyphs);
-                            let gp = a * t.path.as_ref().clone();
-                            line_path.extend(gp.elements().iter().copied());
+                            extend_moved(&mut line_path, a, &t.path);
                         }
                         pen += w;
                         w
@@ -7123,8 +7249,7 @@ impl FontSystem {
                     let a = Affine::translate((pen + g.x_offset, y + g.y_offset));
                     let a = orient(a, g, metrics[g.span].ascent);
                     place_glyph(collect, a, g, &mut line_glyphs);
-                    let gp = a * g.path.as_ref().clone();
-                    line_path.extend(gp.elements().iter().copied());
+                    extend_moved(&mut line_path, a, &g.path);
                 }
                 let adv = g.advance - g.grow + extras.get(gi).copied().unwrap_or(0.0);
                 let span = &spans[g.span];
@@ -7822,6 +7947,36 @@ fn cjk_break(a: char, b: char) -> bool {
     (cjk_char(a) || cjk_char(b)) && !no_line_start(b) && !no_line_end(a)
 }
 
+/// The soft hyphen, U+00AD: where a word may break, a hyphen drawn at the
+/// end of the line only when it does.
+const SOFT_HYPHEN: char = '\u{AD}';
+
+/// Where a word may break without hyphenation, as counts of its glyphs
+/// before the break: after a hyphen with a letter after it (ANTI-|ADBLOCK;
+/// before a digit it is a minus or a range, 2024-2025, and holds)
+/// and after a soft hyphen the font draws nothing for (SER|VICE; a font
+/// that has a letter there, #1937, keeps it whole). Text from files that
+/// put soft hyphens in their words broke only at spaces, its long words
+/// running out of the frame or its lines left short (discussion #5749).
+fn natural_breaks(word: &[Glyph]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for p in 1..word.len() {
+        let (a, b) = (&word[p - 1], &word[p]);
+        if b.joins || b.ch == ' ' || b.ch == '\t' || b.ch == LINE_BREAK {
+            continue;
+        }
+        let hyphen = a.ch == '-'
+            && p >= 2
+            && word[p - 2].ch.is_alphanumeric()
+            && b.ch.is_alphabetic();
+        let soft = a.ch == SOFT_HYPHEN && a.advance.abs() < 1e-9;
+        if hyphen || soft {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The line break inside a paragraph (Shift+Enter): U+2028 LINE SEPARATOR.
 const LINE_BREAK: char = '\u{2028}';
 
@@ -7971,6 +8126,25 @@ impl<'a> Breaker<'a> {
         !self.empty_pending && self.i >= self.words.len()
     }
 
+    /// The width of what the next line has to take at least: the next
+    /// word up to the first place it may break without hyphenation
+    /// (see [`natural_breaks`]), its trailing space left out.
+    fn next_piece_width(&self) -> f64 {
+        let word = match &self.tail {
+            Some(t) => t.as_slice(),
+            None => match self.words.get(self.i) {
+                Some(w) => w.as_slice(),
+                None => return 0.0,
+            },
+        };
+        let end = natural_breaks(word).first().copied().unwrap_or(word.len());
+        word[..end]
+            .iter()
+            .filter(|g| g.ch != ' ' && g.ch != LINE_BREAK)
+            .map(|g| g.advance)
+            .sum()
+    }
+
     /// The next glyph to place.
     fn peek(&self) -> Option<&Glyph> {
         match &self.tail {
@@ -8051,37 +8225,62 @@ impl<'a> Breaker<'a> {
                 }
                 continue;
             }
-            // Try hyphenating the word.
-            if self.hyphenate || line.is_empty() {
+            // Try breaking the word: after a hyphen or a soft hyphen in
+            // it, at its hyphenation points, or anywhere when it does not
+            // fit a line of its own.
+            let natural = natural_breaks(&word);
+            if self.hyphenate || line.is_empty() || !natural.is_empty() {
                 let text: String = word.iter().map(|g| g.ch).collect();
-                let points = if self.hyphenate {
-                    hyphen::break_points(text.trim_end())
-                } else {
-                    // Forced break inside an over-long word: any position.
-                    (1..word.len()).collect()
+                let mut points = natural.clone();
+                if self.hyphenate {
+                    points.extend(hyphen::break_points(text.trim_end()));
+                }
+                points.sort_unstable();
+                points.dedup();
+                // A hyphen is drawn at the end of the line after a soft
+                // hyphen and after a hyphenation point; a word that breaks
+                // after its own hyphen shows only that one.
+                let shown = |p: usize| -> bool {
+                    match word.get(p.wrapping_sub(1)).map(|g| g.ch) {
+                        Some(SOFT_HYPHEN) => true,
+                        Some('-') => false,
+                        _ => self.hyphenate,
+                    }
                 };
-                let mut best: Option<usize> = None;
-                for p in points {
-                    if p == 0 || word.get(p).is_none_or(|g| g.joins) {
-                        continue;
+                let fits = |points: &[usize], show: &dyn Fn(usize) -> bool| -> Option<usize> {
+                    let mut best: Option<usize> = None;
+                    for &p in points {
+                        if p == 0 || word.get(p).is_none_or(|g| g.joins) {
+                            continue;
+                        }
+                        let head = &word[..p];
+                        let hy = if show(p) {
+                            head.last()
+                                .and_then(|g| g.hyphen_after.as_ref())
+                                .map(|h| h.advance)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        if trimmed(&[line.as_slice(), head].concat()) + hy <= avail {
+                            best = Some(p);
+                        } else {
+                            break;
+                        }
                     }
-                    let head = &word[..p];
-                    let hy = head
-                        .last()
-                        .and_then(|g| g.hyphen_after.as_ref())
-                        .map(|h| h.advance)
-                        .unwrap_or(0.0);
-                    let w = trimmed(&[line.as_slice(), head].concat())
-                        + if self.hyphenate { hy } else { 0.0 };
-                    if w <= avail {
-                        best = Some(p);
-                    } else {
-                        break;
-                    }
+                    best
+                };
+                let mut best = fits(&points, &shown);
+                let mut show = best.is_some_and(shown);
+                if best.is_none() && line.is_empty() && !self.hyphenate {
+                    // Forced break inside an over-long word: any position.
+                    let any: Vec<usize> = (1..word.len()).collect();
+                    best = fits(&any, &|_| false);
+                    show = false;
                 }
                 if let Some(p) = best {
                     let head = word[..p].to_vec();
-                    let hyphen = if self.hyphenate {
+                    let hyphen = if show {
                         head.last().and_then(|g| g.hyphen_after.clone())
                     } else {
                         None
@@ -8207,7 +8406,6 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
     if !collect {
         return;
     }
-    let path = a * g.path.as_ref().clone();
     match &g.src {
         Some(src) => out.glyphs.push(PlacedGlyph {
             font: src.font.clone(),
@@ -8216,11 +8414,17 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
             text: src.text.clone(),
             span: g.span,
             char_idx: g.char_idx,
-            path,
+            path: a * g.path.as_ref().clone(),
             exact: src.exact,
         }),
-        None => out.rest.extend(path.elements().iter().copied()),
+        None => extend_moved(&mut out.rest, a, &g.path),
     }
+}
+
+/// Add `path` moved by `a` to `out`, reading the cached glyph in place
+/// rather than copying it first (#6083).
+fn extend_moved(out: &mut BezPath, a: Affine, path: &BezPath) {
+    out.extend(path.elements().iter().map(|&el| a * el));
 }
 
 /// How a letter centred at the point `at` of the path with unit direction
@@ -8406,6 +8610,50 @@ fn decoration_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6225: a family whose bold face keeps the regular weight (400) in
+    /// its OS/2 table and says Bold only in its names: regular text takes
+    /// the face named Regular, whichever of the two was loaded first;
+    /// bold text keeps the bold one.
+    #[test]
+    fn regular_text_takes_the_face_named_regular_when_bold_claims_400() {
+        let data = std::sync::Arc::new(
+            include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Bold.ttf").to_vec(),
+        );
+        let face = |ps: &str| fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(data.clone()),
+            index: 0,
+            families: vec![(
+                "Weissenhof Test".into(),
+                fontdb::Language::English_UnitedStates,
+            )],
+            post_script_name: ps.into(),
+            style: fontdb::Style::Normal,
+            weight: fontdb::Weight(400),
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        };
+        let mut db = fontdb::Database::new();
+        let bold = db.push_face_info(face("WeissenhofTest-Bold"));
+        let regular = db.push_face_info(face("WeissenhofTest-Regular"));
+        let q = fontdb::Query {
+            families: &[fontdb::Family::Name("Weissenhof Test")],
+            weight: fontdb::Weight(400),
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        };
+        let found = db.query(&q).expect("a face");
+        assert_eq!(own_weight_face(&db, "Weissenhof Test", found, 400), regular);
+        assert_eq!(own_weight_face(&db, "Weissenhof Test", found, 700), bold);
+        assert_eq!(own_weight_face(&db, "weissenhof test", bold, 400), regular);
+        assert_eq!(
+            postscript_weight("WeissenhofGrotesk-MediumItalic"),
+            Some(500)
+        );
+        assert_eq!(postscript_weight("WeissenhofGrotesk-Italic"), Some(400));
+        assert_eq!(postscript_weight("Arial"), None);
+    }
 
     /// #3371: a private-use character missing from its face is not looked
     /// for in every installed font; other characters still are.
@@ -8829,6 +9077,124 @@ mod tests {
         assert_eq!(a.lines[0].starts, b.lines[0].starts);
     }
 
+    /// Text put inside a speech balloon keeps its lines in the balloon's
+    /// body: the first line just the inset below the top, no line in the
+    /// narrow tail, no word cut letter by letter to fill it (discussion
+    /// #5749).
+    #[test]
+    fn text_inside_a_balloon_stays_out_of_its_tail() {
+        if !has_fonts() {
+            return;
+        }
+        // Body 70 x 32 mm from the frame's top, a tail 10 mm below it.
+        let mut balloon = BezPath::new();
+        balloon.move_to((0.0, 0.0));
+        balloon.line_to((70.0, 0.0));
+        balloon.line_to((70.0, -32.0));
+        balloon.line_to((36.0, -32.0));
+        balloon.line_to((30.0, -42.0));
+        balloon.line_to((28.0, -32.0));
+        balloon.line_to((0.0, -32.0));
+        balloon.close_path();
+        let region = WrapRegion::inside_path(&balloon, 1.0).expect("region");
+        let mut para = ParagraphStyle::default();
+        para.flow = tracedraw_core::text_flow::FrameFlow::new(vec![region], None);
+        let text = "WE SHOULD USE MORE EFFICIENT MEASURES IN USER ACCOUNTS \
+                    AND LESS ADVERTISING EVERYWHERE PLEASE";
+        let mut big = span(text);
+        big.size_pt = 16.0;
+        let lay = fonts().layout(&TextRequest {
+            spans: &[big],
+            frame: Some(Size::new(70.0, 42.0)),
+            align: TextAlign::Center,
+            para: &para,
+            on_path: None,
+        });
+        if lay.glyphs == 0 {
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let first = &lay.lines[0];
+        assert!(
+            first.baseline + first.ascent > -1.6,
+            "first line top {}",
+            first.baseline + first.ascent
+        );
+        for l in &lay.lines {
+            if l.start_char >= l.end_char {
+                continue;
+            }
+            assert!(
+                l.baseline - l.descent >= -33.0 - 1e-6,
+                "a line in the tail: {} {}",
+                l.baseline,
+                l.descent
+            );
+            let before = l.start_char.checked_sub(1).and_then(|i| chars.get(i));
+            assert!(
+                before.is_none_or(|c| *c == ' '),
+                "a word cut at {}: {:?}",
+                l.start_char,
+                chars.get(l.start_char..l.end_char.min(chars.len()))
+            );
+        }
+    }
+
+    /// A word breaks after its hyphen and at a soft hyphen, the soft one
+    /// drawing a hyphen at the end of its line, with hyphenation off
+    /// (discussion #5749: "EFFICIENT ANTI-" over "ADBLOCK", "SER-" over
+    /// "VICE" in a .cdr's speech balloons).
+    #[test]
+    fn words_break_after_their_hyphens_and_at_soft_hyphens() {
+        if !has_fonts() {
+            return;
+        }
+        let para = ParagraphStyle::default();
+        let lay = |text: &str, width: f64| {
+            fonts().layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(width, 100.0)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let wide = lay("WE ANTI-ADBLOCK", 500.0);
+        if wide.glyphs == 0 {
+            return;
+        }
+        let w = |t: &str| lay(t, 500.0).path.bounding_box().width();
+        // Room for "WE ANTI-" but not the whole word.
+        let room = (w("WE ANTI-") + w("WE ANTI-ADBLOCK")) / 2.0;
+        let hard = lay("WE ANTI-ADBLOCK", room);
+        let starts: Vec<usize> = hard.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 8], "breaks after the hyphen");
+        // A hyphen before a digit is a minus or a range: it holds.
+        let nums = lay("WE 2024-2025", (w("WE 2024-") + w("WE 2024-2025")) / 2.0);
+        let starts: Vec<usize> = nums.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 3]);
+        // A soft hyphen breaks too, and draws a hyphen only there.
+        let soft = lay("WE SER\u{AD}VICES", room.min(w("WE SERVICES") - 0.5));
+        let starts: Vec<usize> = soft.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 7], "breaks at the soft hyphen");
+        let one = lay("WE SER\u{AD}VICES", 500.0);
+        assert_eq!(one.lines.len(), 1);
+        assert!(
+            (one.path.bounding_box().width() - w("WE SERVICES")).abs() < 0.05,
+            "no hyphen drawn inside a line: {} {}",
+            one.path.bounding_box().width(),
+            w("WE SERVICES")
+        );
+        let first = soft.lines[0].end_char;
+        assert!(first >= 6, "{first}");
+        assert!(
+            soft.path.bounding_box().width() > w("WE SER") + 0.3,
+            "a hyphen at the end of the line: {} {}",
+            soft.path.bounding_box().width(),
+            w("WE SER")
+        );
+    }
+
     /// Shift+Enter puts a line break (U+2028) in the paragraph: the line
     /// ends there and the next one starts under it, with no first-line
     /// indent and no space before, and nothing is drawn for the break
@@ -9241,6 +9607,77 @@ mod tests {
             ..req
         });
         assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
+    }
+
+    /// Four threads asking at once for the same text nobody laid out
+    /// yet share one layout (#6082: each made its own).
+    #[test]
+    fn concurrent_first_requests_share_one_layout() {
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("four at once 6082 four at once 6082 four at once")];
+        let frame = Some(tracedraw_core::geometry::Size::new(25.0, 60.0));
+        let req = TextRequest {
+            spans: &spans,
+            frame,
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let start = std::sync::Barrier::new(4);
+        let got: Vec<Arc<TextLayout>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        f.layout_shared(&TextRequest {
+                            spans: &spans,
+                            frame,
+                            align: TextAlign::Left,
+                            para: &para,
+                            on_path: None,
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("thread")).collect()
+        });
+        assert!(got.iter().all(|l| Arc::ptr_eq(l, &got[0])));
+        assert!(Arc::ptr_eq(&got[0], &f.layout_shared(&req)));
+    }
+
+    /// The lines the core asks for (character backgrounds, the caret's
+    /// line) come from the shared layout, not a new one each time
+    /// (#6065), and are its lines.
+    #[test]
+    fn the_lines_asked_for_come_from_the_shared_layout() {
+        install();
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("lines from the shared layout 6065")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(30.0, 40.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let lines = tracedraw_core::document::text_outline::lines(&req).expect("lines");
+        assert!(f.is_laid(&req), "the lines' layout is kept");
+        let shared = f.layout_shared(&req);
+        let want: Vec<_> = shared
+            .lines
+            .iter()
+            .filter(|l| l.start_char < shared.fitted_chars || shared.fitted_chars == 0)
+            .collect();
+        assert_eq!(lines.len(), want.len());
+        for (got, want) in lines.iter().zip(want) {
+            assert_eq!((got.start_char, got.end_char), (want.start_char, want.end_char));
+            assert_eq!(got.baseline, want.baseline);
+            assert_eq!(got.edges, want.edges);
+        }
     }
 
     #[test]
@@ -11906,6 +12343,50 @@ mod tests {
         assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
     }
 
+    /// #6083: the key, written as raw numbers rather than formatted
+    /// text, still tells apart texts that lay out differently: fractional
+    /// sizes and frames, where one span ends and the next begins, and
+    /// where one feature name ends and the next begins.
+    #[test]
+    fn cache_keys_keep_fractions_and_span_ends_apart() {
+        let para = ParagraphStyle::default();
+        let key = |spans: &[TextSpan], frame: Option<Size>| {
+            FontSystem::cache_key(&TextRequest { spans, frame, align: TextAlign::Left, para: &para, on_path: None })
+        };
+        let one = |t: &str, size: f64| TextSpan::new(t, "Sans", size);
+        let base = key(&[one("abc", 12.0)], None);
+        assert_eq!(base, key(&[one("abc", 12.0)], None));
+        assert_ne!(base, key(&[one("abc", 12.000_001)], None));
+        assert_ne!(base, key(&[one("abc", 12.0)], Some(Size::new(30.0, 40.0))));
+        assert_ne!(
+            key(&[one("abc", 12.0)], Some(Size::new(30.0, 40.0))),
+            key(&[one("abc", 12.0)], Some(Size::new(30.0, 40.000_001)))
+        );
+        assert_ne!(
+            key(&[one("ab", 12.0), one("c", 12.0)], None),
+            key(&[one("a", 12.0), one("bc", 12.0)], None)
+        );
+        assert_ne!(key(&[one("abc", 12.0)], None), key(&[one("ab", 12.0), one("c", 12.0)], None));
+        let mut a = one("abc", 12.0);
+        a.font_family = "Sans A".into();
+        let mut b = one("abc", 12.0);
+        b.font_family = "Sans".into();
+        b.text = " Aabc".into();
+        assert_ne!(key(&[a.clone()], None), key(&[b], None));
+        let mut f1 = a.clone();
+        f1.features = vec!["smcp".into(), "liga".into()];
+        let mut f2 = a.clone();
+        f2.features = vec!["smcpliga".into()];
+        assert_ne!(key(&[f1], None), key(&[f2], None));
+        let mut l = a.clone();
+        l.layout_only = true;
+        assert_ne!(key(&[a.clone()], None), key(&[l.clone()], None));
+        let unpainted = |spans: &[TextSpan]| {
+            FontSystem::key_of(&TextRequest { spans, frame: None, align: TextAlign::Left, para: &para, on_path: None }, false, tracedraw_core::default_tab_step().to_bits())
+        };
+        assert_eq!(unpainted(&[a]), unpainted(&[l]));
+    }
+
     /// #4953: the parts of one text painted in different colours (the
     /// layout part and each paint part) are shaped once.
     #[test]
@@ -11926,6 +12407,38 @@ mod tests {
         assert_eq!(f.shaped.lock().expect("shaped").map.len(), 1);
         assert_eq!(a.bounds, b.bounds);
         assert_eq!(a.fitted_chars, b.fitted_chars);
+    }
+
+    #[test]
+    fn prepared_outline_keys_match_exact_lookups_and_keep_paint_parts_distinct() {
+        let fonts = system_with(&[SELAWIK]);
+        let family = fonts.families().first().cloned().expect("family");
+        let para = ParagraphStyle::default();
+        let mut spans = [
+            TextSpan::new("One\t", &family, 10.0),
+            TextSpan::new("two", &family, 10.0),
+        ];
+        spans[1].italic = true;
+        let mut paint_part = spans.clone();
+        paint_part[0].layout_only = true;
+        let first = TextRequest {
+            spans: &spans,
+            frame: Some(Size::new(80.0, 30.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        let second = TextRequest { spans: &paint_part, ..first };
+        let tab_step = tracedraw_core::default_tab_step().to_bits();
+        let first_key = FontSystem::key_of(&first, true, tab_step);
+        let second_key = FontSystem::key_of(&second, true, tab_step);
+        assert_ne!(first_key, second_key);
+        let different_tab_step = (f64::from_bits(tab_step) + 1.0).to_bits();
+        assert_ne!(first_key, FontSystem::key_of(&first, true, different_tab_step));
+        for (req, key) in [(first, first_key), (second, second_key)] {
+            assert_eq!(fonts.measured_keyed(&req, key), fonts.measured(&req));
+            assert!(Arc::ptr_eq(&fonts.cached_keyed(&req, key).0, &fonts.outline_cached(&req)));
+        }
     }
 
     /// #4944: measuring texts for their bounds never pushes a drawn

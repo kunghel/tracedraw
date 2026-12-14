@@ -351,6 +351,7 @@ fn read_document(
     if lower.ends_with(".cdr")
         || lower.ends_with(".cdt")
         || lower.ends_with(".cdrt")
+        || lower.ends_with(".csl")
         || lower.ends_with(".cmx")
     {
         tracedraw_cdr::open(path)
@@ -767,6 +768,7 @@ fn main() -> ExitCode {
                     if lower.ends_with(".cdr")
                         || lower.ends_with(".cdt")
                         || lower.ends_with(".cdrt")
+                        || lower.ends_with(".csl")
                         || lower.ends_with(".cmx")
                     {
                         let _ = tracedraw_cdr::open_bytes(&m, "stress");

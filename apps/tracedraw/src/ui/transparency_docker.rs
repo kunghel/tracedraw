@@ -127,7 +127,7 @@ impl TransparencyType {
                         front: Color::WHITE,
                         back: Color::BLACK,
                         size_mm: 10.0,
-                        placement: Default::default(),
+                        placement: tracedraw_core::style::PatternPlacement::with_object(),
                     })
                 })
                 .collect(),
@@ -337,7 +337,7 @@ fn bitmap_presets() -> Vec<Fill> {
                 width_px: N,
                 height_px: N,
                 size_mm: 10.0,
-                placement: Default::default(),
+                placement: tracedraw_core::style::PatternPlacement::with_object(),
             }))
         })
         .collect()

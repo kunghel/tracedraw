@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod text_outline {
     use super::{ParagraphStyle, TextAlign, TextOnPath, TextSpan};
     use crate::geometry::BezPath;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     /// Everything the text engine needs to lay out one text object.
     pub struct TextRequest<'a> {
@@ -25,15 +25,89 @@ pub mod text_outline {
         pub on_path: Option<&'a TextOnPath>,
     }
 
+    impl<'a> TextRequest<'a> {
+        pub fn from_kind(kind: &'a super::ShapeKind) -> Option<Self> {
+            let super::ShapeKind::Text { spans, frame, align, para, on_path, .. } = kind else {
+                return None;
+            };
+            Some(Self { spans, frame: *frame, align: *align, para, on_path: on_path.as_ref() })
+        }
+    }
+
+    /// An outline lookup key for the same immutable text request.
+    #[derive(Clone, Copy)]
+    pub struct PreparedKey {
+        key: u128,
+        tab_step: u64,
+    }
+
+    type Keyer = fn(&TextRequest, u64) -> u128;
+    type PreparedOutliner = fn(&TextRequest, u128) -> BezPath;
+    type PreparedBounder = fn(&TextRequest, u128) -> Option<crate::geometry::Rect>;
+
+    struct PreparedLookups {
+        key: Keyer,
+        outline: PreparedOutliner,
+        bounds: PreparedBounder,
+    }
+
+    static PREPARED: OnceLock<PreparedLookups> = OnceLock::new();
+
+    pub fn set_prepared(key: Keyer, outline: PreparedOutliner, bounds: PreparedBounder) {
+        let _ = PREPARED.set(PreparedLookups { key, outline, bounds });
+    }
+
+    pub fn prepare_key(req: &TextRequest) -> Option<PreparedKey> {
+        let lookups = PREPARED.get()?;
+        let tab_step = super::default_tab_step().to_bits();
+        Some(PreparedKey { key: (lookups.key)(req, tab_step), tab_step })
+    }
+
+    fn prepared_lookup(key: Option<PreparedKey>) -> Option<(&'static PreparedLookups, u128)> {
+        let key = key?;
+        if key.tab_step != super::default_tab_step().to_bits() {
+            return None;
+        }
+        Some((PREPARED.get()?, key.key))
+    }
+
     type Outliner = fn(&TextRequest) -> BezPath;
-    static OUTLINER: OnceLock<Outliner> = OnceLock::new();
+    type SharedOutliner = fn(&TextRequest) -> Arc<BezPath>;
+
+    enum OutlineProvider {
+        Owned(Outliner),
+        Shared(SharedOutliner),
+    }
+
+    static OUTLINER: OnceLock<OutlineProvider> = OnceLock::new();
 
     pub fn set(f: Outliner) {
-        let _ = OUTLINER.set(f);
+        let _ = OUTLINER.set(OutlineProvider::Owned(f));
+    }
+
+    /// Register an outliner that can lend the cached path to a renderer.
+    pub fn set_shared(f: SharedOutliner) {
+        let _ = OUTLINER.set(OutlineProvider::Shared(f));
     }
 
     pub fn outline(req: &TextRequest) -> Option<BezPath> {
-        OUTLINER.get().map(|f| f(req))
+        Some(match OUTLINER.get()? {
+            OutlineProvider::Owned(read) => read(req),
+            OutlineProvider::Shared(read) => read(req).as_ref().clone(),
+        })
+    }
+
+    /// Read the engine's cached outline without making an owned path.
+    pub fn shared_outline(req: &TextRequest) -> Option<Arc<BezPath>> {
+        let OutlineProvider::Shared(read) = OUTLINER.get()? else { return None; };
+        Some(read(req))
+    }
+
+    pub fn outline_with_key(req: &TextRequest, key: Option<PreparedKey>) -> Option<BezPath> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return Some((lookups.outline)(req, key));
+        }
+        outline(req)
     }
 
     type Bounder = fn(&TextRequest) -> Option<crate::geometry::Rect>;
@@ -57,6 +131,16 @@ pub mod text_outline {
     /// asked for its outline a second time (#4952).
     pub fn measured_bounds(req: &TextRequest) -> Option<Option<crate::geometry::Rect>> {
         BOUNDER.get().map(|f| f(req))
+    }
+
+    pub(super) fn bounds_with_key(
+        req: &TextRequest,
+        key: Option<PreparedKey>,
+    ) -> Option<crate::geometry::Rect> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return (lookups.bounds)(req, key);
+        }
+        bounds(req)
     }
 
     /// One laid-out line: the characters it holds (indexes in the
@@ -372,8 +456,28 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
             Affine::IDENTITY
         };
     let mut out: Vec<(Rect, Fill)> = frame_bg.into_iter().collect();
+    span_backgrounds(spans, &lines, to_local, &mut out);
+    out
+}
+
+/// The rectangles behind the painted characters of `spans` laid out in
+/// `lines`, in local space by `to_local`, added to `out` in the order of
+/// the spans and lines.
+fn span_backgrounds(
+    spans: &[TextSpan],
+    lines: &[text_outline::Line],
+    to_local: Affine,
+    out: &mut Vec<(Rect, Fill)>,
+) {
     let mut stretches = Vec::new();
     let mut span_start = 0usize;
+    // Lines in order, each starting where none before it ends, let a span
+    // look only at the lines it can reach (#6081: every span checked
+    // every line, 5 million checks for 5,000 painted letters on 1,000
+    // lines); others are all looked at.
+    let ordered = lines
+        .windows(2)
+        .all(|w| w[0].start_char <= w[0].end_char && w[0].end_char <= w[1].start_char);
     for sp in spans {
         let n = sp.char_count();
         let (from, to) = (span_start, span_start + n);
@@ -381,7 +485,14 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
         let Some(fill) = &sp.background else {
             continue;
         };
-        for line in &lines {
+        let reach: &[text_outline::Line] = if ordered {
+            let first = lines.partition_point(|l| l.end_char <= from);
+            let last = first + lines[first..].partition_point(|l| l.start_char < to);
+            &lines[first..last]
+        } else {
+            lines
+        };
+        for line in reach {
             let a = from.max(line.start_char);
             let b = to.min(line.end_char);
             if b <= a {
@@ -397,11 +508,10 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
                     x1,
                     line.baseline + line.ascent,
                 );
-                out.push(((to_local * r.to_path(0.01)).bounding_box(), fill.clone()));
+                out.push((to_local.transform_rect_bbox(r), fill.clone()));
             }
         }
     }
-    out
 }
 
 /// Paragraph text as one artistic text a laid-out line, each placed where
@@ -4461,6 +4571,19 @@ pub fn beside_picture(e: &crate::live::Effect) -> bool {
     matches!(e, crate::live::Effect::Blend { .. })
 }
 
+/// A live effect that mixes the object with what lies beneath it: a
+/// transparency in a merge mode other than Normal. With bitmap effects
+/// on the object it is left out of the picture, which is drawn on
+/// nothing, and kept on the picture in the drawing, where there is a
+/// backdrop to mix with (#6144: every mode but Invert looked like Normal).
+pub fn mixes_with_backdrop(e: &crate::live::Effect) -> bool {
+    matches!(
+        e,
+        crate::live::Effect::Transparency { merge, .. }
+            if *merge != crate::live::MergeMode::Normal
+    )
+}
+
 /// The lengths the transform gives the object's x and y unit vectors.
 pub fn transform_scale(t: Affine) -> (f64, f64) {
     let c = t.as_coeffs();
@@ -4687,12 +4810,14 @@ impl Shape {
         plain.raster_fx = None;
         plain.effects.retain(beside_picture);
         let ev = crate::live::evaluate(&plain);
+        let ev_above = ev.above.len();
         let mut children = ev.below;
-        children.push(pic);
         children.extend(ev.above);
         for c in &mut children {
             c.effects.clear();
         }
+        // The picture keeps the merge mode it is drawn with (#6144).
+        children.insert(children.len() - ev_above, pic);
         let mut group = Shape::new(self.id, ShapeKind::Group { children });
         group.visible = self.visible;
         Some(group)
@@ -4720,7 +4845,9 @@ impl Shape {
         s.extra_strokes.clear();
         s.fill_looks = None;
         s.shadow = None;
-        s.effects.clear();
+        // A merge mode mixes the picture with what lies beneath it in the
+        // drawing; the picture itself is made without it (#6144).
+        s.effects.retain(mixes_with_backdrop);
         s.parked_effects.clear();
         s.opacity = 1.0;
         Some(s)
@@ -5343,6 +5470,11 @@ impl Shape {
     /// Outline of the shape in local coordinates. Text and groups return an
     /// approximation (bounds box) until the type engine exists.
     pub fn local_path(&self) -> BezPath {
+        self.local_path_with_text_key(None)
+    }
+
+    /// Use an outline key prepared for this same immutable text object.
+    pub fn local_path_with_text_key(&self, key: Option<text_outline::PreparedKey>) -> BezPath {
         match &self.kind {
             ShapeKind::Rect {
                 rect,
@@ -5386,7 +5518,7 @@ impl Shape {
                     para,
                     on_path: on_path.as_ref(),
                 };
-                if let Some(p) = text_outline::outline(&req) {
+                if let Some(p) = text_outline::outline_with_key(&req, key) {
                     if on_path.is_some() {
                         return Affine::translate(origin.to_vec2()) * p;
                     }
@@ -6021,7 +6153,7 @@ impl Shape {
     /// for other objects. Asking for the outline itself copies all of its
     /// points, which in a drawing of long, large text took most of every
     /// frame: the box is asked for many times a frame (#802).
-    fn text_bounds(&self) -> Option<Rect> {
+    fn text_bounds(&self, key: Option<text_outline::PreparedKey>) -> Option<Rect> {
         let ShapeKind::Text {
             spans,
             origin,
@@ -6051,7 +6183,7 @@ impl Shape {
         if b.abs() > 1e-12 * scale || c.abs() > 1e-12 * scale {
             return None;
         }
-        let r = text_outline::bounds(&req)?;
+        let r = text_outline::bounds_with_key(&req, key)?;
         let (p, q) = (m * Point::new(r.x0, r.y0), m * Point::new(r.x1, r.y1));
         let out = Rect::from_points(p, q);
         (out.x0.is_finite() && out.y0.is_finite() && out.x1.is_finite() && out.y1.is_finite())
@@ -6060,6 +6192,15 @@ impl Shape {
 
     pub fn bounds(&self) -> Rect {
         self.bounds_under(Affine::IDENTITY)
+    }
+
+    /// The ordinary bounds of the text that supplied this immutable key.
+    pub fn bounds_with_text_key(&self, key: text_outline::PreparedKey) -> Rect {
+        if matches!(self.kind, ShapeKind::Text { .. }) {
+            self.own_bounds(Some(key))
+        } else {
+            self.bounds()
+        }
     }
 
     /// A box, in the shape's own coordinates, that paragraph text cannot
@@ -6224,7 +6365,7 @@ impl Shape {
                     .reduce(|a, b| a.union(b))
                     .unwrap_or_else(|| (outer * self.page_path()).bounding_box())
             }
-            _ if outer == Affine::IDENTITY => self.own_bounds(),
+            _ if outer == Affine::IDENTITY => self.own_bounds(None),
             // A curve's box from its own segments, each placed as it is
             // measured: the whole curve was copied (and copied again with
             // its transformation) for every box asked for, a cost on long
@@ -6233,13 +6374,13 @@ impl Shape {
             _ => {
                 let mut c = self.clone();
                 c.transform = outer * c.transform;
-                c.own_bounds()
+                c.own_bounds(None)
             }
         }
     }
 
     /// [`Shape::bounds`] of an object that is not a group.
-    fn own_bounds(&self) -> Rect {
+    fn own_bounds(&self, key: Option<text_outline::PreparedKey>) -> Rect {
         match &self.kind {
             ShapeKind::Text {
                 origin,
@@ -6254,10 +6395,10 @@ impl Shape {
                     origin.y + f.height.max(0.0),
                 );
                 let fb = (self.transform * frame.to_path(0.01)).bounding_box();
-                if let Some(tb) = self.text_bounds() {
+                if let Some(tb) = self.text_bounds(key) {
                     return tb.union(fb);
                 }
-                let path = self.page_path();
+                let path = self.transform * self.local_path_with_text_key(key);
                 if path.elements().is_empty() {
                     fb
                 } else {
@@ -6265,8 +6406,8 @@ impl Shape {
                 }
             }
             ShapeKind::Text { .. } => self
-                .text_bounds()
-                .unwrap_or_else(|| self.page_path().bounding_box()),
+                .text_bounds(key)
+                .unwrap_or_else(|| (self.transform * self.local_path_with_text_key(key)).bounding_box()),
             ShapeKind::Path { path, .. } => path_bounds_under(path, self.transform),
             // A rectangle, a whole ellipse, a bitmap, a table or a
             // symbol's box is known without an outline; a move, scale or
@@ -10110,6 +10251,72 @@ mod index_keys {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only the lines a painted span reaches are looked at (#6081), and
+    /// the rectangles are those every line looked at gave, in the same
+    /// order, lines out of order (all looked at) included.
+    #[test]
+    fn span_backgrounds_match_a_scan_of_every_line() {
+        use text_outline::Line;
+        let lines: Vec<Line> = (0..40)
+            .map(|i| {
+                let start = i * 11;
+                let xs: Vec<f64> = (0..=10).map(|c| c as f64 * 2.5 + 0.3 * i as f64).collect();
+                Line {
+                    start_char: start,
+                    end_char: start + 10,
+                    x: 0.0,
+                    baseline: -6.0 * i as f64,
+                    ascent: 4.0,
+                    descent: 1.0,
+                    edges: xs.clone(),
+                    starts: xs[..10].to_vec(),
+                    ends: xs[1..].iter().map(|x| x - 0.2).collect(),
+                    col_x: 0.0,
+                }
+            })
+            .collect();
+        let mut spans = Vec::new();
+        for k in 0..200 {
+            let mut sp = TextSpan::new(if k % 7 == 0 { "abcdefgh" } else { "a" }, "Sans", 12.0);
+            if k % 3 != 1 {
+                sp.background = Some(Fill::Solid(crate::Color::rgb8(k as u8, 40, 90)));
+            }
+            spans.push(sp);
+        }
+        let to_local = Affine::new([0.9, 0.1, -0.2, 1.1, 5.0, -3.0]);
+        let scan = |lines: &[Line]| {
+            let mut out = Vec::new();
+            let mut stretches = Vec::new();
+            let mut at = 0usize;
+            for sp in &spans {
+                let (from, to) = (at, at + sp.char_count());
+                at = to;
+                let Some(fill) = &sp.background else { continue };
+                for line in lines {
+                    let (a, b) = (from.max(line.start_char), to.min(line.end_char));
+                    if b <= a {
+                        continue;
+                    }
+                    line.stretches(a, b, &mut stretches);
+                    for &(x0, x1) in &stretches {
+                        let r = Rect::new(x0, line.baseline - line.descent, x1, line.baseline + line.ascent);
+                        out.push(((to_local * r.to_path(0.01)).bounding_box(), fill.clone()));
+                    }
+                }
+            }
+            out
+        };
+        let mut got = Vec::new();
+        span_backgrounds(&spans, &lines, to_local, &mut got);
+        assert!(got.len() > 100);
+        assert_eq!(got, scan(&lines));
+        let mut turned = lines.clone();
+        turned.reverse();
+        let mut got = Vec::new();
+        span_backgrounds(&spans, &turned, to_local, &mut got);
+        assert_eq!(got, scan(&turned));
+    }
 
     /// Discussion #1918: new texts count % of the character height from
     /// 1.2 times the size; older texts (and files without the flag) from

@@ -260,6 +260,45 @@ fn in_model_of(like: Color, c: Color) -> Color {
     }
 }
 
+/// A harmony rule given to several picked styles that are not one
+/// harmony (#6117: with every style of New from document ticked, a rule
+/// button left them as they were and added a harmony of near-black
+/// colours made from the black base colour): they become a new harmony
+/// named `name` with the rule, its base the most colourful of them (the
+/// strongest and brightest), so their objects follow the rule's colours.
+pub fn rule_on(styles: &[ColorStyle], picked: &[usize], name: &str, rule: crate::palette::Harmony) -> Change {
+    let mut picked: Vec<usize> = picked.iter().copied().filter(|&i| i < styles.len()).collect();
+    picked.sort_unstable();
+    picked.dedup();
+    let taken = harmonies(styles);
+    let name = if taken.iter().any(|t| t == name) {
+        fresh_name(name, &taken)
+    } else {
+        name.to_string()
+    };
+    let colourful = |i: usize| {
+        let (_, s, b) = styles[i].color.to_hsb();
+        s * b
+    };
+    let base = picked
+        .iter()
+        .copied()
+        .fold(None::<usize>, |best, i| match best {
+            Some(b) if colourful(b) >= colourful(i) => Some(b),
+            _ => Some(i),
+        });
+    let mut st = group(styles, &picked, &name).styles;
+    if let Some(base) = base {
+        let at = members(&st, &name);
+        let from = at.iter().copied().find(|&j| st[j].name == styles[base].name && st[j].color == styles[base].color);
+        if let (Some(&first), Some(from)) = (at.first(), from) {
+            let s = st.remove(from);
+            st.insert(first, s);
+        }
+    }
+    set_rule(&st, &name, rule)
+}
+
 /// Give a harmony another rule: its colours worked out again from its
 /// first one (the base), a style for each colour of the rule, the
 /// styles it had first keeping their names. The objects of a style kept
@@ -723,6 +762,41 @@ mod tests {
                 assert_ne!(g.styles[gi[a]].color, g.styles[gi[b]].color);
             }
         }
+    }
+
+    /// #6117: styles picked loose (New from document, then All), black
+    /// among them, take a rule as a harmony of their own, its base the
+    /// most colourful of them; no near-black harmony is added and their
+    /// objects follow the new colours.
+    #[test]
+    fn a_rule_on_loose_picked_styles_makes_them_its_harmony() {
+        let black = Color::rgb8(0, 0, 0);
+        let st = vec![
+            style("Black", black, None),
+            style("Red", red(), None),
+            style("Blue", blue(), None),
+            style("Kept", green(), None),
+        ];
+        let c = rule_on(&st, &[0, 1, 2], "Analogous", Harmony::Analogous);
+        assert_eq!(c.styles.len(), 4, "no style added");
+        let inside = members(&c.styles, "Analogous");
+        assert_eq!(inside.len(), 3);
+        assert_eq!(c.styles[inside[0]].color, red(), "the most colourful is the base");
+        let names: Vec<&str> = inside.iter().map(|&i| c.styles[i].name.as_str()).collect();
+        assert!(names.contains(&"Black") && names.contains(&"Blue"), "{names:?}");
+        let kept = c.styles.iter().find(|s| s.name == "Kept").expect("kept");
+        assert_eq!((kept.color, kept.harmony.clone()), (green(), None));
+        for &i in &inside[1..] {
+            let (h, s, _) = c.styles[i].color.to_hsb();
+            let (h0, _, _) = red().to_hsb();
+            let turn = (h - h0).rem_euclid(360.0).min((h0 - h).rem_euclid(360.0));
+            assert!(s > 0.2 && turn < 61.0, "{:?}", c.styles[i]);
+        }
+        assert!(c.pairs.iter().any(|(old, _)| *old == black));
+        assert!(c.pairs.iter().any(|(old, _)| *old == blue()));
+        // A name taken already gets a number.
+        let again = rule_on(&c.styles, &[3], "Analogous", Harmony::Analogous);
+        assert_eq!(members(&again.styles, "Analogous").len(), 3);
     }
 
     #[test]

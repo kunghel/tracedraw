@@ -2178,6 +2178,7 @@ mod tests {
     #[test]
     fn a_click_on_a_guideline_over_an_object_selects_the_guideline() {
         let mut app = app();
+        app.settings.treat_all_filled = true;
         let id = app
             .new_shape(tracedraw_core::ShapeKind::Rect {
                 rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 90.0, 90.0),

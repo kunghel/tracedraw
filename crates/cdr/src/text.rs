@@ -626,6 +626,10 @@ impl RunStyle {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StyleRec {
     pub parent: u32,
+    /// The sections the record holds: 1 fill and outline alone (a
+    /// graphic style), 2 with the character and paragraph settings, 3
+    /// with tabs and the rest (text styles).
+    pub sections: u32,
     pub style: RunStyle,
 }
 
@@ -985,7 +989,7 @@ fn read_stlt_set11(
                 }
             }
         }
-        out.push((style_id, StyleRec { parent, style }));
+        out.push((style_id, StyleRec { parent, sections: num, style }));
     }
     *exact = out.len() == num_records as usize && r.remaining() == 0;
     out

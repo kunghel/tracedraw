@@ -102,6 +102,7 @@ pub fn contour_controls_in(app: &mut App, ui: &mut Ui, wrap: bool) {
                     .range(0.0..=app.units.world_from_mm(1000.0))
                     .length_decimals(app.settings.precision.min(10) as usize)
                     .unit_mm(app.units.world_to_mm(1.0))
+                    .length_step(app.units.world_to_mm(1.0))
                     .suffix(format!(" {}", app.units.short()))
                     .width(76.0),
             )

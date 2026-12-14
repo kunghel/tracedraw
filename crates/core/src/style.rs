@@ -1282,6 +1282,17 @@ impl PatternPlacement {
         *self == PatternPlacement::default()
     }
 
+    /// The placement of a pattern given to an object in the program: as
+    /// [`PatternPlacement::default`], with the tiles following the
+    /// object (they move, scale and turn with it). The plain default stays
+    /// as it is for drawings saved without the field.
+    pub fn with_object() -> PatternPlacement {
+        PatternPlacement {
+            transform_with_object: true,
+            ..PatternPlacement::default()
+        }
+    }
+
     /// A placement with every value usable: nothing infinite, the shift
     /// within 0..100 percent, the tile size positive.
     pub fn sanitized(mut self) -> PatternPlacement {
@@ -3409,6 +3420,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn patterns_made_in_the_program_follow_their_object() {
+        let p = PatternPlacement::with_object();
+        assert!(p.transform_with_object);
+        assert_eq!(
+            PatternPlacement { transform_with_object: false, ..p },
+            PatternPlacement::default()
+        );
+        // Drawings saved without the field keep the page-anchored tiles.
+        assert!(!PatternPlacement::default().transform_with_object);
+    }
 
     /// A run of width nodes, each wider than the last, widens in one
     /// smooth sweep: the reach keeps climbing through every node instead

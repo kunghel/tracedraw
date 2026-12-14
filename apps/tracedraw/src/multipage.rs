@@ -419,8 +419,30 @@ impl App {
         }
         if on {
             self.page_sorter = false;
+            self.sorter_left_multipage = false;
         }
         self.fit_pending = true;
+    }
+
+    /// Open or close Page Overview. Opened from the Multipage View it
+    /// takes that view's place, and closing it brings the view back; it
+    /// did not open from there at all (#6159).
+    pub fn set_page_sorter(&mut self, on: bool) {
+        if on == self.page_sorter {
+            return;
+        }
+        if on {
+            self.sorter_left_multipage = self.multipage;
+            if self.multipage {
+                self.set_multipage(false);
+            }
+            self.page_sorter = true;
+        } else {
+            self.page_sorter = false;
+            if std::mem::take(&mut self.sorter_left_multipage) {
+                self.set_multipage(true);
+            }
+        }
     }
 
     /// The page at `index` made current: the layer picked in the Objects
@@ -490,6 +512,7 @@ impl App {
                 }
                 self.selection.clear();
                 self.focus.clear();
+                self.raster.borrow_mut().drop_focus_stash();
                 self.keep_picked_master_layer(index);
             }
             if restricted {
@@ -505,6 +528,7 @@ impl App {
         self.swap_page_pictures(before, page);
         self.selection.clear();
         self.focus.clear();
+        self.raster.borrow_mut().drop_focus_stash();
         self.keep_picked_master_layer(index);
         if restricted {
             self.sync_layer_ranges(None);
@@ -1627,6 +1651,34 @@ mod tests {
         assert!(renders(&app) >= at_rest + 3);
     }
 
+    /// #6159: Page Overview opens from the Multipage View, in its
+    /// place, and closing it goes back to the Multipage View.
+    #[test]
+    fn page_overview_opens_from_the_multipage_view_and_goes_back() {
+        let mut app = App::headless();
+        app.show_welcome = false;
+        for _ in 0..3 {
+            app.add_page();
+        }
+        app.page = app.doc().pages[0].id;
+        app.set_multipage(true);
+        app.set_page_sorter(true);
+        assert!(app.page_sorter && !app.multipage, "Page Overview shows");
+        app.set_page_sorter(false);
+        assert!(app.multipage && !app.page_sorter, "back to the Multipage View");
+        // Opened from the single page, it goes back to the single page.
+        app.set_multipage(false);
+        app.set_page_sorter(true);
+        app.set_page_sorter(false);
+        assert!(!app.multipage && !app.page_sorter);
+        // The Multipage View turned on over Page Overview takes its place.
+        app.set_page_sorter(true);
+        app.set_multipage(true);
+        assert!(app.multipage && !app.page_sorter);
+        app.set_multipage(false);
+        assert!(!app.page_sorter, "not back to Page Overview");
+    }
+
     /// The other pages' guidelines show in the Multipage View, each
     /// where its page sits in the grid and within that page; they used
     /// to show only while their page was the current one (#1448).
@@ -2003,6 +2055,7 @@ mod tests {
     #[test]
     fn the_facing_page_becomes_current_where_it_is() {
         let mut app = facing_app();
+        app.settings.treat_all_filled = true;
         // Going to another spread fits it when each page keeps its own
         // view (Same view on every page off).
         app.settings.same_view_on_every_page = false;
@@ -2078,6 +2131,7 @@ mod tests {
     #[test]
     fn objects_of_both_facing_pages_select_together() {
         let mut app = facing_app();
+        app.settings.treat_all_filled = true;
         app.set_facing_pages(true, PageSide::Right);
         app.fit_pending = false;
         let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
@@ -2177,6 +2231,7 @@ mod tests {
     #[test]
     fn objects_selected_across_the_spine_go_back_to_their_page() {
         let mut app = facing_app();
+        app.settings.treat_all_filled = true;
         app.set_facing_pages(true, PageSide::Right);
         app.fit_pending = false;
         let (p2, p3) = (app.doc().pages[1].id, app.doc().pages[2].id);
@@ -2478,6 +2533,7 @@ mod tests {
     #[test]
     fn a_press_picks_the_object_shown_whatever_page_holds_it() {
         let (mut app, first, second, reaching, off) = objects_off_their_pages();
+        app.settings.treat_all_filled = true;
         let r2 = app.multipage_layout()[1].1;
         // The first page's object, over the second page's paper.
         let on_reaching = app.view.to_screen(Point::new(r2.x0 + 10.0, 60.0));

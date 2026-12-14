@@ -1175,7 +1175,81 @@ pub fn tidy_stroke(base: &BezPath, now: &BezPath, accuracy: f64) -> BezPath {
         let (a, b) = (run.segments().next()?, run.segments().last()?);
         let (fa, fb) = (fitted.segments().next()?, fitted.segments().last()?);
         let same_ends = (fa.start() - a.start()).hypot() < 1e-6 && (fb.end() - b.end()).hypot() < 1e-6;
-        (same_ends && fitted.segments().count() < run.segments().count()).then_some(fitted)
+        // Only a fit that keeps to the stretch: over a long straight
+        // side with a dent in it the fit bowed the side out by several
+        // times the accuracy (#6155).
+        let close = same_ends && within(&fitted, run, accuracy * 4.0);
+        (close && fitted.segments().count() < run.segments().count()).then_some(fitted)
+    };
+    // The base's straight segments, to tell the straight stretches of a
+    // changed run that still lie where the stroke began.
+    let base_segs: Vec<PathSeg> = base.segments().filter(|s| matches!(s, PathSeg::Line(_))).collect();
+    let near = accuracy / 10.0;
+    let on_base = |q: Point| -> bool {
+        use kurbo::ParamCurveNearest as _;
+        base_segs.iter().any(|s| s.nearest(q, 1e-9).distance_sq <= near * near)
+    };
+    // A changed run in few curves: the straight stretches the nib left
+    // where they were stay straight lines, one line each, and only what
+    // lies between them is fitted again. Fitted whole, a straight side
+    // the nib dented bowed out up to its corners (#6155).
+    let tidy_run = |run: &BezPath| -> BezPath {
+        let segs: Vec<PathSeg> = run.segments().collect();
+        let still: Vec<bool> = segs
+            .iter()
+            .map(|s| matches!(s, PathSeg::Line(_)) && on_base(s.start()) && on_base(s.end()) && on_base(s.eval(0.5)))
+            .collect();
+        if !still.iter().any(|k| *k) {
+            return fewer(run).unwrap_or_else(|| run.clone());
+        }
+        let mut out = BezPath::new();
+        out.move_to(segs[0].start());
+        let mut i = 0;
+        while i < segs.len() {
+            let from = i;
+            let kind = still[i];
+            while i < segs.len() && still[i] == kind {
+                i += 1;
+            }
+            if kind {
+                // Lines in a row along the base: one line for as long
+                // as their points keep to it.
+                let pts: Vec<Point> = std::iter::once(segs[from].start())
+                    .chain(segs[from..i].iter().map(|s| s.end()))
+                    .collect();
+                let mut a = 0;
+                while a + 1 < pts.len() {
+                    let mut b = a + 1;
+                    while b + 1 < pts.len() {
+                        let line = kurbo::Line::new(pts[a], pts[b + 1]);
+                        let keeps = pts[a + 1..=b].iter().all(|q| {
+                            use kurbo::ParamCurveNearest as _;
+                            line.nearest(*q, 1e-9).distance_sq <= near * near
+                        });
+                        if !keeps {
+                            break;
+                        }
+                        b += 1;
+                    }
+                    out.line_to(pts[b]);
+                    a = b;
+                }
+            } else {
+                let mut part = BezPath::new();
+                part.move_to(segs[from].start());
+                for s in &segs[from..i] {
+                    part.push(s.as_path_el());
+                }
+                let part = fewer(&part).unwrap_or(part);
+                out.extend(
+                    part.elements()
+                        .iter()
+                        .filter(|e| !matches!(e, PathEl::MoveTo(_) | PathEl::ClosePath))
+                        .copied(),
+                );
+            }
+        }
+        out
     };
     let mut out = BezPath::new();
     for (sub, closed) in subpaths(now) {
@@ -1215,7 +1289,7 @@ pub fn tidy_stroke(base: &BezPath, now: &BezPath, accuracy: f64) -> BezPath {
                 end = segs[i].end();
                 i += 1;
             }
-            let run = fewer(&run).unwrap_or(run);
+            let run = tidy_run(&run);
             let mut els: Vec<PathEl> = run
                 .elements()
                 .iter()
@@ -1236,6 +1310,19 @@ pub fn tidy_stroke(base: &BezPath, now: &BezPath, accuracy: f64) -> BezPath {
         }
     }
     out
+}
+
+/// Whether every point of `a` lies within `d` of `b` (measured at a few
+/// points of each segment).
+fn within(a: &BezPath, b: &BezPath, d: f64) -> bool {
+    use kurbo::{ParamCurve as _, ParamCurveNearest as _};
+    let bs: Vec<kurbo::PathSeg> = b.segments().collect();
+    a.segments().all(|s| {
+        (1..8).all(|k| {
+            let q = s.eval(k as f64 / 8.0);
+            bs.iter().any(|t| t.nearest(q, 1e-9).distance_sq <= d * d)
+        })
+    })
 }
 
 /// Push points within `radius` of `at` along `delta` (Smear tool).
@@ -3056,6 +3143,44 @@ mod tests {
             }
         }
         assert!(worst < 0.12, "wobbles of 0.15 mm left at {worst} mm");
+    }
+
+    /// #6155: a Smudge stroke into a straight side of a rectangle leaves
+    /// the side straight away from the nib, and the result keeps within
+    /// the fit's accuracy of the stroke's own outline. The side was
+    /// fitted again whole with the dent in it, and bowed out 0.66 mm up
+    /// to the corner.
+    #[test]
+    fn smudge_leaves_a_straight_side_straight_away_from_the_nib() {
+        use kurbo::ParamCurve as _;
+        let rect = kurbo::Rect::new(0.0, 0.0, 100.0, 60.0).to_path(0.01);
+        for (radius, pressure, tip) in [
+            (20.0, 0.37, SmudgeTip::Pointed),
+            (20.0, 0.84, SmudgeTip::Pointed),
+            (8.0, 0.37, SmudgeTip::Pointed),
+            (20.0, 0.37, SmudgeTip::Round),
+        ] {
+            let mut raw = rect.clone();
+            let mut last = Point::new(50.0, 62.0);
+            for k in 1..=20 {
+                let p = Point::new(50.0, 62.0 - k as f64);
+                raw = smudge_with_tip(&raw, last, p, radius, pressure, false, tip);
+                last = p;
+            }
+            let acc = (radius * 0.015).clamp(0.02, 0.15);
+            let shown = tidy_stroke(&rect, &raw, acc);
+            let mut off: f64 = 0.0;
+            for seg in shown.segments() {
+                for k in 0..=64 {
+                    let q = seg.eval(k as f64 / 64.0);
+                    if q.y > 30.0 && (q.x - 50.0).abs() > radius + 1.0 && q.x > 0.5 && q.x < 99.5 {
+                        off = off.max((q.y - 60.0).abs());
+                    }
+                }
+            }
+            assert!(off < 0.01, "nib {radius} {pressure} {tip:?}: the side {off} mm off");
+            assert!(within(&shown, &raw, acc * 4.0), "nib {radius} {pressure} {tip:?}: off the stroke");
+        }
     }
 
     /// Smudge draws the same tongue however quickly the pointer goes: a

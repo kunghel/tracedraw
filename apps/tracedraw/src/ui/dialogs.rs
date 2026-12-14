@@ -1055,6 +1055,24 @@ impl PrintState {
         })
     }
 
+    /// The paper chosen in the printer's own settings (Properties) as the
+    /// sheet, when that printer is the one printed to: the Custom sheet of
+    /// its size, turned as chosen there (#5812).
+    pub fn take_printer_paper(&mut self, paper: &crate::printers::ChosenPaper) {
+        let ours = self.destination == 0 && self.printer.as_deref() == Some(paper.printer.as_str());
+        let (w, h) = (paper.size.width, paper.size.height);
+        if !ours || !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+            return;
+        }
+        self.sheet = CUSTOM_SHEET;
+        self.custom_sheet = Size::new(w.min(h), w.max(h));
+        match paper.landscape {
+            Some(true) => self.orientation = 2,
+            Some(false) => self.orientation = 1,
+            None => {}
+        }
+    }
+
     /// The tiles' paper with Tile on: the Sheet field's size, or A4 when
     /// the sheet fits the pages; and the margins and overlap.
     pub fn tiling(&self) -> crate::imposition::Tiling {
@@ -7148,6 +7166,9 @@ pub(crate) fn delete_page_range(from: usize, to: usize, through: bool, n: usize)
 /// A layout preset saved, deleted, written to or read from a file in
 /// the layout fields is done here (#1796).
 pub(crate) fn take_saved_sheet(app: &mut App, st: &mut PrintState) {
+    if let Some(paper) = crate::printers::take_chosen_paper() {
+        st.take_printer_paper(&paper);
+    }
     if let Some((name, size)) = st.sheet_to_save.take() {
         let list = &mut app.settings.printing.sheet_presets;
         list.retain(|(n, _)| *n != name);
@@ -14018,5 +14039,51 @@ mod edit_text_tests {
         };
         // The marks are drawn, never typed into the text.
         assert_eq!(text, "One two\tthree");
+    }
+}
+
+#[cfg(test)]
+mod printer_paper_tests {
+    use super::*;
+    use crate::printers::ChosenPaper;
+
+    /// The paper chosen in the printer's Properties becomes the sheet of
+    /// the print and its preview, for that printer only (#5812).
+    #[test]
+    fn the_printers_chosen_paper_becomes_the_sheet() {
+        let roll = ChosenPaper {
+            printer: "Plotter".into(),
+            size: Size::new(1067.0, 3000.0),
+            landscape: Some(false),
+        };
+        let mut other = PrintState {
+            printer: Some("Office".into()),
+            ..Default::default()
+        };
+        let before = (other.sheet, other.custom_sheet, other.orientation);
+        other.take_printer_paper(&roll);
+        assert_eq!((other.sheet, other.custom_sheet, other.orientation), before);
+
+        let mut st = PrintState {
+            printer: Some("Plotter".into()),
+            orientation: 2,
+            ..Default::default()
+        };
+        st.take_printer_paper(&roll);
+        assert_eq!(st.sheet, CUSTOM_SHEET);
+        assert_eq!(st.orientation, 1);
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(1067.0, 3000.0))
+        );
+
+        st.take_printer_paper(&ChosenPaper {
+            landscape: Some(true),
+            ..roll
+        });
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(3000.0, 1067.0))
+        );
     }
 }

@@ -4200,10 +4200,7 @@ fn view_menu(app: &mut App, ui: &mut Ui) {
         super::preview::begin(app, ui.ctx(), true);
     }
     if check(ui, "menu.view.page_sorter", "", app.page_sorter) {
-        app.page_sorter = !app.page_sorter;
-        if app.page_sorter {
-            app.multipage = false;
-        }
+        app.set_page_sorter(!app.page_sorter);
     }
     if check(ui, "menu.view.multipage", "", app.multipage) {
         app.set_multipage(!app.multipage);

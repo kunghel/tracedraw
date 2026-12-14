@@ -44,6 +44,9 @@ pub struct NumField<'a, N: Numeric> {
     /// The wheel over the box steps it without the box having the focus
     /// (on unless turned off).
     wheel_on_hover: bool,
+    /// The wheel steps by the step itself, never by whole units (a
+    /// length shown in a large unit, #6142).
+    wheel_by_step: bool,
     /// The box takes the keyboard focus, its text selected.
     focus: bool,
 }
@@ -209,6 +212,7 @@ impl<'a, N: Numeric> NumField<'a, N> {
             step: 1.0,
             fine_step: None,
             wheel_on_hover: true,
+            wheel_by_step: false,
             focus: false,
         }
     }
@@ -235,6 +239,19 @@ impl<'a, N: Numeric> NumField<'a, N> {
     /// around unless the box is being typed in.
     pub fn wheel_on_hover(mut self, on: bool) -> Self {
         self.wheel_on_hover = on;
+        self
+    }
+
+    /// A length shown in a unit `unit_mm` millimetres long: the arrows
+    /// and the wheel step about a millimetre (1 mm, 0.1 cm, 0.01 in),
+    /// never a whole inch (#6142: the wheel over the contour offset in
+    /// inches jumped between 0 and 1 in).
+    pub fn length_step(mut self, unit_mm: f64) -> Self {
+        let step = length_step(unit_mm);
+        if step < 1.0 {
+            self.step = step;
+            self.wheel_by_step = true;
+        }
         self
     }
 
@@ -865,7 +882,7 @@ impl<N: Numeric> NumField<'_, N> {
             };
             let fine = self.fine_step.unwrap_or(self.step / 10.0);
             let span = self.range.map(|(lo, hi)| (hi - lo).abs());
-            let step = if by_wheel && !whole {
+            let step = if by_wheel && !whole && !self.wheel_by_step {
                 wheel_step(self.step, fine, span, mods)
             } else if mods.command {
                 fine
@@ -959,6 +976,16 @@ fn with_arrows(mut resp: Response, arrows: Response) -> Response {
         resp.flags.set(egui::response::Flags::HOVERED, true);
     }
     resp
+}
+
+/// The step of a length field in a unit `unit_mm` millimetres long: the
+/// power of ten nearest below a millimetre in that unit, at most 1.
+pub fn length_step(unit_mm: f64) -> f64 {
+    if !(unit_mm.is_finite() && unit_mm > 0.0) {
+        return 1.0;
+    }
+    let one_mm = 1.0 / unit_mm;
+    10f64.powf((one_mm.log10() + 1e-9).floor()).min(1.0)
 }
 
 /// What one wheel notch adds to a decimal field whose arrows step by
@@ -2221,6 +2248,70 @@ mod tests {
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::NONE), 5.0);
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::COMMAND), 0.5);
         assert_eq!(wheel_step(5.0, 0.5, Some(360.0), M::SHIFT), 50.0);
+    }
+
+    /// #6142: a length in inches (the contour offset) steps a hundredth
+    /// of an inch with the wheel, not a whole inch: 0.139 in went to 0
+    /// and then to 1 in. Millimetres keep their whole steps.
+    #[test]
+    fn a_length_in_inches_steps_a_hundredth_with_the_wheel() {
+        assert_eq!(length_step(1.0), 1.0);
+        assert!((length_step(10.0) - 0.1).abs() < 1e-12);
+        assert!((length_step(25.4) - 0.01).abs() < 1e-12);
+        assert_eq!(length_step(25.4 / 72.0), 1.0);
+        let ctx = crate::theme::ui_context();
+        let mut v = 0.139f64;
+        let run = |v: &mut f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("fields"))
+                        .fixed_pos(egui::pos2(100.0, 100.0))
+                        .show(ui.ctx(), |ui| {
+                            rect = ui
+                                .add(
+                                    NumField::new(v)
+                                        .range(0.0..=1000.0 / 25.4)
+                                        .length_decimals(3)
+                                        .unit_mm(25.4)
+                                        .length_step(25.4),
+                                )
+                                .rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        run(&mut v, Vec::new());
+        let r = run(&mut v, Vec::new());
+        let wheel = |v: &mut f64, up: bool, mods: egui::Modifiers| {
+            run(v, vec![egui::Event::PointerMoved(r.center())]);
+            run(
+                v,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, if up { 1.0 } else { -1.0 }),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: mods,
+                }],
+            );
+        };
+        wheel(&mut v, true, egui::Modifiers::NONE);
+        assert!((v - 0.149).abs() < 1e-9, "{v}");
+        wheel(&mut v, false, egui::Modifiers::NONE);
+        wheel(&mut v, false, egui::Modifiers::NONE);
+        assert!((v - 0.129).abs() < 1e-9, "{v}");
+        wheel(&mut v, true, egui::Modifiers::SHIFT);
+        assert!((v - 0.229).abs() < 1e-9, "{v}");
     }
 
     /// A drag right on a field's arrows or its label slides the value up,

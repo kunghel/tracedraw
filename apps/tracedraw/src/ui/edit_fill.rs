@@ -266,7 +266,7 @@ fn set_bitmap_from_file(app: &mut App, st: &mut EditFillState, path: &std::path:
         Ok(p) => {
             let placement = match &st.fill {
                 Fill::Pattern(old) => *old.placement(),
-                _ => Default::default(),
+                _ => tracedraw_core::style::PatternPlacement::with_object(),
             };
             st.fill = Fill::Pattern(p.with_placement(placement));
             st.touched = vec![FillField::All];
@@ -418,7 +418,7 @@ fn kinds(ui: &mut Ui, st: &mut EditFillState, pk: &mut PatternPickers) {
 fn pattern_of_kind(st: &mut EditFillState, pk: &mut PatternPickers, vector: bool) {
     let placement = match &st.fill {
         Fill::Pattern(p) => *p.placement(),
-        _ => Default::default(),
+        _ => tracedraw_core::style::PatternPlacement::with_object(),
     };
     let lib = pk.library();
     let found = if vector {
@@ -463,7 +463,7 @@ pub fn new_of_kind(from: &Fill, i: usize) -> Fill {
             front: base,
             back: Color::WHITE,
             size_mm: 10.0,
-            placement: Default::default(),
+            placement: tracedraw_core::style::PatternPlacement::with_object(),
         }),
         4 => Fill::Texture(Texture {
             kind: TextureKind::Clouds,

@@ -430,6 +430,10 @@ mod x11_copy;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../vendor/winit/src/pen_pressure.rs"]
 mod winit_pen_pressure;
+// The Linux touchpad pinch scale conversion in the same copy.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../vendor/winit/src/pinch_scale.rs"]
+mod winit_pinch_scale;
 // The size bounds of the patched winit copy on Windows, with their tests
 // (vendor/README.md, #2487).
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1211,6 +1215,8 @@ impl eframe::App for Shell {
         // A text box's right-click menu picked last frame (#3798).
         ui::text_field_menu::raw_input(raw_input);
         interaction::release_chorded_left(ctx, raw_input);
+        // Shift+Delete and Ctrl+Insert cut and copy off Windows too (#6306).
+        interaction::clipboard_keys(raw_input, cfg!(target_os = "windows"));
         // While a large drawing is written off the interface's thread
         // nothing typed, clicked or dropped reaches it (#4011).
         if self

@@ -144,10 +144,59 @@ impl App {
                 _ => None,
             });
         }
+        if let Some(f) = self.outline_fountain_of(&s) {
+            return Some((s.id, f, b));
+        }
         match &s.fill {
             Fill::Fountain(f) => Some((s.id, f.clone(), b)),
             _ => None,
         }
+    }
+
+    /// The outline's gradient of `s`, when Interactive Fill works on it:
+    /// the object's fill does not show (it has none, or it is an open
+    /// curve while open curves are not filled) and its outline has a
+    /// gradient. The tool edited the hidden fill instead, so its nodes
+    /// changed nothing that showed (#6148).
+    pub fn outline_fountain_of(&self, s: &tracedraw_core::Shape) -> Option<Fountain> {
+        if self.tool == crate::tools::Tool::Transparency {
+            return None;
+        }
+        let hidden = matches!(s.fill, Fill::None)
+            || (s.kind.is_open_curve() && !self.doc().metadata.fill_open_curves);
+        if !hidden {
+            return None;
+        }
+        match s.stroke.as_ref()?.fill.as_deref()? {
+            Fill::Fountain(f) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    /// Put fountain `f` on the outline of object `id` (one undo step
+    /// "Outline", which the next edits of the same drag join when
+    /// `begun`). False when the tool does not work on its outline.
+    fn set_outline_fountain(&mut self, id: ShapeId, f: Fountain, begun: bool) -> bool {
+        let Some(s) = self.doc().find_shape(id) else {
+            return false;
+        };
+        if self.outline_fountain_of(s).is_none() {
+            return false;
+        }
+        let Some(mut stroke) = s.stroke.clone() else {
+            return false;
+        };
+        stroke.fill = Some(Box::new(Fill::Fountain(f)));
+        let cmd = Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(stroke),
+        };
+        if begun && self.engine.undo_label() == Some("Outline") {
+            let _ = self.engine.amend(&cmd);
+        } else {
+            self.run(cmd);
+        }
+        true
     }
 
     /// The node under a page point, within the pick distance (Options >
@@ -252,6 +301,9 @@ impl App {
             if let Err(e) = r {
                 self.status = e.to_string();
             }
+            return;
+        }
+        if self.set_outline_fountain(id, f.clone(), begun) {
             return;
         }
         let cmd = Command::SetFill {
@@ -703,7 +755,12 @@ impl App {
             return;
         };
         let b = s.page_path().bounding_box();
-        let mut f = match &s.fill {
+        let outline = self.outline_fountain_of(&s);
+        let current = match &outline {
+            Some(f) => Fill::Fountain(f.clone()),
+            None => s.fill.clone(),
+        };
+        let mut f = match &current {
             Fill::Fountain(f) if !matches!(f.kind, FountainKind::Shaped | FountainKind::Points) => {
                 f.clone()
             }
@@ -736,10 +793,14 @@ impl App {
         // colours that end and the gradient stays (#4465: it became a
         // flat fill).
         let last = f.stops.len().saturating_sub(1);
-        self.run(Command::SetFill {
-            shapes: vec![id],
-            fill: Fill::Fountain(f),
-        });
+        if outline.is_some() {
+            self.set_outline_fountain(id, f, false);
+        } else {
+            self.run(Command::SetFill {
+                shapes: vec![id],
+                fill: Fill::Fountain(f),
+            });
+        }
         if self.selection.contains(&id) {
             self.fill_node = Some(last);
         }
@@ -774,10 +835,11 @@ impl App {
     /// (#2498); only an object without a fill takes the default one (a
     /// light grey when that is none too).
     pub fn fill_tool_click(&mut self, id: ShapeId) {
+        // An outline with a gradient is what the tool works on (#6148).
         let filled = self
             .doc()
             .find_shape(id)
-            .is_some_and(|s| !matches!(s.fill, Fill::None));
+            .is_some_and(|s| !matches!(s.fill, Fill::None) || self.outline_fountain_of(s).is_some());
         self.select(vec![id]);
         if filled {
             return;
@@ -1423,6 +1485,82 @@ mod tests {
         }
         // The offset follows for the formats that know only that.
         assert!((f.offset.x - 0.5).abs() < 1e-9 && (f.offset.y - 0.5).abs() < 1e-9);
+    }
+
+    /// #6148: on a line whose outline has a gradient, Interactive Fill
+    /// works on that gradient: its nodes are the outline's, a node added
+    /// and coloured goes on the outline (it went on the line's hidden
+    /// fill, so nothing changed), a drag moves the outline's gradient,
+    /// and the fill is left alone. A filled object keeps the tool on its
+    /// fill.
+    #[test]
+    fn a_lines_outline_gradient_takes_the_tools_nodes() {
+        let mut app = App::headless();
+        let mut path = tracedraw_core::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.curve_to((20.0, 0.0), (20.0, 40.0), (0.0, 40.0));
+        let id = app
+            .new_shape(ShapeKind::Path {
+                path,
+                closed: false,
+            })
+            .expect("line");
+        app.run(Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::None,
+        });
+        let mut stroke = tracedraw_core::Stroke::new(Color::BLACK, 1.0);
+        stroke.fill = Some(Box::new(Fill::Fountain(Fountain::two(
+            FountainKind::Linear,
+            Color::rgb8(120, 200, 80),
+            Color::rgb8(200, 240, 0),
+            0.0,
+        ))));
+        app.run(Command::SetStroke {
+            shapes: vec![id],
+            stroke: Some(stroke),
+        });
+        app.tool = crate::tools::Tool::InteractiveFill;
+        app.fill_tool_click(id);
+        let outline = |app: &App| match app
+            .doc()
+            .find_shape(id)
+            .and_then(|s| s.stroke.as_ref()?.fill.as_deref().cloned())
+        {
+            Some(Fill::Fountain(f)) => f,
+            other => panic!("an outline gradient: {other:?}"),
+        };
+        let fill = |app: &App| app.doc().find_shape(id).map(|s| s.fill.clone());
+        assert_eq!(fill(&app), Some(Fill::None), "a click gives no fill");
+        let (_, f, _) = app.selected_fountain().expect("the outline's gradient");
+        assert_eq!(f, outline(&app));
+        let dark = Color::rgb8(40, 60, 20);
+        let i = app.add_fountain_stop(0.5).expect("a node");
+        app.set_fountain_node(i, Some(dark), None, None, false);
+        assert_eq!(outline(&app).stops.len(), 3);
+        assert_eq!(outline(&app).stops[i].color, dark);
+        assert_eq!(fill(&app), Some(Fill::None));
+        // A drag lays the outline's gradient along it, its nodes kept.
+        app.fill_from_drag(id, Point::new(0.0, 0.0), Point::new(0.0, 40.0));
+        let f = outline(&app);
+        assert_eq!((f.stops.len(), f.stops[i].color), (3, dark));
+        assert_eq!(fill(&app), Some(Fill::None));
+        assert_eq!(app.engine.undo_label(), Some("Outline"));
+        // A filled square: the tool stays on its fill.
+        let sq = square(&mut app);
+        app.run(Command::SetFill {
+            shapes: vec![sq],
+            fill: Fill::radial(Color::rgb8(200, 0, 0), Color::WHITE),
+        });
+        let mut stroke = tracedraw_core::Stroke::new(Color::BLACK, 1.0);
+        stroke.fill = Some(Box::new(Fill::radial(Color::BLACK, Color::WHITE)));
+        app.run(Command::SetStroke {
+            shapes: vec![sq],
+            stroke: Some(stroke),
+        });
+        app.select(vec![sq]);
+        let (_, f, _) = app.selected_fountain().expect("the fill");
+        assert_eq!(f.first_color(), Color::rgb8(200, 0, 0));
     }
 
     /// A drag across the object puts the start and the end where the drag

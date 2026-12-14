@@ -3918,7 +3918,8 @@ mod linked_watch_tests {
         let path = dir.join("scan.png");
         std::fs::write(&path, png(4, 3)).expect("png");
         let mut app = App::headless();
-        assert!(app.settings.formats.import_link_pictures, "on by default");
+        assert!(!app.settings.formats.import_link_pictures, "off by default");
+        app.settings.formats.import_link_pictures = true;
         app.import_bitmap(&path);
         let linked = *app.selection.first().expect("imported");
         assert_eq!(app.bitmap_link(linked), Some(path.display().to_string()));

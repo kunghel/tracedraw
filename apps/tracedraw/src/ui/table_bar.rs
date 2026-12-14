@@ -57,7 +57,7 @@ pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
     borders(app, ui, cells);
     if target.is_some() {
         vsep(ui);
-        ui.imenu_button("table.options", |ui| table_options(app, ui))
+        ui.imenu_button_of_fields("table.options", |ui| table_options(app, ui))
             .response
             .rich_tip(crate::ui::tips::keyed("table.options"));
         // Ready styles for the whole table (#4691).
@@ -808,5 +808,74 @@ mod tests {
         draw(&mut app);
         app.table_click(id, tracedraw_core::Point::new(5.0, 15.0), false);
         draw(&mut app);
+    }
+
+    /// #6112: a click in the Radius field of the table's Options menu
+    /// puts the cursor in it; the menu closed at once, so a value could
+    /// only be set with the arrows.
+    #[test]
+    fn a_click_in_a_table_option_field_keeps_the_menu_open() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::Pick;
+        let mut t = Table::new(Rect::new(0.0, 0.0, 40.0, 20.0), 2, 2, None);
+        t.rounding = Some(tracedraw_core::TableRounding {
+            radius: 3.0,
+            corners: tracedraw_core::RoundCorners::Outer,
+        });
+        let id = app.new_shape(ShapeKind::Table(t)).unwrap();
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        let mut texts_of = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| table_bar(app, ui, false));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.job.text.clone(), t.pos, t.galley.rect.size())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |p: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            vec![egui::Event::PointerMoved(p), button(true), button(false)]
+        };
+        let texts = texts_of(&mut app, vec![]);
+        let (_, p, sz) = texts.iter().find(|t| t.0 == "Options").cloned().expect("Options");
+        texts_of(&mut app, click(p + sz / 2.0));
+        let texts = texts_of(&mut app, vec![]);
+        let (_, rp, rsz) = texts
+            .iter()
+            .find(|t| t.0.starts_with("Radius"))
+            .cloned()
+            .expect("the menu is open");
+        let field = texts
+            .iter()
+            .filter(|t| (t.1.y - rp.y).abs() < 6.0 && t.1.x > rp.x + rsz.x)
+            .map(|t| t.1 + t.2 / 2.0)
+            .next()
+            .expect("the Radius field");
+        texts_of(&mut app, click(field));
+        for _ in 0..2 {
+            let after = texts_of(&mut app, vec![]);
+            assert!(after.iter().any(|t| t.0.starts_with("Radius")), "the menu stays open");
+        }
+        // A click away from it closes it.
+        texts_of(&mut app, click(egui::pos2(1500.0, 850.0)));
+        let after = texts_of(&mut app, vec![]);
+        assert!(!after.iter().any(|t| t.0.starts_with("Radius")), "closed by a click outside");
     }
 }
