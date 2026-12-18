@@ -89,7 +89,7 @@ pub(crate) fn decode_utf16le(b: &[u8]) -> String {
 /// The code page a font record's character set names (the Windows
 /// character set values): Latin (0, and the default, OEM and unknown
 /// sets) reads as Windows-1252.
-fn charset_encoding(charset: u8) -> Option<&'static encoding_rs::Encoding> {
+pub(crate) fn charset_encoding(charset: u8) -> Option<&'static encoding_rs::Encoding> {
     use encoding_rs::*;
     Some(match charset {
         128 => SHIFT_JIS,
@@ -305,6 +305,9 @@ pub(crate) struct RunStyle {
     /// character section turns on (`smcp`, `c2sc`, `titl`... "1" on);
     /// `Some` once one of them is named, also when none is on (#5578).
     pub caps_features: Option<Vec<&'static str>>,
+    /// Version 22+ style strings: the axes of a variable font set on the
+    /// text (`font_axes`), as (tag, value) (#6364).
+    pub font_axes: Option<Vec<(String, f64)>>,
     /// Version 16+ character records: the letter's range kerning, as a
     /// fraction of the width of the space character (#5578).
     pub range_kern: Option<f64>,
@@ -517,10 +520,26 @@ impl RunStyle {
             strikethrough: self.strikethrough.or(base.strikethrough),
             position: self.position.or(base.position),
             caps: self.caps.or(base.caps),
-            caps_features: self
-                .caps_features
-                .clone()
-                .or_else(|| base.caps_features.clone()),
+            // The capitals features belong to the font they came with too:
+            // a run naming a font of its own and none of them is set
+            // without them (#6562: a title's small capitals, set on the
+            // object's style for a face that has none, came to the
+            // article's runs in another face and turned it to capitals).
+            caps_features: if self.caps_features.is_some()
+                || !(self.font_id.is_some() || self.family.is_some())
+            {
+                self.caps_features
+                    .clone()
+                    .or_else(|| base.caps_features.clone())
+            } else {
+                None
+            },
+            // The axes belong to the font they came with.
+            font_axes: if self.font_id.is_some() || self.family.is_some() {
+                self.font_axes.clone()
+            } else {
+                self.font_axes.clone().or_else(|| base.font_axes.clone())
+            },
             range_kern: self.range_kern.or(base.range_kern),
             char_shift: self.char_shift.or(base.char_shift),
             // A style naming its own font sets it for every script; one
@@ -608,6 +627,8 @@ impl RunStyle {
             s.font_id = a.font_id;
             s.family = a.family.clone();
             s.charset = a.charset.or(s.charset);
+            // The Latin font's axes are not this font's.
+            s.font_axes = None;
         }
         s.size_pt = a.size_pt.or(s.size_pt);
         s.flags = a.flags.or(s.flags);
@@ -1155,6 +1176,10 @@ pub(crate) struct Txsm {
     /// The settings of the first paragraph frame (version 16+: the style
     /// string of its frame record, holding its columns).
     pub frame_style: Option<String>,
+    /// Version 16+: the style string of each frame the text runs through,
+    /// in the order of `frame_ids`, each holding that frame's own
+    /// columns (#6639).
+    pub frame_styles: Vec<Option<String>>,
     /// Version 16+: the record's layout version (1700, 1800 ...).
     pub layout: Option<u16>,
     /// Version 16+ paragraph text (the frame flag clear): each
@@ -1268,6 +1293,7 @@ fn early_paragraphs(chars: &[u8], size_pt: Option<f64>) -> Txsm {
         paragraphs,
         inert_styles: 0,
         frame_style: None,
+        frame_styles: Vec::new(),
         layout: None,
         frame_text_styles: Vec::new(),
         columns: None,
@@ -1438,6 +1464,7 @@ fn read_txsm_7_frames(
         paragraphs: Vec::new(),
         inert_styles: 0,
         frame_style: None,
+        frame_styles: Vec::new(),
         layout: None,
         frame_text_styles: Vec::new(),
         columns: out_columns,
@@ -1793,6 +1820,7 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
     let mut any_on_path = false;
     let mut path_settings = None;
     let mut frame_style = None;
+    let mut frame_styles = Vec::with_capacity(nf);
     let mut frame_ids = Vec::with_capacity(nf);
     for _ in 0..nf {
         frame_ids.push(r.u32()?);
@@ -1812,8 +1840,11 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
             r.skip(16);
             let style = read_style_string(&mut r, d, v, charset)?;
             if frame_style.is_none() {
-                frame_style = Some(style);
+                frame_style = Some(style.clone());
             }
+            frame_styles.push(Some(style));
+        } else {
+            frame_styles.push(None);
         }
     }
     let np = r.u32()? as usize;
@@ -1826,6 +1857,7 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         paragraphs: Vec::new(),
         inert_styles: 0,
         frame_style,
+        frame_styles,
         layout: Some(layout),
         frame_text_styles: Vec::new(),
         columns: None,
@@ -2529,7 +2561,11 @@ fn apply_style_key(s: &mut RunStyle, key: &str, value: &Json) {
     } else if k.contains("axes") {
         // `font_axes`: the axes of a variable font, not a font's name
         // (#1238: read as the name, every such text lost its font and
-        // the missing fonts box listed the axes instead). Not read.
+        // the missing fonts box listed the axes instead); the values set
+        // on the text (#6364).
+        if let Json::Str(t) = value {
+            s.font_axes = Some(font_axes(t));
+        }
     } else if k.contains("font") || k.contains("family") || k.contains("face") {
         match value {
             Json::Num(n) if *n >= 0.0 && *n <= u16::MAX as f64 => s.font_id = Some(*n as u16),
@@ -2543,6 +2579,41 @@ fn apply_style_key(s: &mut RunStyle, key: &str, value: &Json) {
             _ => {}
         }
     }
+}
+
+/// The axes of `font_axes` (#6364): each entry is
+/// `<10>TAG<29>TAG flag value min max default `, the tag a big-endian
+/// number of its four letters (2003072104 is `wdth`), as the files of
+/// version 24 hold them (a width of 87.5 between 75 and 100, default
+/// 100). Axes at their default are left out; entries that do not read
+/// are skipped.
+pub(crate) fn font_axes(t: &str) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = Vec::new();
+    for entry in t.split("<10>").skip(1) {
+        let Some((_, rest)) = entry.split_once("<29>") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let Some(tag) = words.next().and_then(|w| w.parse::<u32>().ok()) else {
+            continue;
+        };
+        let tag = tag.to_be_bytes();
+        if !tag.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            continue;
+        }
+        let tag = String::from_utf8_lossy(&tag).trim_end().to_string();
+        let nums: Vec<f64> = words.map_while(|w| w.parse::<f64>().ok()).collect();
+        let Some(&value) = nums.get(1).filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if tag.is_empty() || nums.get(4).is_some_and(|d| (d - value).abs() < 1e-9) {
+            continue;
+        }
+        if out.len() < 16 && !out.iter().any(|(t, _)| *t == tag) {
+            out.push((tag, value));
+        }
+    }
+    out
 }
 
 fn apply_style_object(s: &mut RunStyle, obj: &Json, depth: usize) {
@@ -3801,6 +3872,45 @@ mod tests {
         assert_eq!(frame_width_units("not json"), None);
     }
 
+    /// #6639: a text running through frames of 2, 3 and 7 columns (a
+    /// version 27 file) lists each frame with its own settings in the
+    /// record of the first; every frame's columns are kept, not only the
+    /// first's, so the frames it runs on into open with theirs.
+    #[test]
+    fn each_frame_a_text_runs_through_keeps_its_own_columns() {
+        let styles = [
+            r#"{"frame":{"columns":"882035,127000|882035,0","equalWidthColumns":"1"}}"#,
+            r#"{"frame":{"columns":"550437,127000|550437,127000|550437,0","equalWidthColumns":"1"}}"#,
+            r#"{"frame":{"columns":"161295,127000|161295,127000|161295,127000|161295,127000|161295,127000|161295,127000|161295,0"}}"#,
+        ];
+        let mut d = Vec::new();
+        d.extend(0u32.to_le_bytes()); // the frame records hold settings
+        d.extend([0; 32]);
+        d.extend(2700u16.to_le_bytes());
+        d.extend([0; 3]);
+        d.extend((styles.len() as u32).to_le_bytes());
+        for (i, st) in styles.iter().enumerate() {
+            d.extend((10 + i as u32).to_le_bytes());
+            d.extend([0; 48]);
+            d.extend(0u32.to_le_bytes()); // not on a path
+            d.extend([0; 8 + 16]);
+            d.extend((st.len() as u32).to_le_bytes());
+            d.extend(st.as_bytes());
+        }
+        d.extend(0u32.to_le_bytes()); // no paragraphs
+        let t = read_txsm_16(&d, 27, 0, &mut |_| {}).expect("txsm");
+        assert_eq!(t.frame_ids, [10, 11, 12]);
+        let columns: Vec<_> = t
+            .frame_styles
+            .iter()
+            .map(|s| s.as_deref().and_then(frame_columns))
+            .collect();
+        assert_eq!(
+            columns,
+            [Some((2, 127000.0)), Some((3, 127000.0)), Some((7, 127000.0))]
+        );
+    }
+
     /// #5423: a version 27 table whose four cells name their vertical
     /// placement in their text: each frame record's settings, pretty
     /// printed as the file holds them, give 0 top, 1 centre, 2 bottom and
@@ -4016,6 +4126,11 @@ mod tests {
         // A record naming none keeps the paragraph's.
         let over = RunStyle::default().over(&small);
         assert_eq!(over.caps_features, Some(vec!["smcp"]));
+        // One naming a font of its own and none of them goes without
+        // (#6562); one naming them keeps its own.
+        let other_font = parse_style_string(r#"{"character":{"latin":{"font":"Calibri"}}}"#);
+        assert_eq!(other_font.over(&small).caps_features, None);
+        assert_eq!(small.over(&plain).caps_features, Some(vec!["smcp"]));
     }
 
     #[test]
@@ -4047,6 +4162,26 @@ mod tests {
             ));
             assert_eq!(s.family.as_deref(), Some("Example Serif"), "{axes:?}");
             assert_eq!(s.font_id, None, "{axes:?}");
+        }
+    }
+
+    /// #6364: the axes set on a text in a variable font are read from
+    /// `font_axes`, each entry's flag, value, minimum, maximum and
+    /// default: the width at 87.5 is kept, the weight at its default
+    /// 400 is left out.
+    #[test]
+    fn font_axes_give_the_values_set_on_the_text() {
+        let s = parse_style_string(
+            r#"{"character":{"latin":{"font":"Bahnschrift","font_axes":"<10>2003072104<29>2003072104 0 87.5 75 100 100 <10>2003265652<29>2003265652 0 400 300 700 400 ","size":"136823"}}}"#,
+        );
+        assert_eq!(s.family.as_deref(), Some("Bahnschrift"));
+        assert_eq!(s.font_axes, Some(vec![("wdth".to_string(), 87.5)]));
+        assert_eq!(
+            font_axes("<10>2003265652<29>2003265652 0 650 300 700 400 "),
+            vec![("wght".to_string(), 650.0)]
+        );
+        for odd in ["", "7", "<", "<10>x<29>y 0 1", "<10>2003265652<29>2003265652 0"] {
+            assert!(font_axes(odd).is_empty(), "{odd:?}");
         }
     }
 

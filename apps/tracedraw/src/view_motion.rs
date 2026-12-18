@@ -385,6 +385,53 @@ impl App {
         self.pan_inertia.track(delta, dt, now);
     }
 
+    /// A middle-button drag pans the view by every bit the pointer went:
+    /// from the press (not from where the drag began, a few pixels on)
+    /// to the release, also when the last move comes in the frame of the
+    /// release (#6394). True on the frames of the drag.
+    pub fn middle_pan(&mut self, response: &egui::Response) -> bool {
+        let dragging = response.dragged_by(egui::PointerButton::Middle);
+        let stopped = response.drag_stopped_by(egui::PointerButton::Middle);
+        if !dragging && !stopped {
+            // A press, moves and release that came in one go: no drag was
+            // seen, but the page still goes from the press to the release
+            // (#6438: the whole drag was dropped). A press still held is
+            // kept for the frame where its release comes.
+            let (delta, held) = middle_burst(response, self.middle_pan_at.take());
+            self.middle_pan_at = held;
+            if let Some(delta) = delta {
+                self.pan_drag(delta, &response.ctx);
+                return true;
+            }
+            return false;
+        }
+        let (origin, latest, release) = response.ctx.input(|i| {
+            let release = i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (i.pointer.press_origin(), i.pointer.latest_pos(), release)
+        });
+        if self.middle_pan_at.is_none() && response.drag_started_by(egui::PointerButton::Middle) {
+            self.middle_pan_at = origin;
+        }
+        let now = if stopped { release.or(latest) } else { latest };
+        let delta = match (self.middle_pan_at, now) {
+            (Some(at), Some(now)) => now - at,
+            _ => response.drag_delta(),
+        };
+        if delta != Vec2::ZERO {
+            self.pan_drag(delta, &response.ctx);
+        }
+        self.middle_pan_at = if stopped { None } else { now };
+        true
+    }
+
     /// Once a frame: the slide after a flick goes on (Options > Tools >
     /// Zoom/Pan > Pan inertia); a press or a wheel turn ends it.
     pub fn pan_inertia_tick(&mut self, ctx: &egui::Context) {
@@ -412,6 +459,42 @@ impl App {
             ctx.request_repaint();
         }
     }
+}
+
+/// How far a middle-button drag went that egui saw as no drag: its press
+/// (in this frame, else `earlier`, a press of a frame before) and its
+/// release both seen, the press on `response`'s area and the release
+/// farther from it than a click goes. With it, the press of this frame
+/// still held, if any.
+fn middle_burst(response: &egui::Response, earlier: Option<Pos2>) -> (Option<Vec2>, Option<Pos2>) {
+    let max_click = response.ctx.options(|o| o.input_options.max_click_dist);
+    response.ctx.input(|i| {
+        let mut press = earlier;
+        let mut released = None;
+        for e in &i.events {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed,
+                ..
+            } = e
+            {
+                if *pressed {
+                    press = response.rect.contains(*pos).then_some(*pos);
+                    released = None;
+                } else {
+                    released = Some(*pos);
+                }
+            }
+        }
+        let Some(release) = released else {
+            return (None, press.filter(|_| i.pointer.middle_down()));
+        };
+        let delta = press
+            .map(|p| release - p)
+            .filter(|d| d.length() > max_click);
+        (delta, None)
+    })
 }
 
 #[cfg(test)]

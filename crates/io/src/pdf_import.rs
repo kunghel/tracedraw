@@ -2945,6 +2945,15 @@ impl<'a> Importer<'a> {
         }
         let mut found = Vec::new();
         fills(&shapes, &mut found);
+        // A mask that hides what lies outside its shapes paints black
+        // under them first (#6575); black hides, so with the fading
+        // shape on top the fade is the mask.
+        if found.len() > 1 {
+            let black = |f: &Fill| matches!(f, Fill::Solid(c) if c.luminance() < 0.01);
+            if found[1..].iter().all(|f| !black(f)) && black(&found[0]) {
+                found.remove(0);
+            }
+        }
         match found.as_slice() {
             [f @ (Fill::Fountain(_) | Fill::Solid(_))] => Some(f.clone()),
             _ => None,
@@ -5720,10 +5729,12 @@ impl<'a> Importer<'a> {
         // Hebrew and Arabic: back from the order the glyphs are drawn in,
         // left to right on the page, to the order they are typed. Text an
         // ActualText gave is in typed order already.
-        let text = if r.typed.is_empty() {
-            rtl_typed_order(&text)
+        let (text, turned) = if r.typed.is_empty() {
+            let typed = rtl_typed_order(&text);
+            let turned = typed != text;
+            (typed, turned)
         } else {
-            text
+            (text, false)
         };
         // A text that starts with spaces or tabs (the space glyph a word
         // processor draws for a tab before a list item's words) starts at
@@ -5733,8 +5744,12 @@ impl<'a> Importer<'a> {
         // and those of another (an item whose tab glyph came in as a
         // space, as "डॉ." did) over the bullet before it (#3718).
         let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+        // Text turned around from right to left keeps its spaces: those it
+        // starts with stand on the right of its letters, not before the
+        // first one drawn, and they are the gap between its words and the
+        // words on its right, which a line drawn in pieces needs (#6143).
         let shift = match r.ink_x {
-            Some(x) if lead > 0 && x > 0.0 && x.is_finite() => x,
+            Some(x) if lead > 0 && !turned && x > 0.0 && x.is_finite() => x,
             _ => 0.0,
         };
         let (text, xs) = if shift > 0.0 {
@@ -5956,22 +5971,46 @@ fn rtl_typed_order(visual: &str) -> String {
         return visual.to_string();
     }
     let info = BidiInfo::new(visual, None);
-    // Each letter with the marks after it, at the letter's level.
-    let mut clusters: Vec<(u8, &str)> = Vec::new();
-    let mut start = 0;
-    for (i, c) in visual.char_indices().skip(1) {
-        if bidi_class(c) != BidiClass::NSM {
-            clusters.push((
-                info.levels.get(start).map_or(0, |l| l.number()),
-                &visual[start..i],
-            ));
-            start = i;
+    let level_at = |i: usize| info.levels.get(i).map_or(0, |l| l.number());
+    let mark = |c: char| bidi_class(c) == BidiClass::NSM;
+    // A producer that draws each mark before its letter (a word
+    // processor: the vowel over a word's last letter came after the space
+    // on its left, and a damma went to the letter before its own, #6143):
+    // a mark at the start or after a space shows it, and each letter then
+    // takes the marks before it.
+    let mut prev: Option<char> = None;
+    let marks_first = visual.chars().any(|c| {
+        let lead = mark(c) && prev.is_none_or(char::is_whitespace);
+        prev = Some(c);
+        lead
+    });
+    // Each letter with its marks, after it, at the letter's level.
+    let mut clusters: Vec<(u8, String)> = Vec::new();
+    if marks_first {
+        let mut marks = String::new();
+        for (i, c) in visual.char_indices() {
+            if mark(c) {
+                marks.push(c);
+            } else {
+                let mut cluster = c.to_string();
+                cluster.push_str(&marks);
+                marks.clear();
+                clusters.push((level_at(i), cluster));
+            }
         }
+        if !marks.is_empty() {
+            clusters.push((level_at(visual.len() - marks.len()), marks));
+        }
+    } else {
+        let mut start = 0;
+        for (i, c) in visual.char_indices().skip(1) {
+            if !mark(c) {
+                clusters.push((level_at(start), visual[start..i].to_string()));
+                start = i;
+            }
+        }
+        clusters.push((level_at(start), visual[start..].to_string()));
     }
-    clusters.push((
-        info.levels.get(start).map_or(0, |l| l.number()),
-        &visual[start..],
-    ));
     // From the highest level down to the lowest odd one, every run of
     // clusters at that level or higher turns around.
     let highest = clusters.iter().map(|c| c.0).max().unwrap_or(0);
@@ -5993,7 +6032,7 @@ fn rtl_typed_order(visual: &str) -> String {
         }
         level -= 1;
     }
-    clusters.iter().map(|c| c.1).collect()
+    clusters.into_iter().map(|c| c.1).collect()
 }
 
 /// Text drawn filled and outlined (render mode 2, or 6 with clipping) with
@@ -7438,6 +7477,70 @@ mod tests {
         )
     }
 
+    /// #6575: a soft mask that hides what lies outside it paints black
+    /// under its fading shape first. The fade still comes in as the
+    /// object's transparency, so the object fades instead of standing
+    /// solid.
+    #[test]
+    fn a_fading_mask_painted_over_black_still_fades() {
+        let page = "0 0 1 rg 0 0 600 500 re f\nq /GS0 gs /Fm0 Do Q";
+        let shape = "q 100 100 400 300 re W n /Sh0 sh Q";
+        let mask = "0 g 0 0 600 500 re f\nq 100 100 400 300 re W n /Sh1 sh Q";
+        let bytes = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 500] /Contents 4 0 R \
+             /Resources << /ExtGState << /GS0 5 0 R >> /XObject << /Fm0 6 0 R >> >> >>"
+                .into(),
+            stream("", page),
+            "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 7 0 R >> >>".into(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 600 500] \
+                 /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /Shading << /Sh0 8 0 R >> >>",
+                shape,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 600 500] \
+                 /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh1 9 0 R >> >>",
+                mask,
+            ),
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [100 0 500 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [0.2 0 0] /C1 [0.2 0 0] /N 1 >> >>"
+                .into(),
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [100 0 500 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>"
+                .into(),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        fn walk<'a>(shapes: &'a [Shape], out: &mut Vec<&'a Shape>) {
+            for s in shapes {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => walk(contents, out),
+                    ShapeKind::Group { children } => walk(children, out),
+                    _ => out.push(s),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&imp.pages[0].shapes, &mut found);
+        let faded: Vec<_> = found
+            .iter()
+            .filter(|s| {
+                s.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        tracedraw_core::live::Effect::Transparency {
+                            mask: Fill::Fountain(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(faded.len(), 1, "{found:#?} {:?}", imp.warnings);
+    }
+
     fn one_page(content: &str, resources: &str, extra: &[String]) -> Vec<u8> {
         let mut objs = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -7706,6 +7809,25 @@ mod tests {
             assert_eq!(devanagari_logical_order(typed, false), typed);
             assert_eq!(devanagari_logical_order(typed, true), typed);
         }
+    }
+
+    /// A word processor draws each Arabic vowel mark before its letter
+    /// (the mark over a word's last letter right after the space on its
+    /// left): the marks stay on their own letters, and the space stays
+    /// between the words (#6143). A damma went to the letter before its
+    /// own, and a tanween over a word's last letter after the space.
+    #[test]
+    fn marks_drawn_before_their_letters_stay_on_them() {
+        // Shadda, dal, ain, damma, yeh, as drawn: yeh damma ain dal shadda.
+        assert_eq!(
+            rtl_typed_order("\u{651}\u{62F}\u{639}\u{64F}\u{64A}"),
+            "\u{64A}\u{64F}\u{639}\u{62F}\u{651}"
+        );
+        // Space, tanween, alif, hamza, dal, beh: the word, then the space.
+        assert_eq!(
+            rtl_typed_order(" \u{64B}\u{627}\u{621}\u{62F}\u{628}"),
+            "\u{628}\u{62F}\u{621}\u{627}\u{64B} "
+        );
     }
 
     /// Hebrew and Arabic drawn as PDFs draw them, left to right on the

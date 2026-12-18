@@ -1301,6 +1301,8 @@ pub struct App {
     /// it is saved under a name of its own: opening that file again shows
     /// this drawing instead of a second copy (#645).
     pub opened_from: Option<PathBuf>,
+    /// The original CDR whose contents were simplified when opened.
+    pub(crate) cdr_lossy_source: Option<PathBuf>,
     /// The drawing's file in a GitHub repository, when it came from one.
     pub remote: Option<crate::github::Remote>,
     /// The last vector object's picture without its bitmap effects, by its
@@ -1542,6 +1544,18 @@ pub struct App {
     pub balloon_tip_drag: Option<ShapeId>,
     /// 3-point tools: the base segment already dragged, waiting for the third click.
     pub three_point_base: Option<(Point, Point)>,
+    /// 3-Point Curve by clicks (#6287): the chord's first click, waiting
+    /// for the second.
+    pub three_point_first: Option<Point>,
+    /// The Objects panel was clicked after the drawing: with Options >
+    /// Edit > Arrow keys in the Objects panel, the arrows move among its
+    /// rows (#6239).
+    pub objects_panel_focus: bool,
+    /// Options > Tools > Type measures while drawing (#6290): what has
+    /// been typed so far, and the corner a Rectangle or Ellipse tool
+    /// click left for a typed size.
+    pub typed_measure: String,
+    pub measure_anchor: Option<Point>,
     /// The first line of the 3-Point Ellipse is being dragged with Ctrl
     /// held: it is the radius of a circle round the press point, drawn
     /// when the button is let go (#2550).
@@ -1962,10 +1976,11 @@ pub struct App {
     /// segment straight, so the step is 45 degrees (#5774).
     pub constrain_straight: std::cell::Cell<bool>,
     /// The misspelled-word underlines of every text on the page (#5822),
-    /// kept for the drawing, revision, page and text being typed.
+    /// kept for the drawing, revision, page, text being typed and fonts'
+    /// generation.
     #[allow(clippy::type_complexity)]
     pub page_spelling_marks: std::cell::RefCell<
-        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
+        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>, u64), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
     >,
     /// Bitmaps > Edit Inside: the picture whose pixels are being edited
     /// in place (see pixel_edit_app.rs).
@@ -2099,6 +2114,9 @@ pub struct App {
     pub benchmark: crate::ui::benchmark::Bench,
     /// The pan's slide after a flick (#831).
     pub pan_inertia: crate::view_motion::PanInertia,
+    /// Where the view last panned to under a middle-button drag: the
+    /// next move pans from there (#6394).
+    pub middle_pan_at: Option<egui::Pos2>,
     /// The Font Sampler docker.
     pub font_sampler: crate::ui::font_sampler::FontSampler,
     /// View > Draw in Perspective.
@@ -2425,6 +2443,7 @@ pub struct App {
     /// to Layer on top, whatever the tool (#2601).
     pub context_docker: Option<ShapeId>,
     pub scripts_output: Vec<String>,
+    pub(crate) plugin_canvas_tool: Option<crate::plugins::CanvasTool>,
     pub script_source: String,
     /// Scripts panel debugger: the running script, the line it is paused
     /// at, the breakpoints (lines) and the expression to evaluate.
@@ -2517,6 +2536,8 @@ pub struct App {
     /// makes the whole object evenly transparent (Uniform), or a drag
     /// lays a gradient across it (the default).
     pub transparency_uniform_mode: bool,
+    /// A drag on the on-page transparency slider is under way (#6412).
+    pub transparency_slider_drag: bool,
     /// The Glyphs docker's font and character range.
     pub glyph_font: String,
     pub glyph_range: usize,
@@ -3018,6 +3039,9 @@ pub enum EffectKind {
 pub enum Workspace {
     Default,
     Lite,
+    /// The fewest things: no standard bar, panels or rulers, and the
+    /// menus and toolbox of the Simple interface.
+    Essential,
     Classic,
     Illustration,
     PageLayout,
@@ -3028,9 +3052,10 @@ pub enum Workspace {
 
 impl Workspace {
     /// Every built-in workspace, in the order the menus list them.
-    pub const ALL: [Workspace; 6] = [
+    pub const ALL: [Workspace; 7] = [
         Workspace::Default,
         Workspace::Lite,
+        Workspace::Essential,
         Workspace::Classic,
         Workspace::Illustration,
         Workspace::PageLayout,
@@ -3041,6 +3066,7 @@ impl Workspace {
         match self {
             Workspace::Default => "default",
             Workspace::Lite => "lite",
+            Workspace::Essential => "essential",
             Workspace::Classic => "classic",
             Workspace::Illustration => "illustration",
             Workspace::PageLayout => "page_layout",
@@ -3050,6 +3076,7 @@ impl Workspace {
     pub fn from_id(id: &str) -> Self {
         match id {
             "lite" => Workspace::Lite,
+            "essential" => Workspace::Essential,
             "classic" => Workspace::Classic,
             "illustration" => Workspace::Illustration,
             "page_layout" => Workspace::PageLayout,
@@ -3872,6 +3899,7 @@ impl App {
             file: None,
             file_holds: Default::default(),
             opened_from: None,
+            cdr_lossy_source: None,
             remote: None,
             vector_fx_base: Default::default(),
             github: Default::default(),
@@ -3974,6 +4002,10 @@ impl App {
             balloon_bend: 0.0,
             balloon_tip_drag: None,
             three_point_base: None,
+            three_point_first: None,
+            objects_panel_focus: false,
+            typed_measure: String::new(),
+            measure_anchor: None,
             three_point_circle: false,
             media_width: 3.0,
             media_angle: 45.0,
@@ -4198,6 +4230,7 @@ impl App {
             wheel_warp: None,
             benchmark: Default::default(),
             pan_inertia: Default::default(),
+            middle_pan_at: None,
             font_sampler: Default::default(),
             perspective: None,
             effect_picker: Default::default(),
@@ -4356,6 +4389,7 @@ impl App {
             context_locked: None,
             context_docker: None,
             scripts_output: Vec::new(),
+            plugin_canvas_tool: None,
             script_source: String::new(),
             script_debug: None,
             macros: Default::default(),
@@ -4399,6 +4433,7 @@ impl App {
             crop_drag: None,
             transparency_default: Default::default(),
             transparency_uniform_mode: false,
+            transparency_slider_drag: false,
             glyph_font: String::new(),
             glyph_range: 0,
             glyph_search: String::new(),
@@ -6636,6 +6671,14 @@ impl App {
                 self.show_dockers = false;
                 self.show_rulers = false;
             }
+            Workspace::Essential => {
+                self.show_standard_toolbar = false;
+                self.show_property_bar = true;
+                self.show_toolbox = true;
+                self.show_status_bar = true;
+                self.show_dockers = false;
+                self.show_rulers = false;
+            }
             Workspace::Illustration => {
                 self.show_standard_toolbar = true;
                 self.show_property_bar = true;
@@ -6698,11 +6741,19 @@ impl App {
     }
 
     pub fn document_name(&self) -> String {
-        // Imported files (.cdr, .svg) have no native path yet; their title
-        // comes from the document.
+        // Imported files (.cdr, .svg, a PDF) have no native path yet: they
+        // go by the name of the file they were read from, not by a title
+        // stored inside it, which a PDF keeps from the drawing it was made
+        // from (#6614); a drawing read from no file goes by its title.
         self.file
             .as_ref()
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .or(self.opened_from.as_ref())
+            .and_then(|p| {
+                crate::files::plain_path(p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| {
                 let t = self.doc().title.trim();
                 if t.is_empty() || t == "Untitled" {
@@ -7655,6 +7706,13 @@ impl App {
                 self.status = e.to_string();
             }
         }
+        // A live area object moved, turned or resized away from its area
+        // stays where it was put as an ordinary object (#6526).
+        if let Some(k) = self.unlive_moved_areas(&cmd) {
+            if let Err(e) = self.engine.amend(&k) {
+                self.status = e.to_string();
+            }
+        }
         // Live area objects take the new shape of their areas (#5064).
         if let Some(k) = self.refit_live_areas() {
             if let Err(e) = self.engine.amend(&k) {
@@ -8022,6 +8080,11 @@ impl App {
     }
 
     pub fn choose_tool(&mut self, tool: Tool) {
+        // A tool chosen in the toolbox or by its key ends choosing pages
+        // in the Multipage View, so clicks reach objects again (#6324).
+        if self.page_batch.picking {
+            self.set_page_picking(false);
+        }
         // An eyedropper chosen again (toolbox, its key, Space back to it)
         // starts out sampling, with the pipette: it stayed in Apply mode
         // with the colour taken last, so a new colour needed Ctrl+click
@@ -8034,6 +8097,7 @@ impl App {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        self.plugin_canvas_tool = None;
         // Uniform Transparency is the Transparency tool in its Uniform way
         // (a click makes the whole object evenly transparent); its flyout
         // in the toolbox keeps the way last chosen.
@@ -8053,6 +8117,9 @@ impl App {
             self.finish_text();
             self.table_edit = None;
             self.three_point_base = None;
+            self.three_point_first = None;
+            self.measure_anchor = None;
+            self.typed_measure.clear();
             // A shape being drawn never outlives its tool (#1923).
             if matches!(self.drag, Drag::Box { .. }) {
                 self.drag = Drag::None;
@@ -8988,8 +9055,9 @@ impl App {
                         .iter()
                         .any(|l| l.shapes.iter().any(|s| s.id == te.shape));
                     let own = top_level && te.step == Some(depth) && self.engine.at_recorded_step();
+                    // A callout's text takes its callout (#6506).
                     let cmd = Command::DeleteShapes {
-                        shapes: vec![te.shape],
+                        shapes: self.with_whole_callouts(vec![te.shape]),
                     };
                     let _ = if own {
                         self.engine.amend(&cmd)
@@ -9058,7 +9126,8 @@ impl App {
         if self.selection.is_empty() {
             return;
         }
-        let mut shapes = std::mem::take(&mut self.selection);
+        let taken = std::mem::take(&mut self.selection);
+        let mut shapes = self.with_whole_callouts(taken);
         // The dimensions measuring what goes, when so set (#4211).
         if self.settings.delete_dimensions_with_object {
             let more = self.dimensions_measuring(&shapes);
@@ -9082,6 +9151,16 @@ impl App {
         let flow = self.flow_around_deleted(&shapes);
         let before = self.engine.revision();
         self.run(Command::DeleteShapes { shapes });
+        // The text being typed went with what was deleted: the typing
+        // ends with it (#6506).
+        if self
+            .text_edit
+            .as_ref()
+            .is_some_and(|te| self.doc().find_shape(te.shape).is_none())
+        {
+            self.text_edit = None;
+            self.ime_preedit.clear();
+        }
         if flow.is_empty() || self.engine.revision() == before {
             return;
         }
@@ -9922,26 +10001,83 @@ impl App {
     }
 
     /// The moves of [`Self::order`]: 0 to the front of the layer, 1 one
-    /// forward, 2 one back, else to the back.
+    /// forward, 2 one back, else to the back. The selected objects of a
+    /// layer keep their order among themselves: to the back the lowest
+    /// goes first to the very bottom, the next just above it, and so on.
+    /// Moved one by one in the order they were picked, objects already at
+    /// the bottom stayed while the others went beneath them one after the
+    /// other, turning their order round (#6585).
     fn order_commands(&self, op: u8) -> Vec<Command> {
         let doc = self.doc();
-        let mut cmds = Vec::new();
+        // The selected objects of each layer, by their place in it.
+        let mut by_layer: Vec<(tracedraw_core::LayerId, Vec<(usize, ShapeId)>)> = Vec::new();
         for id in &self.selection {
             if let Ok((layer_id, idx)) = doc.locate(*id) {
-                let len = doc.layer(layer_id).map(|l| l.shapes.len()).unwrap_or(1);
-                let target = match op {
-                    0 => len.saturating_sub(1),
-                    1 => (idx + 1).min(len.saturating_sub(1)),
-                    2 => idx.saturating_sub(1),
-                    _ => 0,
-                };
-                if target != idx {
-                    cmds.push(Command::Reorder {
-                        shape: *id,
-                        layer: layer_id,
-                        index: target,
-                    });
+                match by_layer.iter_mut().find(|(l, _)| *l == layer_id) {
+                    Some((_, v)) => v.push((idx, *id)),
+                    None => by_layer.push((layer_id, vec![(idx, *id)])),
                 }
+            }
+        }
+        let mut cmds = Vec::new();
+        for (layer_id, mut picked) in by_layer {
+            let Ok(layer) = doc.layer(layer_id) else {
+                continue;
+            };
+            picked.sort();
+            picked.dedup();
+            // The layer's order as the moves change it.
+            let mut order: Vec<ShapeId> = layer.shapes.iter().map(|s| s.id).collect();
+            let len = order.len();
+            let n = picked.len();
+            // The moves, each with the place it goes to: the top ones first
+            // when going up, the bottom ones first when going down, so one
+            // moved does not pass another of the selection.
+            let moves: Vec<(ShapeId, usize)> = match op {
+                0 => picked
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(k, &(_, id))| (id, len - n + k))
+                    .collect(),
+                1 => picked
+                    .iter()
+                    .rev()
+                    .map(|&(idx, id)| (id, (idx + 1).min(len.saturating_sub(1))))
+                    .collect(),
+                2 => picked
+                    .iter()
+                    .map(|&(idx, id)| (id, idx.saturating_sub(1)))
+                    .collect(),
+                _ => picked
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &(_, id))| (id, k))
+                    .collect(),
+            };
+            // One forward or back, an object stops below (above) the one
+            // of the selection that moved before it: the run moves as one.
+            let mut last: Option<usize> = None;
+            for (id, target) in moves {
+                let Some(now) = order.iter().position(|s| *s == id) else {
+                    continue;
+                };
+                let target = match (op, last) {
+                    (1, Some(l)) => target.min(l.saturating_sub(1)).max(now),
+                    (2, Some(l)) => target.max(l + 1).min(now),
+                    _ => target,
+                };
+                last = Some(target);
+                if now == target {
+                    continue;
+                }
+                let s = order.remove(now);
+                order.insert(target.min(order.len()), s);
+                cmds.push(Command::Reorder {
+                    shape: id,
+                    layer: layer_id,
+                    index: target,
+                });
             }
         }
         cmds
@@ -11094,6 +11230,7 @@ impl App {
         }
         // Objects of a `.cdr` file left out because they could not be read.
         let mut unread = 0usize;
+        let mut cdr_read_incomplete = false;
         let mut damaged: Option<String> = None;
         let mut shrunk = Vec::new();
         // A PDF opened as pictures, at this resolution (#2570).
@@ -11581,6 +11718,10 @@ impl App {
                 e
             })
             .map(|(mut doc, mut report)| {
+                cdr_read_incomplete = report.bitmap_scale.is_some()
+                    || report.bitmap_effects_omitted
+                    || report.skipped_objects > 0
+                    || anyway;
                 // Embedded spreadsheets as editable tables, when asked (#5375).
                 if workbook_tables {
                     let books = std::mem::take(&mut report.workbooks);
@@ -11637,6 +11778,9 @@ impl App {
                 }
                 self.opened_from = (!crate::files::WEB && !is_template_path(&path))
                     .then(|| crate::files::canonical(&path));
+                if cdr_read_incomplete {
+                    self.cdr_lossy_source.clone_from(&self.opened_from);
+                }
                 self.cdr_version = cdr_version;
                 self.cdr_unsaved_version =
                     opened_version.filter(|v| *v < tracedraw_cdr::write::CHECKED_SINCE);
@@ -11708,6 +11852,9 @@ impl App {
                 // it anyway, not only in a line of the status bar (#4332).
                 if let Some(reason) = damaged {
                     self.dialog = crate::ui::dialogs::Dialog::DamagedFile { path, reason };
+                } else if matches!(ext.as_str(), "cdr" | "cmx") {
+                    log::warn!("{}", self.status);
+                    self.dialog = crate::ui::dialogs::Dialog::OpenDrawingError(self.status.clone());
                 }
             }
         }
@@ -11789,6 +11936,20 @@ impl App {
     }
 
     fn save_to_with(&mut self, path: PathBuf, progress: bool) {
+        if self.is_lossy_cdr_source(&path) {
+            self.dialog = crate::ui::dialogs::Dialog::ConfirmCdrOverwrite { path };
+            return;
+        }
+        self.save_to_confirmed(path, progress);
+    }
+
+    fn is_lossy_cdr_source(&self, path: &std::path::Path) -> bool {
+        self.cdr_lossy_source
+            .as_ref()
+            .is_some_and(|source| crate::files::same_path(source, &crate::files::canonical(path)))
+    }
+
+    pub(crate) fn save_to_confirmed(&mut self, path: PathBuf, progress: bool) {
         // Script > Record keeps the save (#5134).
         self.note_recorded_line(&crate::scripting::save_script_line(&path, false));
         // A save still being written ends first: two never write at once.
@@ -11995,6 +12156,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.engine.mark_saved();
+                if self.is_lossy_cdr_source(&path) {
+                    self.cdr_lossy_source = None;
+                }
                 self.file = Some(path.clone());
                 // A file that was not there to be held is now.
                 self.file_holds.written(&path);
@@ -12372,7 +12536,7 @@ impl App {
     /// the Microsoft Store opens its Store page instead: the Store updates it.
     pub fn check_for_updates(&mut self, ctx: Option<egui::Context>) {
         if crate::updates::store_install() {
-            self.open_url(crate::updates::STORE_PAGE);
+            self.open_url(crate::updates::store_page());
             return;
         }
         // The box says what the card would: no card over it afterwards.
@@ -13387,23 +13551,12 @@ impl App {
         (String, Option<String>),
     > {
         tracedraw_cdr::set_open_ram(Self::free_ram());
-        let bytes = crate::files::read(path).map_err(|e| (e.to_string(), None))?;
-        let title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled")
-            .to_string();
-        let read = if anyway {
-            tracedraw_cdr::open_bytes_damaged(&bytes, &title)
-        } else {
-            tracedraw_cdr::open_bytes(&bytes, &title)
-        };
-        let (mut doc, report) = read.map_err(|e| {
+        let (mut doc, report) = crate::files::open_cdr(path, anyway).map_err(|e| {
             let why = match &e {
                 tracedraw_cdr::Error::Damaged(why) => Some(why.clone()),
                 _ => None,
             };
-            (e.to_string(), why)
+            (crate::opening::cdr_error_message(&e), why)
         })?;
         // Clones saved by TraceDraw follow their masters again (#2879).
         crate::object_clone::rebase_clone_links(&mut doc);
@@ -15641,6 +15794,38 @@ mod tests {
         assert!(near(t(&app, g), t(&app, f)));
     }
 
+    /// #6614: a PDF opens under its own file's name in the tab and the
+    /// title bar, never under the title stored inside it (the name of the
+    /// drawing it was made from, the same in every PDF exported from
+    /// it); that title stays the drawing's title.
+    #[test]
+    fn an_opened_pdf_goes_by_its_file_name_not_the_title_inside_it() {
+        let mut src =
+            tracedraw_core::Document::new("Inside title", tracedraw_core::document::paper::A4);
+        let id = src.ids_mut().shape();
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 30.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(tracedraw_core::Color::rgb8(255, 0, 0));
+        src.pages[0].layers[0].shapes.push(s);
+        let dir = std::env::temp_dir().join(format!("tracedraw-pdfname-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Beachy Head 5ml.pdf");
+        std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(&src)).expect("written");
+        let mut app = App::headless();
+        app.settings.formats.pdf_ask_text = false;
+        app.open_path(path.clone());
+        assert_eq!(app.doc().title, "Inside title", "{}", app.status);
+        assert_eq!(app.document_name(), "Beachy Head 5ml");
+        assert_eq!(app.export_stem(), "Beachy Head 5ml");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The name an export starts with: the drawing's file, else the
     /// `.cdr` it was opened from (it has no file of its own until saved),
     /// else its name as the tab shows it, in the interface's language
@@ -17015,6 +17200,7 @@ mod tests {
         for ws in [
             Workspace::Default,
             Workspace::Lite,
+            Workspace::Essential,
             Workspace::Classic,
             Workspace::Touch,
         ] {
@@ -17833,6 +18019,55 @@ mod tests {
         // Not saved over: a print file is not a drawing.
         assert!(back.file.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_an_incomplete_cdr_over_its_source_requires_confirmation() {
+        let dir = std::env::temp_dir().join(format!("td-cdr-source-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.cdr");
+        let original = b"original drawing";
+        std::fs::write(&path, original).unwrap();
+        let mut app = App::headless();
+        let doc = app.doc().clone();
+        let report = tracedraw_cdr::ParseReport {
+            version: Some(tracedraw_cdr::Version(27)),
+            bitmap_scale: Some(0.5),
+            ..Default::default()
+        };
+        app.opened_read = Some((
+            path.clone(),
+            Ok(crate::opening::OpenedFile::Cdr(doc, Box::new(report))),
+        ));
+        app.open_path_with_password(path.clone(), "");
+        app.save_to(path.clone());
+        assert!(
+            matches!(&app.dialog, crate::ui::dialogs::Dialog::ConfirmCdrOverwrite { path: target } if target == &path)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let copy = dir.join("copy.cdr");
+        app.save_to(copy.clone());
+        assert!(copy.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_cdr_from_welcome_shows_the_reason_and_keeps_the_drawing() {
+        let mut app = App::headless();
+        app.show_welcome = true;
+        let path = std::path::PathBuf::from("large.cdr");
+        let reason = crate::opening::cdr_error_message(&tracedraw_cdr::Error::NeedsMemory {
+            need: 7_000_000_000,
+            free: 5_000_000_000,
+        });
+        let pages = app.doc().pages.len();
+        app.opened_read = Some((path.clone(), Err(reason.clone())));
+        app.open_path(path);
+        assert!(matches!(&app.dialog, crate::ui::dialogs::Dialog::OpenDrawingError(text)
+            if text.contains("large.cdr") && text.contains(&reason)));
+        assert_eq!(app.doc().pages.len(), pages);
+        assert!(app.settings.recent_files.iter().all(|p| !p.ends_with("large.cdr")));
     }
 
     #[test]

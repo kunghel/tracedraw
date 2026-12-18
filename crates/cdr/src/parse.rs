@@ -38,6 +38,10 @@ pub struct ParseReport {
     pub layers: usize,
     pub shapes: usize,
     pub skipped_objects: usize,
+    /// Per-axis scale applied when the full bitmap set could not fit.
+    pub bitmap_scale: Option<f64>,
+    /// Whether a bitmap effect could not be represented in the drawing.
+    pub bitmap_effects_omitted: bool,
     pub warnings: Vec<String>,
     /// The chunk tags and `loda` argument types the reader left
     /// uninterpreted, with their counts (RIFF files only; see
@@ -50,6 +54,11 @@ pub struct ParseReport {
 }
 
 impl ParseReport {
+    pub(crate) fn warn_bitmap_effect(&mut self, msg: impl Into<String>) {
+        self.bitmap_effects_omitted = true;
+        self.warn(msg);
+    }
+
     pub(crate) fn warn(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         if self.warnings.len() < 200 && !self.warnings.contains(&msg) {
@@ -140,41 +149,36 @@ fn bitmap_budget(free_ram: u64) -> u64 {
     (free * 35 / 100).clamp(floor, 1536 << 20)
 }
 
-/// How much the file's pictures may shrink so they fit the RAM the caller
-/// saw and the 32 768 px pixmap side. 1.0 = draw as stored.
-fn plan_bitmap_scale(datas: &[&[u8]], v: u16, free_ram: u64) -> f64 {
-    let mut px = 0u64;
-    let mut max_side = 0u64;
-    let mut n = 0usize;
-    for d in datas {
-        if let Some(h) = bitmap_header(d, v) {
-            n += 1;
-            px = px.saturating_add(h.width as u64 * h.height as u64);
-            max_side = max_side.max(h.width.max(h.height) as u64);
+/// Count the decoded pixels and the largest side of the picture set.
+fn bitmap_footprint(datas: &[&[u8]], v: u16) -> (usize, u64, u64) {
+    let mut count = 0;
+    let mut pixels = 0u64;
+    let mut max_side = 0;
+    for data in datas {
+        if let Some(h) = bitmap_header(data, v) {
+            count += 1;
+            pixels = pixels.saturating_add(u64::from(h.width) * u64::from(h.height));
+            max_side = max_side.max(u64::from(h.width.max(h.height)));
         }
     }
-    if px == 0 {
-        return 1.0;
-    }
-    let free = if free_ram == 0 { 2 << 30 } else { free_ram };
-    let budget = bitmap_budget(free_ram);
-    let rgba = px.saturating_mul(4);
-    let mut k = if rgba > budget {
+    (count, pixels, max_side)
+}
+
+/// Per-axis scale that fits the decoded pixels and the renderer's 32 768
+/// pixel limit. 1.0 draws and saves the picture at its original size.
+fn plan_bitmap_scale(pixels: u64, max_side: u64, budget: u64) -> f64 {
+    let rgba = pixels.saturating_mul(4);
+    let mut scale = if rgba > budget {
         (budget as f64 / rgba as f64).sqrt()
     } else {
         1.0
     };
-    // The renderer's pixmap limit is 32 768 on a side (8192 is only the
-    // screen window of the Pixels view, not the stored bitmap).
-    if max_side as f64 * k > 32_768.0 {
-        k = 32_768.0 / max_side as f64;
+    if max_side as f64 * scale > 32_768.0 {
+        scale = 32_768.0 / max_side as f64;
     }
-    let k = k.clamp(0.02, 1.0);
-    if k < 1.0 {
-        log::warn!("bitmaps: {n} picture(s), {px} px, sampling to {k:.2} (free {free} bytes)");
-    }
-    k
+    scale.clamp(0.02, 1.0)
 }
+
 /// CDR coordinate unit (version 6 and later) to millimetres.
 const UNIT_MM: f64 = 25.4 / 254000.0;
 /// Coordinate unit of versions before 6 (1/1000 inch) to millimetres.
@@ -213,6 +217,7 @@ pub(crate) const KNOWN_ARGS: &[u32] = &[
     ARG_HIDDEN,
     ARG_WRAP_STYLE,
     ARG_WRAP_OFFSET,
+    ARG_WINDING,
     ARG_MESH,
     ARG_GUIDE_LINE,
     ARG_BLEND_STEPS,
@@ -259,8 +264,16 @@ const ARG_HIDDEN: u32 = 16016;
 /// a rectangle of a version 20 file (#4142).
 const ARG_WRAP_STYLE: u32 = 13001;
 const ARG_WRAP_OFFSET: u32 = 13000;
+/// Object argument 14001: the object's fill rule (u32; 1 fills nonzero,
+/// so parts that overlap stay filled). Seen with 1 on the curves of
+/// lettering turned into curves, in a version 15 file and the same
+/// drawing saved as version 27, where the style string also holds
+/// `winding` "1" (#6382); other curves leave it out.
+const ARG_WINDING: u32 = 14001;
 /// Byte 0 of an object's `flgs`: the object is locked (#2347).
 pub(crate) const OBJECT_LOCKED: u8 = 0x10;
+/// Bit 0 of byte 1 in an object or group state marks it hidden.
+pub(crate) const OBJECT_HIDDEN: u8 = 0x01;
 
 /// Family and size used when neither the run nor its style names one.
 const DEFAULT_FAMILY: &str = "Arial";
@@ -927,6 +940,9 @@ struct Ctx<'a> {
     /// frame's number (`spnd`) to the number of the frame holding the
     /// text and its place in the run (#4104, #2018).
     text_chains: HashMap<u32, (u32, usize)>,
+    /// The columns of each frame a text runs on into, by its number, from
+    /// the frame list of the text's record (#6639).
+    chain_columns: HashMap<u32, (u32, f64)>,
     /// The paragraph frames read, with their numbers, to mark the runs
     /// once every frame is read.
     frame_shapes: Vec<(u32, tracedraw_core::ShapeId)>,
@@ -1029,6 +1045,7 @@ impl<'a> Ctx<'a> {
             spnd_shapes: HashMap::new(),
             spids: HashMap::new(),
             text_chains: HashMap::new(),
+            chain_columns: HashMap::new(),
             frame_shapes: Vec::new(),
             pending_frame_number: None,
 
@@ -1303,6 +1320,10 @@ pub(crate) fn parse_document_kept_data(
             }
         });
     }
+    let first_page_size = pages
+        .iter()
+        .find(|pc| !ctx.page_is_master(pc))
+        .and_then(|pc| ctx.page_own_size(pc));
     for pc in pages.iter() {
         let page_id = doc.ids_mut().page();
         let is_master = ctx.page_is_master(pc);
@@ -1310,7 +1331,17 @@ pub(crate) fn parse_document_kept_data(
             master_background = ctx.page_background(pc);
         }
         // A page may carry its own size in its `loda` (argument 19130).
-        let size = ctx.page_own_size(pc).unwrap_or(page_size);
+        // A master page has none of its own in some files, and the
+        // document's size (`mcfg`) can be the other way round than the
+        // pages': its objects are placed from the centre of the pages they
+        // show on, so they take the size of the first page (a landscape
+        // file whose master page held a grid sat 43 mm off).
+        let own = ctx.page_own_size(pc);
+        let size = if is_master && has_pages {
+            master_page_size(own, first_page_size, page_size)
+        } else {
+            own.unwrap_or(page_size)
+        };
         // A page the user named keeps the name in its `loda` (argument
         // 1000); the others get "Page N" once the master page is dropped.
         let mut page = Page {
@@ -1346,6 +1377,11 @@ pub(crate) fn parse_document_kept_data(
                 Some(t) if t & 0x0f == 0x0a => {
                     layer.visible = !layer.shapes.is_empty() && !ctx.layer_hidden(lc);
                     layer.printable = false;
+                    // What lies on a guides layer, the master page's or a
+                    // page's own, shows in the guidelines' colour, as the
+                    // file's program draws it (a grid and its diagonals,
+                    // the dimension lines kept there, show blue).
+                    guide_coloured_outlines(&mut layer.shapes, doc.metadata.guides.color);
                 }
                 _ => layer.visible = !ctx.layer_hidden(lc),
             }
@@ -1421,6 +1457,12 @@ pub(crate) fn parse_document_kept_data(
             if let Some(s) = doc.find_shape_mut(id) {
                 s.data.retain(|(k, _)| k != FLOW_KEY);
                 s.data.push((FLOW_KEY.to_string(), format!("{head}:{place}")));
+                if let (Some((cols, gap)), ShapeKind::Text { para, .. }) =
+                    (ctx.chain_columns.get(&n).copied(), &mut s.kind)
+                {
+                    para.columns = cols;
+                    para.gutter = gap * 25.4 / 254000.0;
+                }
             }
         }
     }
@@ -1653,7 +1695,7 @@ impl<'a> Ctx<'a> {
     /// groups use record type 0x10 and keep their children's own state.
     fn shape_hidden(&self, oc: &Chunk) -> bool {
         self.v >= 16
-            && matches!(self.flags(oc), Some(f) if (f[3] & 0xf8 == 0x08 || f[3] == 0x10) && f[1] & 1 != 0)
+            && matches!(self.flags(oc), Some(f) if (f[3] & 0xf8 == 0x08 || f[3] == 0x10) && f[1] & OBJECT_HIDDEN != 0)
     }
 
     fn page_is_master(&self, pc: &Chunk) -> bool {
@@ -1783,9 +1825,14 @@ impl<'a> Ctx<'a> {
             // group is wholly see-through; the file's own preview of the
             // #4306 drawing leaves such groups out. Kept as a black mask,
             // so the group stays in the drawing to edit.
-            _ if self.empty_vector_patterns.contains(&fill_id) => {
+            // From version 27 on (the #4306 file). A version 26 file's
+            // program draws such a group as it is: the pin of a legend
+            // whose copy holds an empty pattern shows blue beside the
+            // map's own.
+            _ if self.empty_vector_patterns.contains(&fill_id) && self.v >= 27 => {
                 Some(Fill::Solid(Color::Gray { v: 0.0 }))
             }
+            _ if self.empty_vector_patterns.contains(&fill_id) => None,
             _ => {
                 self.report.warn(format!(
                     "group transparency names fill {fill_id}, not a vector pattern; group drawn opaque"
@@ -2927,6 +2974,10 @@ impl<'a> Ctx<'a> {
                 span.set_feature(tag, Some(true));
             }
         }
+        // A variable font's axes set on the text (#6364).
+        for (tag, value) in style.font_axes.iter().flatten() {
+            span.set_variation(tag, Some(*value));
+        }
         // Range kerning (#5578), kept as a fraction of the space, the
         // span's as a share of the em: the space of the common sans faces
         // is 0.278 em wide.
@@ -3065,6 +3116,17 @@ impl<'a> Ctx<'a> {
         if let (Some(head), true) = (frame_number, parsed.frame_ids.len() > 1) {
             for (place, n) in parsed.frame_ids.iter().enumerate() {
                 self.text_chains.insert(*n, (head, place));
+                // Each frame keeps columns of its own, listed with it in
+                // the record of the frame the text starts in; the frames
+                // it ran on into opened with one column each (#6639).
+                if let Some(c) = parsed
+                    .frame_styles
+                    .get(place)
+                    .and_then(|s| s.as_deref())
+                    .and_then(text::frame_columns)
+                {
+                    self.chain_columns.insert(*n, c);
+                }
             }
         }
         self.pending_on_path = parsed.on_path.then_some(OnPathText {
@@ -4389,8 +4451,13 @@ impl<'a> Ctx<'a> {
             }
             let fit = Affine::translate((rect.x0, rect.y0))
                 * Affine::scale_non_uniform(rect.width() / size.width, rect.height() / size.height);
+            // The outlines shrink or grow with the picture: the player
+            // gives their widths at its own size (a thick equation
+            // fraction bar came out millimetres wide, #5941).
+            let k = (rect.width() / size.width * rect.height() / size.height).sqrt();
             for s in &mut shapes {
                 s.absorb(fit);
+                scale_outlines(s, k);
             }
             // Question marks the picture's program drew for characters
             // it could not show, read back from the workbook kept with
@@ -5410,6 +5477,28 @@ impl<'a> Ctx<'a> {
         granted
     }
 
+    /// An object's `ftil`: six f64, the matrix its fill's tiles are laid
+    /// by (rows a c e; b d f as in `trfd`, the offsets in coordinate
+    /// units). `None` when it cannot be read, or leaves the tiles as they
+    /// are (no turn, scale or skew).
+    fn fill_transform(&self, d: &[u8]) -> Option<Affine> {
+        let mut r = self.reader(d);
+        let unit = if self.v16() { UNIT16_MM } else { UNIT_MM };
+        let (a, c, e, b, dd, f) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?);
+        let m = Affine::new([a, b, c, dd, e * unit, f * unit]);
+        let linear = [a, b, c, dd];
+        if !m.as_coeffs().iter().all(|x| x.is_finite())
+            || (a * dd - b * c).abs() < 1e-9
+            || linear
+                .iter()
+                .zip([1.0, 0.0, 0.0, 1.0])
+                .all(|(x, i)| (x - i).abs() < 1e-9)
+        {
+            return None;
+        }
+        Some(m)
+    }
+
     /// `obj `: one object, built from its `loda` (attributes) and `trfd`.
     fn read_object(
         &mut self,
@@ -5419,10 +5508,13 @@ impl<'a> Ctx<'a> {
     ) -> Option<Shape> {
         let mut loda = None;
         let mut trfd = None;
+        let mut ftil = None;
         let mut envds: Vec<&Chunk> = Vec::new();
         oc.walk(&mut |c, _| {
             if (c.is(b"loda") || c.is(b"lobj")) && loda.is_none() {
                 loda = Some(c);
+            } else if c.is(b"ftil") && ftil.is_none() {
+                ftil = Some(c);
             } else if c.is(b"trfd") && trfd.is_none() {
                 trfd = Some(c);
             } else if c.is(b"envd") && trfd.is_some() {
@@ -5479,6 +5571,7 @@ impl<'a> Ctx<'a> {
         let mut hidden = false;
         let mut wrap_style: Option<u32> = None;
         let mut wrap_offset: Option<u32> = None;
+        let mut winding: Option<u32> = None;
         let mut coords: Option<Arg> = None;
         let mut polygon: Option<PolygonInfo> = None;
         let mut style_id: Option<u32> = None;
@@ -5492,6 +5585,9 @@ impl<'a> Ctx<'a> {
         // Where a version 15 graded transparency starts and ends, in the
         // object's own space.
         let mut v15_mask_axis: Option<(Point, Point)> = None;
+        // A version 16+ graded transparency whose record holds no points:
+        // its run in the object's box, from its greys' fill (#6407).
+        let mut mask_frame: Option<tracedraw_core::style::FountainHandles> = None;
         // Where a linear fountain fill starts and ends, in the object's own
         // space (argument 12010 before version 16, #5587).
         let mut fill_axis: Option<(Point, Point)> = None;
@@ -5510,6 +5606,8 @@ impl<'a> Ctx<'a> {
                 ARG_OPACITY => {
                     if let Some(axis) = self.read_graded_transparency_axis(d, *arg) {
                         v15_mask_axis = Some(axis);
+                    } else {
+                        mask_frame = self.read_graded_transparency_frame(d, *arg);
                     }
                     record_transparency = self.read_transparency_record_v16(d, *arg);
                     record_merge = self.read_transparency_merge(d, *arg);
@@ -5578,6 +5676,7 @@ impl<'a> Ctx<'a> {
                 ARG_HIDDEN => hidden = self.reader_at(d, arg.off).u32().is_some_and(|h| h != 0),
                 ARG_WRAP_STYLE => wrap_style = self.reader_at(d, arg.off).u32(),
                 ARG_WRAP_OFFSET => wrap_offset = self.reader_at(d, arg.off).u32(),
+                ARG_WINDING => winding = self.reader_at(d, arg.off).u32(),
                 ARG_MESH if kind_code == OBJ_MESH => mesh = Some(*arg),
                 _ => {}
             }
@@ -5994,6 +6093,22 @@ impl<'a> Ctx<'a> {
             };
         }
         shape.fill = fill;
+        // A vector pattern's tiles laid by the object's fill transform
+        // (#6437: the tiles of a version 13 label, scaled to a third,
+        // opened at their full size).
+        if let (Fill::Pattern(tracedraw_core::style::Pattern::Vector { .. }), Some(ftil)) =
+            (&shape.fill, ftil)
+        {
+            let d = self.data(ftil);
+            if let Some(m) = self.fill_transform(d) {
+                let on_page = Affine::translate((page_size.width / 2.0, page_size.height / 2.0))
+                    * self.outer_transform
+                    * m;
+                if let Fill::Pattern(p) = &mut shape.fill {
+                    lay_vector_pattern(p, on_page);
+                }
+            }
+        }
         // Version 16+: a fountain's colours with their own transparency
         // (#3866): the alphas are in the style string only.
         if let (Fill::Fountain(f), Some(alphas)) = (
@@ -6042,7 +6157,11 @@ impl<'a> Ctx<'a> {
             crate::bitmap_effects::apply(style, self.v, &mut shape, &mut self.report);
         }
         // Version 16+: the fill's winding (#1919): "1" fills nonzero.
-        if style_string.as_deref().and_then(text::object_fill_winding) == Some(true) {
+        // Argument 14001 says the same, also before version 16, where
+        // there is no style string (#6382).
+        if style_string.as_deref().and_then(text::object_fill_winding) == Some(true)
+            || winding == Some(1)
+        {
             shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
         }
         if let Some(d) = distortion {
@@ -6151,6 +6270,29 @@ impl<'a> Ctx<'a> {
                     start: place(s),
                     end: place(e),
                     skew: place(s + (e - s).turn_90()),
+                },
+            );
+        }
+        // A version 16+ record without points: the run its greys' fill
+        // holds in the object's own box, placed on the page (#6407).
+        let frame = mask_frame.filter(|_| {
+            mask_axis.is_none()
+                && matches!(&mask, Some((Fill::Fountain(f), _)) if f.kind == FountainKind::Linear)
+        });
+        if let (Some((Fill::Fountain(f), _)), Some(h)) = (&mut mask, frame) {
+            use tracedraw_core::geometry::Shape as _;
+            let lb = shape.local_path().bounding_box();
+            let pb = (shape.transform * shape.local_path()).bounding_box();
+            let on_page = |p: Point| {
+                Fountain::page_to_rel(pb, shape.transform * Fountain::rel_to_page(lb, p))
+            };
+            f.edge_pad = 0.0;
+            f.set_handles(
+                pb,
+                tracedraw_core::style::FountainHandles {
+                    start: on_page(h.start),
+                    end: on_page(h.end),
+                    skew: on_page(h.skew),
                 },
             );
         }
@@ -6888,6 +7030,15 @@ impl<'a> Ctx<'a> {
             // object (#1192), read later: that object is the start and
             // holds the blend, its steps drawn above it.
             let end = out[at - 1].clone();
+            // Paragraph text takes no blend in the file's program: a blend
+            // record beside a text frame is left over from objects no
+            // longer there and draws nothing (#6562: steps from a page
+            // number into a list of names blurred the names).
+            if paragraph_text(&out[at]) || paragraph_text(&end) {
+                self.report
+                    .warn("a blend with a paragraph text at an end; left out");
+                continue;
+            }
             let end_id = end.id;
             // Ends whose outlines run opposite ways round fold flat in
             // the middle in versions 9 and 13 (#597); later versions pair
@@ -7365,6 +7516,41 @@ impl<'a> Ctx<'a> {
         (finite && (end - start).hypot() > 1e-6).then_some((start, end))
     }
 
+    /// Where a version 16+ graded transparency runs when its record
+    /// holds no points (#6407, a version 23 file of the program that
+    /// reads the files: u32 1 at byte 29 of the body, -1 at 33, the type
+    /// u16 1 at 37, zeros at 41 to 57): the run its greys' fill (the id
+    /// at 105) holds in the object's box, as a linear fill's own frame.
+    /// `None` for other records and versions, or a fill without a frame.
+    fn read_graded_transparency_frame(
+        &mut self,
+        d: &'a [u8],
+        arg: Arg,
+    ) -> Option<tracedraw_core::style::FountainHandles> {
+        if self.v < 16 || arg.end.checked_sub(arg.off)? < 8 + 117 {
+            return None;
+        }
+        let data = d.get(..arg.end)?;
+        let mut r = self.reader_at(data, arg.off);
+        if r.u32()? != 0x514 || r.u32()? != 117 || r.u8()? != 5 {
+            return None;
+        }
+        r.skip(28);
+        if r.u32()? != 1 {
+            return None;
+        }
+        r.skip(4);
+        if r.u16()? != 1 {
+            return None;
+        }
+        r.skip(2 + 16 + 48);
+        let fill_id = r.u32()?;
+        match self.fills.get(&fill_id).map(|f| &f.fill) {
+            Some(Fill::Fountain(f)) if f.kind == FountainKind::Linear => f.handles,
+            _ => None,
+        }
+    }
+
     /// The uniform transparency record of a version 16+ object (#1706, a
     /// version 24 file): argument 8000 holds a record tagged 1300 of 117
     /// bytes whose body starts with the byte 5 and the record's number,
@@ -7832,12 +8018,17 @@ impl<'a> Ctx<'a> {
                         if let Some((pts, types)) = self.read_points(&mut r, n) {
                             let (path, _closed) = build_path(&pts, &types);
                             let b = bounds_of(&pts);
+                            // The tolerance follows the picture's own size:
+                            // a picture drawn in a unit rectangle (a version
+                            // 26 file's scaled photograph) is cropped by a
+                            // few hundredths of it, far below a fixed 0.05.
+                            let tol = (rect.width().max(rect.height()) * 0.0005).max(1e-6);
                             let full = b
                                 .map(|b| {
-                                    (b.x0 - rect.x0).abs() < 0.05
-                                        && (b.y0 - rect.y0).abs() < 0.05
-                                        && (b.x1 - rect.x1).abs() < 0.05
-                                        && (b.y1 - rect.y1).abs() < 0.05
+                                    (b.x0 - rect.x0).abs() < tol
+                                        && (b.y0 - rect.y0).abs() < tol
+                                        && (b.x1 - rect.x1).abs() < tol
+                                        && (b.y1 - rect.y1).abs() < tol
                                         && n <= 5
                                 })
                                 .unwrap_or(true);
@@ -7874,9 +8065,30 @@ impl<'a> Ctx<'a> {
     /// A single queue admits pictures by CPU slots and estimated active
     /// buffers, keeping the file order for duplicate image IDs and reports.
     fn read_bitmaps(&mut self, chunks: &[&Chunk]) {
+        self.read_bitmaps_with_available(chunks, FREE_RAM.load(Ordering::Relaxed));
+    }
+
+    fn read_bitmaps_with_available(&mut self, chunks: &[&Chunk], available: u64) {
         let v = self.v;
         let datas: Vec<&'a [u8]> = chunks.iter().map(|c| self.data(c)).collect();
-        let cmyk = datas
+        let budget = bitmap_budget(available);
+        let (mut count, mut pixels, mut max_side) = bitmap_footprint(&datas, v);
+        // Large drawings may store the same pixels thousands of times.
+        // Count and decode exact copies once before reducing resolution.
+        let unique = (v >= 16 && count > 1 && pixels.saturating_mul(4) > budget)
+            .then(|| unique_bitmap_records(&datas));
+        let sources = unique.as_ref().map_or(datas.as_slice(), |(records, _)| {
+            (count, pixels, max_side) = bitmap_footprint(records, v);
+            records.as_slice()
+        });
+        let scale = plan_bitmap_scale(pixels, max_side, budget);
+        if scale < 1.0 {
+            log::warn!(
+                "bitmaps: {count} distinct picture(s), {pixels} px, sampling to {scale:.2} (free {available} bytes)"
+            );
+            self.report.bitmap_scale = Some(scale);
+        }
+        let cmyk = sources
             .iter()
             .any(|d| bitmap_header(d, v).is_some_and(|h| h.model == BITMAP_CMYK && h.bpp == 32));
         if cmyk && self.cmyk_lut.is_none() {
@@ -7886,22 +8098,36 @@ impl<'a> Ctx<'a> {
             }
         }
         let lut = self.cmyk_lut.as_ref();
-        let available = FREE_RAM.load(Ordering::Relaxed);
-        let scale = plan_bitmap_scale(&datas, v, available);
-        for decoded in ordered_bitmap_queue(
-            &datas,
+        let decoded = ordered_bitmap_queue(
+            sources,
             bitmap_worker_count(),
             bitmap_parallel_bytes(available),
             |d| bitmap_work_bytes(d, v, scale),
             |d, row_workers| decode_bitmap(d, v, lut, scale, row_workers),
             |_| Some(Err("bitmap decode worker failed".into())),
-        ) {
-            match decoded {
-                Some(Ok((id, def))) => {
-                    self.bitmaps.insert(id, def);
+        );
+        if let Some((_, indices)) = unique {
+            // Replay IDs in file order, even when a later record gives
+            // a new picture to an ID that already exists.
+            for (data, index) in datas.iter().zip(indices) {
+                match decoded.get(index).and_then(Option::as_ref) {
+                    Some(Ok((_, def))) => {
+                        if let Some(id) = data.first_chunk::<4>() {
+                            self.bitmaps.insert(u32::from_le_bytes(*id), def.clone());
+                        }
+                    }
+                    Some(Err(note)) => self.report.warn(note.clone()),
+                    None => {}
                 }
-                Some(Err(note)) => self.report.warn(note),
-                None => {}
+            }
+        } else {
+            for result in decoded.into_iter().flatten() {
+                match result {
+                    Ok((id, def)) => {
+                        self.bitmaps.insert(id, def);
+                    }
+                    Err(note) => self.report.warn(note),
+                }
             }
         }
     }
@@ -7910,6 +8136,29 @@ impl<'a> Ctx<'a> {
     fn read_bitmap(&mut self, c: &Chunk) {
         self.read_bitmaps(&[c]);
     }
+}
+
+/// Leave the leading image ID out of the comparison. A checksum only
+/// picks a candidate: byte equality includes the palette, ink and mask.
+fn unique_bitmap_records<'a>(data: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<usize>) {
+    let mut records: Vec<&[u8]> = Vec::new();
+    let mut candidate = HashMap::new();
+    let mut indices = Vec::with_capacity(data.len());
+    for &record in data {
+        let index = records.len();
+        if let Some(body) = record.get(4..) {
+            let first = *candidate
+                .entry((body.len(), crc32fast::hash(body)))
+                .or_insert(index);
+            if records.get(first).and_then(|other| other.get(4..)) == Some(body) {
+                indices.push(first);
+                continue;
+            }
+        }
+        records.push(record);
+        indices.push(index);
+    }
+    (records, indices)
 }
 
 /// The header of a `bmp ` chunk.
@@ -8278,7 +8527,14 @@ fn decode_bitmap(
             }
         }
     }
-    let png = encode_png(out_w, out_h, &rgba);
+    // A black and white, grey or indexed picture keeps its colour mode
+    // (#6554): it opened as an RGB one.
+    let png = if cmyk {
+        None
+    } else {
+        mode_png(out_w, out_h, &rgba, bpp, h.model, palette.is_empty())
+    }
+    .unwrap_or_else(|| encode_png(out_w, out_h, &rgba));
     let inks = (cmyk && full).then(|| {
         let planes = encode_gray_png(width, height.saturating_mul(4), &planes);
         tracedraw_core::picture_inks::PictureInks::cmyk(&png, planes.into())
@@ -8359,7 +8615,13 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
         let i = usize::from(near(palette[1]) < near(palette[0]));
         rgba.extend_from_slice(&[to[i][0], to[i][1], to[i][2], c.alpha()]);
     }
-    *png = encode_png(pm.width(), pm.height(), &rgba).into();
+    // A black and white picture stays one in the colours it is given
+    // (#6554), marked so.
+    let made = png_is_black_white(png)
+        .then(|| indexed_png(pm.width(), pm.height(), &rgba, &[BLACK_WHITE_MARK]))
+        .flatten()
+        .unwrap_or_else(|| encode_png(pm.width(), pm.height(), &rgba));
+    *png = made.into();
     done.insert(key, png.clone());
 }
 
@@ -8778,17 +9040,32 @@ fn text_on(
 /// (the 24 bytes per letter) giving the same places; the two texts of
 /// the version 21 file of 2026-10-11 have their middles there.
 fn text_starts_at_offset(page_path: BezPath, fitted: &OnPathText) -> bool {
-    let (Some(s), Some(pb)) = (fitted.settings, fitted.page_box) else {
+    match fitted.settings {
+        Some(s) if s.placement == 4 => {}
+        _ => return false,
+    }
+    let Some((back, on, total, closed)) = baseline_in_box(page_path, fitted) else {
         return false;
     };
-    if s.placement != 4 {
+    if back + on >= 0.99 * total && closed {
         return false;
     }
+    back < 0.25 * (back + on)
+}
+
+/// How far the baseline the settings of `fitted` put on `page_path`
+/// stays inside the fitted text's box (2 % to spare) back from the point
+/// its offset names and on from it, the baseline's length and whether
+/// it is closed. `None` without settings or a box.
+fn baseline_in_box(page_path: BezPath, fitted: &OnPathText) -> Option<(f64, f64, f64, bool)> {
+    let (Some(_), Some(pb)) = (fitted.settings, fitted.page_box) else {
+        return None;
+    };
     let (tp, _, at) = text_on(page_path, fitted, 1.0, false);
     let base = tp.baseline();
     let total = base.length();
     if total <= 0.0 {
-        return false;
+        return None;
     }
     let grow = 1.0 + 0.02 * pb.width().max(pb.height());
     let b = pb.inflate(grow, grow);
@@ -8808,11 +9085,34 @@ fn text_starts_at_offset(page_path: BezPath, fitted: &OnPathText) -> bool {
         }
         d
     };
-    let (back, on) = (run(-1.0), run(1.0));
-    if back + on >= 0.99 * total && base.is_closed() {
-        return false;
+    Some((run(-1.0), run(1.0), total, base.is_closed()))
+}
+
+/// Before version 16 the file's settings of a fitted text are not read
+/// (offset 0, no distance). When the text's box on the page holds the
+/// path's start with the baseline running well into the box both ways
+/// from it, the text has its middle there, as a text centred on the top
+/// of a circle (#6573: it was laid from the top on, round the circle's
+/// right side); the settings to fit it so. `None` otherwise: the text
+/// starts at the path's start, as before.
+fn middle_at_path_start(page_path: BezPath, fitted: &OnPathText) -> Option<OnPathText> {
+    if fitted.settings.is_some() {
+        return None;
     }
-    back < 0.25 * (back + on)
+    let centred = OnPathText {
+        settings: Some(text::PathSettings {
+            placement: 4,
+            offset: 0,
+            distance: 0,
+            mirror_h: false,
+            mirror_v: false,
+        }),
+        page_box: fitted.page_box,
+    };
+    let (back, on, total, _) = baseline_in_box(page_path, &centred)?;
+    let both = back + on;
+    (both > 0.0 && both < 0.99 * total && back >= 0.25 * both && on >= 0.25 * both)
+        .then_some(centred)
 }
 
 /// The curve among `curves` that a fitted text (`shapes[text]`) follows:
@@ -9119,6 +9419,8 @@ fn fit_text(t: &mut Shape, curve: &Shape, fitted: &OnPathText) -> bool {
     let det = t.transform.determinant();
     let to_local = Affine::translate(-origin.to_vec2()) * t.transform.inverse();
     let on_page = text_path_of(curve);
+    let centred = middle_at_path_start(on_page.clone(), fitted);
+    let fitted = centred.as_ref().unwrap_or(fitted);
     let from_start = text_starts_at_offset(on_page.clone(), fitted);
     let path = to_local * on_page;
     let (tp, fitted_align, _) = text_on(path, fitted, 1.0 / det.abs().sqrt(), from_start);
@@ -9295,6 +9597,11 @@ fn share_nearest(path: &BezPath, p: Point) -> f64 {
         }
     }
     best.1
+}
+
+/// Whether `s` is paragraph text: a text in a frame (#6562).
+fn paragraph_text(s: &Shape) -> bool {
+    matches!(s.kind, ShapeKind::Text { frame: Some(_), .. })
 }
 
 /// Where a blend's steps start on an end object, in its own coordinates:
@@ -10338,9 +10645,187 @@ pub(crate) fn encode_gray_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
     png_file(width, height, 0, &idat)
 }
 
-/// A PNG file of 8-bit samples of the colour type `color_type` from its
+/// The PNG of a picture of 1 or 8 bits a pixel in its own colour mode,
+/// as the program reads the mode from the PNG (#6554): 1 bit black and
+/// white (a 1-bit grey PNG, or a grey one with alpha marked so when
+/// some pixels are see-through), 8 bits grey (model 5, the grey masks
+/// of model 99 and pictures with no palette: a grey PNG) or indexed (a
+/// palette PNG). `None` for other pictures, and for those whose pixels
+/// do not fit the mode (a 1-bit picture of other colours than black
+/// and white, more than 256 colours with their opacity), which stay
+/// RGB.
+fn mode_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    bpp: u32,
+    model: u32,
+    no_palette: bool,
+) -> Option<Vec<u8>> {
+    let n = (width as usize).checked_mul(height as usize)?;
+    let px = rgba.get(..n.checked_mul(4)?)?;
+    let grey = |p: &[u8]| p[0] == p[1] && p[1] == p[2];
+    let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
+    let rows = |bytes_per_px: usize, f: &mut dyn FnMut(&[u8], &mut Vec<u8>)| -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(
+            Vec::with_capacity(n * bytes_per_px / 4 + 64),
+            flate2::Compression::fast(),
+        );
+        let mut line = Vec::new();
+        let mut ok = true;
+        for row in px.chunks_exact(width as usize * 4) {
+            line.clear();
+            line.push(0);
+            f(row, &mut line);
+            ok &= enc.write_all(&line).is_ok();
+        }
+        if ok {
+            enc.finish().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    match bpp {
+        1 => {
+            if !px
+                .chunks_exact(4)
+                .all(|p| grey(p) && (p[0] == 0 || p[0] == 255))
+            {
+                return None;
+            }
+            if !opaque {
+                let idat = rows(2, &mut |row, line| {
+                    row.chunks_exact(4)
+                        .for_each(|p| line.extend_from_slice(&[p[0], p[3]]))
+                });
+                return Some(png_file_with(
+                    width,
+                    height,
+                    8,
+                    4,
+                    &[BLACK_WHITE_MARK],
+                    &idat,
+                ));
+            }
+            let idat = rows(1, &mut |row, line| {
+                let start = line.len();
+                line.resize(start + row.len().div_ceil(32), 0);
+                for (x, p) in row.chunks_exact(4).enumerate() {
+                    if p[0] == 255 {
+                        line[start + x / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+            });
+            Some(png_file_with(width, height, 1, 0, &[], &idat))
+        }
+        8 if model == 5 || model == BITMAP_GREY_MASK || no_palette => {
+            if !px.chunks_exact(4).all(grey) {
+                return None;
+            }
+            let idat = if opaque {
+                rows(1, &mut |row, line| {
+                    row.chunks_exact(4).for_each(|p| line.push(p[0]))
+                })
+            } else {
+                rows(2, &mut |row, line| {
+                    row.chunks_exact(4)
+                        .for_each(|p| line.extend_from_slice(&[p[0], p[3]]))
+                })
+            };
+            Some(png_file_with(
+                width,
+                height,
+                8,
+                if opaque { 0 } else { 4 },
+                &[],
+                &idat,
+            ))
+        }
+        8 => indexed_png(width, height, px, &[]),
+        _ => None,
+    }
+}
+
+/// An indexed PNG of the RGBA pixels `px` (a palette, with the opacity
+/// of its colours when some are see-through) and the chunks `extra`;
+/// `None` for more than 256 colours with their opacity.
+fn indexed_png(width: u32, height: u32, px: &[u8], extra: &[(&[u8; 4], &[u8])]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut colours: Vec<[u8; 4]> = Vec::new();
+    let mut index: HashMap<[u8; 4], u8> = HashMap::new();
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut line = Vec::with_capacity(width as usize + 1);
+    for row in px
+        .chunks_exact((width as usize).max(1) * 4)
+        .take(height as usize)
+    {
+        line.clear();
+        line.push(0);
+        for p in row.chunks_exact(4) {
+            let c = if p[3] == 0 {
+                [0, 0, 0, 0]
+            } else {
+                [p[0], p[1], p[2], p[3]]
+            };
+            let i = match index.get(&c) {
+                Some(i) => *i,
+                None => {
+                    if colours.len() == 256 {
+                        return None;
+                    }
+                    let i = colours.len() as u8;
+                    colours.push(c);
+                    index.insert(c, i);
+                    i
+                }
+            };
+            line.push(i);
+        }
+        enc.write_all(&line).ok()?;
+    }
+    let idat = enc.finish().ok()?;
+    if colours.is_empty() {
+        colours.push([0, 0, 0, 255]);
+    }
+    let plte: Vec<u8> = colours.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
+    let trns: Vec<u8> = match colours.iter().rposition(|c| c[3] != 255) {
+        Some(last) => colours[..=last].iter().map(|c| c[3]).collect(),
+        None => Vec::new(),
+    };
+    let mut chunks: Vec<(&[u8; 4], &[u8])> = extra.to_vec();
+    chunks.push((b"PLTE", &plte));
+    if !trns.is_empty() {
+        chunks.push((b"tRNS", &trns));
+    }
+    Some(png_file_with(width, height, 8, 3, &chunks, &idat))
+}
+
+/// The `tEXt` chunk that marks a PNG as a Black and White (1-bit)
+/// picture, as the program marks one it cannot store in one bit.
+const BLACK_WHITE_MARK: (&[u8; 4], &[u8]) = (b"tEXt", b"TraceDraw color mode\0BlackWhite");
+
+/// Whether `png` is a Black and White picture: a 1-bit grey PNG, or one
+/// marked so.
+fn png_is_black_white(png: &[u8]) -> bool {
+    (png.get(24) == Some(&1) && png.get(25) == Some(&0))
+        || png
+            .windows(BLACK_WHITE_MARK.1.len())
+            .take(4096)
+            .any(|w| w == BLACK_WHITE_MARK.1)
+}
+
+/// A PNG file of `depth`-bit samples of the colour type `color_type`,
+/// with the chunks `extra` (a palette, its opacity, a text) before its
 /// compressed image data.
-fn png_file(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Vec<u8> {
+fn png_file_with(
+    width: u32,
+    height: u32,
+    depth: u8,
+    color_type: u8,
+    extra: &[(&[u8; 4], &[u8])],
+    idat: &[u8],
+) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         let mut crc = flate2::Crc::new();
@@ -10355,11 +10840,20 @@ fn png_file(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+    ihdr.extend_from_slice(&[depth, color_type, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
+    for (tag, body) in extra {
+        chunk(&mut out, tag, body);
+    }
     chunk(&mut out, b"IDAT", idat);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// A PNG file of 8-bit samples of the colour type `color_type` from its
+/// compressed image data.
+fn png_file(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Vec<u8> {
+    png_file_with(width, height, 8, color_type, &[], idat)
 }
 
 /// A rectangle's corners from the radii in file order: one radius for
@@ -10419,6 +10913,83 @@ fn shifted_guide(g: &tracedraw_core::document::Guide, dx: f64) -> tracedraw_core
         GuideLine::Vertical { x } => GuideLine::Vertical { x: x + dx },
         GuideLine::Angled { x, y, angle } => GuideLine::Angled { x: x + dx, y, angle },
     })
+}
+
+/// The outlines of the objects on a guides layer in the guidelines' colour.
+fn guide_coloured_outlines(shapes: &mut [Shape], color: Color) {
+    for s in shapes {
+        if let Some(stroke) = s.stroke.as_mut() {
+            stroke.color = color;
+        }
+        match &mut s.kind {
+            ShapeKind::Group { children } => guide_coloured_outlines(children, color),
+            ShapeKind::ClipFrame { frame, contents } => {
+                guide_coloured_outlines(std::slice::from_mut(&mut **frame), color);
+                guide_coloured_outlines(contents, color);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The size a master page's objects are placed by: its own when the file
+/// gives one, else the first page's, else the document's.
+fn master_page_size(own: Option<Size>, first_page: Option<Size>, document: Size) -> Size {
+    // The first page's size only when it is the document's turned the
+    // other way (a landscape file whose `mcfg` size is portrait), so a
+    // cover of another size does not move the master page's objects.
+    let turned = |p: Size| {
+        (p.width - document.height).abs() < 0.5 && (p.height - document.width).abs() < 0.5
+    };
+    own.or(first_page.filter(|p| turned(*p))).unwrap_or(document)
+}
+
+#[cfg(test)]
+mod master_page_size_tests {
+    use super::*;
+
+    #[test]
+    fn a_master_page_without_a_size_takes_the_first_pages() {
+        let portrait = Size::new(210.0, 297.0);
+        let landscape = Size::new(297.0, 210.0);
+        assert_eq!(master_page_size(None, Some(landscape), portrait), landscape);
+        assert_eq!(master_page_size(None, None, portrait), portrait);
+        // A first page of another size (a cover) leaves the master alone.
+        let cover = Size::new(150.0, 100.0);
+        assert_eq!(master_page_size(None, Some(cover), portrait), portrait);
+        let own = Size::new(100.0, 100.0);
+        assert_eq!(master_page_size(Some(own), Some(landscape), portrait), own);
+    }
+
+    #[test]
+    fn the_outlines_on_a_guides_layer_take_the_guide_colour() {
+        use tracedraw_core::geometry::Rect;
+        let mut ids = tracedraw_core::id::IdSource::default();
+        let mut line = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        line.stroke = Some(tracedraw_core::Stroke::new(Color::rgb8(0, 0, 0), 0.1));
+        let mut group = Shape::new(
+            ids.shape(),
+            ShapeKind::Group {
+                children: vec![line.clone()],
+            },
+        );
+        group.stroke = None;
+        let blue = Color::rgb8(0, 0, 255);
+        let mut shapes = vec![line, group];
+        guide_coloured_outlines(&mut shapes, blue);
+        assert_eq!(shapes[0].stroke.as_ref().map(|s| s.color), Some(blue));
+        let ShapeKind::Group { children } = &shapes[1].kind else {
+            panic!("a group");
+        };
+        assert_eq!(children[0].stroke.as_ref().map(|s| s.color), Some(blue));
+    }
 }
 
 /// The master layers of a book on facing pages, whose objects are
@@ -13851,6 +14422,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_crop_of_a_few_hundredths_of_a_small_picture_still_crops() {
+        // Same bitmap as the test below, placed in a 25.4 mm square.
+        let mut bmp = u32s(&[42]);
+        bmp.extend_from_slice(&[0; 50]);
+        bmp.extend_from_slice(&u32s(&[5, 0, 2, 2, 0, 24, 0, 16]));
+        bmp.extend_from_slice(&[0; 32]);
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        bmp.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+        let mut c = i32s(&[-113, -214, 3_415, 3_314]);
+        c.extend_from_slice(&[0; 32]);
+        c.extend_from_slice(&u32s(&[42]));
+        c.extend_from_slice(&[0; 20]);
+        // Crop outline: the lower-left quarter (4 points, move + 3 lines, closed).
+        c.extend_from_slice(&u32s(&[4]));
+        c.extend_from_slice(&i32s(&[0, 0, 3_303, 0, 3_303, 3_100, 0, 3_100]));
+        c.extend_from_slice(&[0x00, 0x40, 0x40, 0x48]);
+        let cropped = list(
+            b"obj ",
+            &chunk(b"loda", &loda(OBJ_BITMAP, &[(ARG_COORDS, c)])),
+        );
+        // A plain rectangle stored after the bitmap in the file.
+        let rc = i32s(&[2_540_000, 2_540_000]);
+        let rect = list(
+            b"obj ",
+            &chunk(b"loda", &loda(OBJ_RECT, &[(ARG_COORDS, rc)])),
+        );
+        let body = [
+            chunk(b"mcfg", &mcfg(13, 2_540_000, 2_540_000)),
+            chunk(b"bmp ", &bmp),
+            list(b"page", &list(b"layr", &[cropped, rect].concat())),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRD", &body), 13);
+        assert_eq!(rep.shapes, 2, "{:?}", rep.warnings);
+        // A picture kept in a rectangle a third of a millimetre wide (its
+        // object matrix scales it up) is cropped by 0.0113 on a side: far
+        // less than a fixed tolerance of 0.05, still a crop.
+        let shapes = &doc.pages[0].layers[0].shapes;
+        match &shapes[1].kind {
+            ShapeKind::ClipFrame { frame, .. } => {
+                let fb = frame.bounds();
+                assert!((fb.width() - 0.3303).abs() < 1e-6, "{fb:?}");
+                assert!((fb.height() - 0.31).abs() < 1e-6, "{fb:?}");
+            }
+            other => panic!("expected a ClipFrame, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn bitmap_chunk_becomes_a_png_shape() {
         // 2 x 2, 24 bpp: rows are 8 bytes (6 + 2 padding), bottom-up.
         let mut bmp = u32s(&[42]);
@@ -14031,6 +14651,82 @@ pub(crate) mod tests {
         // Top row first: 0 and 255, then 10 and 200, as opaque greys.
         assert_eq!(&raw[1..9], &[0, 0, 0, 255, 255, 255, 255, 255]);
         assert_eq!(&raw[10..18], &[10, 10, 10, 255, 200, 200, 200, 255]);
+    }
+
+    /// Black and white, grey and indexed pictures keep their colour
+    /// mode, which the program reads from the PNG: a 1-bit grey PNG, an
+    /// 8-bit grey one and one with a palette (#6554). They opened as RGB
+    /// pictures.
+    #[test]
+    fn black_and_white_grey_and_indexed_pictures_keep_their_mode() {
+        let ihdr = |png: &[u8]| (png[24], png[25]);
+        let read = |bmp: &[u8]| match decode_bitmap(bmp, 27, None, 1.0, 1) {
+            Some(Ok((_, def))) => def,
+            Some(Err(note)) => panic!("{note}"),
+            None => panic!("not read"),
+        };
+        // Model 6, 1 bit, no palette, 2 x 1: white, black.
+        let mut bw = u32s(&[1]);
+        bw.extend_from_slice(&[0; 50]);
+        bw.extend_from_slice(&u32s(&[6, 0, 2, 1, 0, 1, 0, 4]));
+        bw.extend_from_slice(&[0; 32]);
+        bw.extend_from_slice(&[0b1000_0000, 0, 0, 0]);
+        let def = read(&bw);
+        assert_eq!(ihdr(&def.png), (1, 0), "a 1-bit grey PNG");
+        assert_eq!(
+            &raw_rows(&def.png)[1..9],
+            &[255, 255, 255, 255, 0, 0, 0, 255]
+        );
+        // Coloured by its outline, it stays black and white, marked so.
+        let mut s = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+                width_px: 2,
+                height_px: 1,
+                png: def.png.clone(),
+                fx: None,
+            },
+        );
+        s.stroke = Some(tracedraw_core::Stroke {
+            color: Color::rgb8(33, 30, 31),
+            ..Default::default()
+        });
+        colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], &mut HashMap::new());
+        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+            panic!("a picture")
+        };
+        assert!(png_is_black_white(png) && ihdr(png) == (8, 3));
+        assert_eq!(&raw_rows(png)[1..9], &[255, 255, 255, 255, 33, 30, 31, 255]);
+        // Model 5, 8 bits grey, 2 x 1: 10, 200.
+        let mut grey = u32s(&[2]);
+        grey.extend_from_slice(&[0; 50]);
+        grey.extend_from_slice(&u32s(&[5, 0, 2, 1, 0, 8, 0, 4]));
+        grey.extend_from_slice(&[0; 32]);
+        grey.extend_from_slice(&[10, 200, 0, 0]);
+        let def = read(&grey);
+        assert_eq!(ihdr(&def.png), (8, 0), "an 8-bit grey PNG");
+        assert_eq!(
+            &raw_rows(&def.png)[1..9],
+            &[10, 10, 10, 255, 200, 200, 200, 255]
+        );
+        // Model 10, 8 bits indexed, 2 x 1, palette red, blue.
+        let mut indexed = u32s(&[3]);
+        indexed.extend_from_slice(&[0; 50]);
+        indexed.extend_from_slice(&u32s(&[10, 0, 2, 1, 0, 8, 0, 4]));
+        indexed.extend_from_slice(&[0; 32]);
+        indexed.extend_from_slice(&[0, 0, 2, 0, 0, 0, 255, 255, 0, 0]);
+        indexed.extend_from_slice(&[0, 1, 0, 0]);
+        let def = read(&indexed);
+        assert_eq!(ihdr(&def.png), (8, 3), "a palette PNG");
+        assert_eq!(&raw_rows(&def.png)[1..9], &[255, 0, 0, 255, 0, 0, 255, 255]);
+        // 24 bits stays RGB.
+        let mut rgb = u32s(&[4]);
+        rgb.extend_from_slice(&[0; 50]);
+        rgb.extend_from_slice(&u32s(&[1, 0, 1, 1, 0, 24, 0, 4]));
+        rgb.extend_from_slice(&[0; 32]);
+        rgb.extend_from_slice(&[0, 0, 255, 0]);
+        assert_eq!(ihdr(&read(&rgb).png), (8, 2));
     }
 
     #[test]
@@ -16014,6 +16710,30 @@ pub(crate) mod tests {
         assert!(blend_nodes(&rect(-5.0, 0.0, 0.0, 0.0)).is_none());
     }
 
+    /// #6562: paragraph text takes no blend; a blend record beside a text
+    /// frame is left out, while artistic text and curves keep theirs.
+    #[test]
+    fn a_blend_with_a_paragraph_text_end_is_left_out() {
+        let text = |frame: Option<tracedraw_core::geometry::Size>| {
+            let mut s = Shape::new(
+                tracedraw_core::ShapeId(1),
+                ShapeKind::Text {
+                    spans: Vec::new(),
+                    origin: Point::ZERO,
+                    frame,
+                    align: Default::default(),
+                    para: Default::default(),
+                    on_path: None,
+                },
+            );
+            s.fill = Fill::None;
+            s
+        };
+        let frame = tracedraw_core::geometry::Size::new(60.0, 20.0);
+        assert!(paragraph_text(&text(Some(frame))));
+        assert!(!paragraph_text(&text(None)));
+    }
+
     /// The ends of #6067 (version 27): a triangle run from its top point
     /// toward the right and a circle from its top toward the left go
     /// opposite ways round; the circle the other way round runs from its
@@ -17626,6 +18346,41 @@ pub(crate) mod tests {
         bmp
     }
 
+    #[test]
+    fn byte_identical_bitmap_ids_share_the_memory_budget_at_original_resolution() {
+        let first = bmp_2x2(10);
+        let duplicate = bmp_2x2(20);
+        let mut different = bmp_2x2(30);
+        let color_byte = different.len() - 8;
+        different[color_byte] ^= 1;
+        let records = [first.as_slice(), duplicate.as_slice(), different.as_slice()];
+        let (_, pixels, side) = bitmap_footprint(&records, 27);
+        assert!(plan_bitmap_scale(pixels, side, 32) < 1.0);
+        let (unique, order) = unique_bitmap_records(&records);
+        assert_eq!(order, [0, 0, 1]);
+        assert_eq!(unique, [first.as_slice(), different.as_slice()]);
+        let (_, pixels, side) = bitmap_footprint(&unique, 27);
+        assert_eq!(plan_bitmap_scale(pixels, side, 32), 1.0);
+
+        let body: Vec<_> = records
+            .iter()
+            .flat_map(|record| chunk(b"bmp ", record))
+            .collect();
+        let drawing = riff(b"CDRU", &body);
+        let tree = crate::riff::parse_with_externals(&drawing, Vec::new(), 27).unwrap();
+        let chunks: Vec<_> = tree.root.find_all(b"bmp ").collect();
+        let mut reader = Ctx::new(&drawing, &tree, 27);
+        reader.read_bitmaps_with_available(&chunks, 64);
+        assert_eq!(reader.bitmaps.len(), 3);
+        assert_eq!(reader.bitmaps[&10].width_px, 2);
+        assert_eq!(
+            reader.bitmaps[&20].png.as_ptr(),
+            reader.bitmaps[&10].png.as_ptr()
+        );
+        assert_ne!(reader.bitmaps[&30].png, reader.bitmaps[&10].png);
+        assert_eq!(reader.report.bitmap_scale, None);
+    }
+
     /// version 13+ image fill body (types 9 and 11): one 0x514 record, then the
     /// pattern data.
     fn image_fill_v13(ftype: u16, id: u32, pattern: u32, w: u32) -> Vec<u8> {
@@ -18786,6 +19541,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// Argument 14001 of a curve is its fill rule, also before version
+    /// 16 where no style string holds it (#6382): lettering turned into
+    /// curves and saved as version 15 holds 1 there and opened with
+    /// white gaps where its letters overlap. Left out, or 0, the curve
+    /// fills even-odd as before.
+    #[test]
+    fn argument_14001_is_the_curve_fill_rule_before_version_16() {
+        use tracedraw_core::shaping::FillRule;
+        let read = |v: u16, winding: Option<u32>| {
+            let mut coords = u32s(&[5]);
+            coords.extend_from_slice(&i32s(&[0, 0, 254000, 0, 254000, 254000, 0, 254000, 0, 0]));
+            coords.extend_from_slice(&[0x08, 0x40, 0x40, 0x40, 0x48]);
+            let mut args = vec![(ARG_COORDS, coords)];
+            if let Some(w) = winding {
+                args.insert(0, (ARG_WINDING, u32s(&[w])));
+            }
+            let obj = list(b"obj ", &chunk(b"loda", &loda(OBJ_CURVE, &args)));
+            let body = [
+                chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+                list(b"page", &list(b"layr", &obj)),
+            ]
+            .concat();
+            let (doc, rep) = parse(&riff(b"CDRF", &body), v);
+            assert_eq!(rep.shapes, 1, "{:?}", rep.warnings);
+            first_shape(&doc).fill_rule
+        };
+        for v in [13u16, 15, 27] {
+            assert_eq!(read(v, Some(1)), FillRule::NonZero, "version {v}");
+            assert_eq!(read(v, Some(0)), FillRule::EvenOdd, "version {v}");
+            assert_eq!(read(v, None), FillRule::EvenOdd, "version {v}");
+        }
+    }
+
     /// A version 22 picture whose graded transparency fades out over the
     /// top third (#1544): the style string holds the greys, the angle and
     /// a centred run 0.22 of the box long; argument 8000 holds where the
@@ -18991,6 +19779,67 @@ pub(crate) mod tests {
         [u32s(&[id]), drawing].concat()
     }
 
+    /// #6437: an object's fill transform (`ftil`) lays a vector pattern's
+    /// tiles: each point of the tile's drawing lands where the matrix
+    /// takes it, turned, skewed, scaled or flipped; the identity leaves
+    /// the pattern as it was.
+    #[test]
+    fn a_fill_transform_lays_a_vector_patterns_tiles() {
+        use tracedraw_core::style::Pattern;
+        let rect = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(2.0, 1.0, 12.0, 4.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let pattern = Pattern::Vector {
+            shapes: vec![rect],
+            tile: Size::new(20.0, 10.0),
+            placement: Default::default(),
+        };
+        let lands = |p: &Pattern, q: Point| -> Point {
+            let Pattern::Vector { shapes, tile, placement } = p else {
+                unreachable!()
+            };
+            let size = placement.size.unwrap_or(*tile);
+            let stretch = Affine::scale_non_uniform(size.width / tile.width, size.height / tile.height);
+            placement.place() * stretch * shapes[0].transform * q
+        };
+        let corners = [Point::new(2.0, 1.0), Point::new(12.0, 1.0), Point::new(2.0, 4.0)];
+        for m in [
+            Affine::new([0.34, 0.0, 0.0, 0.39, -1160.0, 1725.0]),
+            Affine::new([-0.2246, -0.1302, 0.1885, -0.1551, -4217.0, 2770.0]),
+            Affine::rotate(0.5) * Affine::skew(0.3, 0.0) * Affine::scale(0.5),
+            Affine::new([0.5, 0.0, 0.0, -0.5, 3.0, 4.0]),
+        ] {
+            let mut p = pattern.clone();
+            lay_vector_pattern(&mut p, m);
+            for q in corners {
+                let (got, want) = (lands(&p, q), m * q);
+                assert!((got - want).hypot() < 1e-6, "{m:?} {q:?}: {got:?} {want:?}");
+            }
+            let size = p.placement().size.expect("a size");
+            assert!(size.width > 0.0 && size.height > 0.0);
+        }
+        // The identity (as almost every object's `ftil`) is no transform.
+        let d: Vec<u8> = [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let main = riff(b"CDRD", &chunk(b"ftil", &d));
+        let tree = crate::riff::parse(&main).unwrap();
+        let ctx = Ctx::new(&main, &tree, 13);
+        assert_eq!(ctx.fill_transform(&d), None);
+        let d: Vec<u8> = [0.5f64, 0.0, 10_000.0, 0.0, 0.25, -20_000.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let m = ctx.fill_transform(&d).expect("a scale");
+        assert!((m * Point::ZERO - Point::new(1.0, -2.0)).hypot() < 1e-9, "offsets in units");
+    }
+
     #[test]
     fn version_27_vector_pattern_fill_layout() {
         let vpat = vpat_with_a_rectangle(19);
@@ -19036,6 +19885,113 @@ pub(crate) mod tests {
                 .iter()
                 .any(|w| w.contains("vector pattern")));
         }
+    }
+
+    /// A version 26 file's group whose pattern transparency is empty is
+    /// drawn as it is (from version 27 on it hides the group, #4306).
+    #[test]
+    fn version_26_group_with_an_empty_pattern_transparency_stays_opaque() {
+        let v = 26u16;
+        let record = |kind: u16, fill: u32, len: usize| {
+            let mut b = vec![5u8];
+            b.extend_from_slice(&u32s(&[2]));
+            b.resize(13, 0);
+            b.extend_from_slice(&i32s(&[-127_000, 127_000, 127_000, -127_000]));
+            b.resize(37, 0);
+            b.extend_from_slice(&u16s(&[kind]));
+            b.resize(69, 0);
+            b.extend_from_slice(&f64s(&[100.0]));
+            b.resize(81, 0);
+            b.extend_from_slice(&u32s(&[2]));
+            b.resize(105, 0);
+            b.extend_from_slice(&u32s(&[fill]));
+            b.resize(len, 0);
+            [u32s(&[0x514, 117]), b].concat()
+        };
+        let json = r#"{"transparency":{},"fill":{"type":"1","primaryColor":"RGB255,USER,102,97,143,100,00000000-0000-0000-0000-000000000000"}}"#;
+        let style = [u32s(&[1, json.len() as u32]), json.as_bytes().to_vec()].concat();
+        let square = list(
+            b"obj ",
+            &chunk(
+                b"loda",
+                &loda(
+                    OBJ_RECT,
+                    &[
+                        (ARG_STYLE_STRING, style),
+                        (ARG_COORDS, f64s(&[254_000.0, 254_000.0, 1.0, 1.0])),
+                    ],
+                ),
+            ),
+        );
+        let solid = {
+            let mut props = vec![0x01u8];
+            props.extend_from_slice(&12u32.to_le_bytes());
+            props.extend_from_slice(&color_bgr(10, 20, 30));
+            props.push(0x00);
+            let mut body = u32s(&[1300, props.len() as u32]);
+            body.extend_from_slice(&props);
+            let mut fild = u32s(&[6, 1300, (body.len() + 2) as u32]);
+            fild.extend_from_slice(&u16s(&[1]));
+            fild.extend_from_slice(&body);
+            fild
+        };
+        let read = |op: Option<Vec<u8>>| {
+            let mut args = vec![
+                (12000, u32s(&[0])),
+                (ARG_STYLE_STRING, [u32s(&[1, 2]), b"{}".to_vec()].concat()),
+                (100, u32s(&[8])),
+            ];
+            if let Some(op) = op {
+                args.insert(1, (ARG_OPACITY, op));
+            }
+            let grp = list(
+                b"grp ",
+                &[
+                    list(b"lgob", &chunk(b"loda", &loda(0, &args))),
+                    square.clone(),
+                ]
+                .concat(),
+            );
+            let pattern = vector_pattern_fild_v27(
+                5,
+                (254_000, 254_000),
+                [-200_000, 200_000, 200_000, -200_000],
+                19,
+            );
+            // A pattern whose drawing holds nothing, as in #4306.
+            let empty_vpat = {
+                use crate::cmx::tests as cmx;
+                let drawing = cmx::file(&[cmx::page(&[
+                    cmx::begin_page(1_000_000, 1_000_000),
+                    cmx::begin_layer("L", None),
+                    cmx::instr(12, &[]),
+                    cmx::instr(10, &[]),
+                ])]);
+                [u32s(&[20]), drawing].concat()
+            };
+            let empty_pattern = vector_pattern_fild_v27(
+                7,
+                (254_000, 254_000),
+                [-200_000, 200_000, 200_000, -200_000],
+                20,
+            );
+            let body = [
+                chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+                chunk(b"vpat", &vpat_with_a_rectangle(19)),
+                chunk(b"vpat", &empty_vpat),
+                chunk(b"fild", &pattern),
+                chunk(b"fild", &empty_pattern),
+                chunk(b"fild", &solid),
+                list(b"page", &list(b"layr", &grp)),
+            ]
+            .concat();
+            let (doc, rep) = parse(&riff(b"CDRU", &body), v);
+            (first_shape(&doc).clone(), rep)
+        };
+        let (s, rep) = read(Some(record(10, 7, 117)));
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(!matches!(s.kind, ShapeKind::Group { .. }), "{:?}", s.kind);
+        assert!(s.effects.is_empty() && s.opacity == 1.0, "{:?}", s.effects);
     }
 
     /// A group's vector pattern transparency (a version 27 file): the
@@ -19536,6 +20492,70 @@ pub(crate) mod tests {
             page_box: Some(Rect::new(400.0, 400.0, 420.0, 410.0)),
         };
         assert!(anchored_path_for_text(&shapes, &curves, &far, cap).is_none());
+    }
+
+    /// #6573: before version 16 the fitted text's settings are not read.
+    /// A text whose box holds the circle's start with the baseline running
+    /// well into it both ways has its middle there (the text centred on
+    /// the top of a circle); one whose box runs on from the start begins
+    /// there, as before.
+    #[test]
+    fn an_old_fitted_text_centred_on_the_path_start_keeps_its_middle_there() {
+        use tracedraw_core::document::{ParagraphStyle, TextSpan};
+        use tracedraw_core::ShapeId;
+        let circle = Shape::new(
+            ShapeId(1),
+            ShapeKind::Ellipse {
+                rect: Rect::new(200.0, 200.0, 400.0, 400.0),
+                arc: None,
+            },
+        );
+        let text = || {
+            Shape::new(
+                ShapeId(2),
+                ShapeKind::Text {
+                    spans: vec![TextSpan::new("Einladung", "Arial", 40.0)],
+                    origin: Point::ZERO,
+                    frame: None,
+                    align: TextAlign::Left,
+                    para: ParagraphStyle::default(),
+                    on_path: None,
+                },
+            )
+        };
+        let start = text_path_of(&circle)
+            .elements()
+            .first()
+            .and_then(|el| el.end_point())
+            .expect("a start");
+        let aligned = |page_box: Rect| {
+            let mut t = text();
+            let fitted = OnPathText {
+                settings: None,
+                page_box: Some(page_box),
+            };
+            assert!(fit_text(&mut t, &circle, &fitted));
+            match t.kind {
+                ShapeKind::Text { align, .. } => align,
+                _ => unreachable!(),
+            }
+        };
+        // A box over the start, as wide each way.
+        let both = Rect::new(
+            start.x - 60.0,
+            start.y - 15.0,
+            start.x + 60.0,
+            start.y + 20.0,
+        );
+        assert_eq!(aligned(both), TextAlign::Center);
+        // A box from the start on along the path only.
+        let on = Rect::new(
+            start.x - 2.0,
+            start.y - 15.0,
+            start.x + 80.0,
+            start.y + 40.0,
+        );
+        assert_eq!(aligned(on), TextAlign::Left);
     }
 
     /// #4818: a text stretched sideways and fitted to a circle keeps its
@@ -20494,6 +21514,9 @@ pub(crate) mod tests {
             let path = Rect::new(0.0, 0.0, 10.0, 5.0).to_path(0.1);
             let mut bar = Shape::new(ids.shape(), ShapeKind::Path { path, closed: true });
             bar.fill = Fill::Solid(tracedraw_core::Color::BLACK);
+            let mut outline = Stroke::hairline(tracedraw_core::Color::BLACK);
+            outline.width = 1.0;
+            bar.stroke = Some(outline);
             Some((vec![bar], Size::new(10.0, 5.0)))
         });
         let mut stream = crate::ole::tests::presentation(&[1, 0, 9, 0, 0, 3]);
@@ -20538,6 +21561,9 @@ pub(crate) mod tests {
         ] {
             assert!((got - want).abs() < 1e-6, "{b:?}");
         }
+        // The outline grows with the picture, twice as big (#5941).
+        let width = children[0].stroke.as_ref().map(|s| s.width);
+        assert!(width.is_some_and(|w| (w - 2.0).abs() < 1e-9), "{width:?}");
     }
 
     /// A version 16+ `trfd` entry of `tag` 1740: the tag, the entry's
@@ -22028,6 +23054,21 @@ pub(crate) mod tests {
     }
 }
 
+/// Outline widths of `s` and everything inside it times `k`; hairlines
+/// stay hairlines.
+fn scale_outlines(s: &mut Shape, k: f64) {
+    if let Some(st) = &mut s.stroke {
+        if st.width > Stroke::HAIRLINE + 1e-9 {
+            st.width = (st.width * k).max(Stroke::HAIRLINE);
+        }
+    }
+    if let ShapeKind::Group { children } = &mut s.kind {
+        for c in children {
+            scale_outlines(c, k);
+        }
+    }
+}
+
 /// The texts of `shapes` (groups opened) that show a question mark, each
 /// given the one cell of `cells` it matches, the same length with the
 /// same character everywhere but where the picture has a question mark;
@@ -22129,4 +23170,51 @@ mod mend_tests {
         let mut q = vec![text(&["a?"])];
         assert_eq!(mend_question_marks(&mut q, &["a?".to_string()]), 0);
     }
+}
+
+/// Lay the tiles of a vector pattern by `m`, the matrix that takes its
+/// tile (millimetres, Y up, origin at its bottom-left corner) to the page:
+/// its turn, skew and size go in the placement, a flip into the tile's
+/// drawing (#6437).
+fn lay_vector_pattern(p: &mut tracedraw_core::style::Pattern, m: Affine) {
+    let tracedraw_core::style::Pattern::Vector {
+        shapes,
+        tile,
+        placement,
+    } = p
+    else {
+        return;
+    };
+    let [a, b, c, d, e, f] = m.as_coeffs();
+    let (w, h) = (tile.width, tile.height);
+    let len = a.hypot(b);
+    if len < 1e-12 || w < 1e-12 || h < 1e-12 {
+        return;
+    }
+    let turn = b.atan2(a);
+    let (cos, sin) = (turn.cos(), turn.sin());
+    // The tile's upward side in the turned frame: along and across.
+    let along = c * cos + d * sin;
+    let mut across = -c * sin + d * cos;
+    let mut origin = Point::new(e, f);
+    if across < 0.0 {
+        // Flipped: the drawing turned upside down in its tile, the
+        // tile's bottom moved to where its top lands.
+        let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, h]);
+        for s in shapes.iter_mut() {
+            s.transform = flip * s.transform;
+        }
+        origin = Point::new(e + c * h, f + d * h);
+        across = -across;
+    }
+    if across < 1e-12 {
+        return;
+    }
+    let along = if (-c * sin + d * cos) < 0.0 { -along } else { along };
+    placement.size = Some(Size::new(len * w, across * h));
+    placement.rotation = turn.to_degrees();
+    placement.skew = (along / across).atan().to_degrees();
+    placement.offset_x = origin.x;
+    placement.offset_y = origin.y;
+    placement.transform_with_object = false;
 }

@@ -4037,6 +4037,22 @@ pub fn page_overhang(doc: &Document) -> f64 {
     (most.clamp(0.0, 50.0) * 10.0).round() / 10.0
 }
 
+/// The edge of the paper the chosen printer cannot print on (left,
+/// right, top, bottom, mm), as the system reports it: Fit to page keeps
+/// the pages inside it, so a fitted page is not cut there (#6423). None
+/// for a file, tiles or a printer that does not say.
+fn printer_edge(app: &App, st: &PrintState, first: Size) -> [f64; 4] {
+    if !st.fit_to_page || st.tile || st.destination != 0 {
+        return [0.0; 4];
+    }
+    let Some(hard) = app.printer_margins.get(st.printer.as_deref()) else {
+        return [0.0; 4];
+    };
+    let sheet = st.sheet_size_for(first).unwrap_or(first);
+    let m = hard.for_sheet(sheet.width, sheet.height);
+    [m.left, m.right, m.top, m.bottom]
+}
+
 /// The print layout for the Print dialog's settings: the imposition, the
 /// sheet, the bleed and the marks.
 pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposition::Options {
@@ -4074,6 +4090,7 @@ pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposi
         keep_size: st.keep_size,
         info_offset: st.info_offset,
         paper_margins: if st.tile { [0.0; 4] } else { st.margins },
+        printer_edge: printer_edge(app, st, first),
         // Moved and stretched in Print Preview, the whole page with its
         // clip, clear of the printer's margins (#536, #595).
         page_offset: st.art_offset,
@@ -6253,6 +6270,34 @@ mod tests {
                 img.pixels().map(|p| p.0).collect()
             })
             .collect()
+    }
+
+    /// A picture marked to overprint leaves each plate as it is beneath
+    /// it where its pixels carry none of that plate's ink (#6478): a
+    /// magenta picture over yellow is clear on the yellow plate, not a
+    /// hole of paper; on the magenta plate it prints as before. A
+    /// picture that doesn't overprint still knocks out.
+    #[test]
+    fn an_overprinting_picture_leaves_the_plates_without_its_ink_alone() {
+        use tracedraw_core::picture_inks::PictureInk;
+        let process: Vec<PictureInk> = (0..4).map(PictureInk::Process).collect();
+        let mut doc = picture_doc(
+            2,
+            &[236, 0, 140, 255, 236, 0, 140, 255],
+            Some((process, vec![0, 0, 255, 255, 0, 0, 0, 0])),
+        );
+        let alpha = |doc: &Document| -> Vec<Vec<u8>> {
+            plate_pixels(doc)
+                .iter()
+                .map(|p| p.iter().map(|q| q[3]).collect())
+                .collect()
+        };
+        assert_eq!(alpha(&doc)[2], [255, 255], "knocks out yellow");
+        doc.pages[0].layers[0].shapes[0].overprint_fill = true;
+        let a = alpha(&doc);
+        assert_eq!(a[1], [255, 255], "magenta prints");
+        assert_eq!(a[2], [0, 0], "yellow left alone");
+        assert_eq!(a[0], [0, 0], "cyan left alone");
     }
 
     /// Separations split pictures into their inks (#1659): a CMYK

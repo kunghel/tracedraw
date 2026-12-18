@@ -365,6 +365,8 @@ const ARG_CLIP_ZERO: u32 = 40200;
 /// container's flags (0x10), as a version 27 file holds them.
 const CLIP_GROUP_FLAGS: [u8; 4] = [0, 8, 0x80, 0x10];
 const CLIP_CONTAINER_FLAG: u8 = 0x10;
+/// The version 22 curves with a fully transparent uniform lens set this bit.
+const CLEAR_CURVE_FLAG: u8 = 0x08;
 /// The flags of a drawing's own layer (byte 3: a layer; byte 0 the kind,
 /// byte 2 set on a master layer).
 const PLAIN_LAYER_FLAGS: [u8; 4] = [0, 0, 0, 0x98];
@@ -823,6 +825,43 @@ fn cp1252(s: &str) -> Option<Vec<u8>> {
             }
         })
         .collect()
+}
+
+/// The character sets a text of versions 7 to 11 may be written in when
+/// Windows-1252 has no byte for its letters, in the order they are tried:
+/// Thai, Cyrillic, Greek, Central European, Turkish, Baltic, Hebrew,
+/// Arabic, Vietnamese, then the double-byte sets of Japanese, Simplified
+/// Chinese, Korean and Traditional Chinese.
+const OLD_CHARSETS: [u8; 13] = [222, 204, 161, 238, 162, 186, 177, 178, 163, 128, 134, 129, 136];
+
+/// The bytes of `s` in the code page of the character set `charset`
+/// (0: Windows-1252), or `None` when a letter has none there.
+fn charset_bytes(s: &str, charset: u8) -> Option<Vec<u8>> {
+    if charset == 0 {
+        return cp1252(s);
+    }
+    let enc = crate::text::charset_encoding(charset)?;
+    let (bytes, _, unmappable) = enc.encode(s);
+    (!unmappable).then(|| bytes.into_owned())
+}
+
+/// The bytes of the text `s` of a version 7 to 11 file, whose letters
+/// are one byte (two in a double-byte set) in the code page of the
+/// character set of their font's record (#6429: Thai text went out as
+/// "?", only Windows-1252 was written). `known` is the set the font's
+/// record already took for another text; with none yet, the first set
+/// that holds every letter, which the record then takes. Plain ASCII
+/// text fits any set and decides none. `None` when no set fits.
+fn old_text_bytes(s: &str, known: Option<u8>) -> Option<(Vec<u8>, Option<u8>)> {
+    if s.is_ascii() {
+        return Some((s.as_bytes().to_vec(), None));
+    }
+    match known {
+        Some(cs) => charset_bytes(s, cs).map(|b| (b, Some(cs))),
+        None => std::iter::once(0)
+            .chain(OLD_CHARSETS)
+            .find_map(|cs| charset_bytes(s, cs).map(|b| (b, Some(cs)))),
+    }
 }
 
 /// The one byte a letter of a version 12+ text record takes, or `None`
@@ -2204,9 +2243,11 @@ fn fild_framed(v: Ver, id: u32, fill: &Fill, frame: Option<[f64; 8]>) -> Vec<u8>
                     .zeros(5)
                     .u16((s.pos.clamp(0.0, 1.0) * 100.0).round() as u16);
             }
-            // A fountain with clear colours (#5852): the colours end the
-            // body's first part, the block of their alphas follows it.
-            let alpha_frame = frame.filter(|_| late && has_clear_stops(f));
+            // A fountain with clear colours (#5852), or the greys of a
+            // graded transparency (#6407): the colours end the body's
+            // first part, the block of their run and alphas follows it.
+            // Callers give a frame only for those.
+            let alpha_frame = frame.filter(|_| late);
             if alpha_frame.is_none() {
                 inner.zeros(8);
                 if late {
@@ -2248,9 +2289,10 @@ fn has_clear_stops(f: &tracedraw_core::Fountain) -> bool {
 /// holds its run and each colour's transparency, as the version 23 file
 /// attached to #5852 has it after its fountain: `frame` (eight doubles:
 /// the run's centre, x and y, then a matrix a, c, e, b, d, f in the
-/// object box's units, as `parse::linear_frame` reads it), a 1, twelve
-/// zero bytes, then five bytes per colour (its alpha, 255 opaque to 0
-/// clear, two zero bytes, its midpoint in percent, a zero). With the
+/// object box's units, as `parse::linear_frame` reads it), a 1 (0 when
+/// every colour is opaque), twelve zero bytes, then five bytes per
+/// colour (its alpha, 255 opaque to 0 clear, two zero bytes, its
+/// midpoint in percent, a zero). With the
 /// style string's alphas alone the program that saved that file showed
 /// the clear colour opaque until it was clicked there.
 fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8> {
@@ -2258,7 +2300,9 @@ fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8
     for x in frame {
         data.f64(x);
     }
-    data.u32(1).zeros(12);
+    // 1 with clear colours (the file of #5852), 0 for the opaque greys
+    // of a graded transparency (the version 23 file of #6407).
+    data.u32(u32::from(has_clear_stops(f))).zeros(12);
     for s in f.stops.iter().take(64) {
         let alpha = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mid = (s.mid.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -3181,10 +3225,11 @@ fn font_record(
     id: u16,
     family: &str,
     flags: u32,
+    charset: u8,
     face: Option<&fonts::FaceRecord>,
 ) -> Vec<u8> {
     let mut b = Buf::default();
-    b.u16(id).u16(0).u32(flags);
+    b.u16(id).u16(u16::from(charset)).u32(flags);
     let face = face.filter(|f| f.embedded && v.redirects());
     match face {
         Some(f) => b.bytes(&f.panose),
@@ -3209,8 +3254,11 @@ fn font_record(
         }
         b.pad_to(296);
     } else {
-        let mut name =
-            cp1252(family).unwrap_or_else(|| family.bytes().filter(|c| c.is_ascii()).collect());
+        // In the code page of the record's character set, as the
+        // reader takes it.
+        let mut name = charset_bytes(family, charset)
+            .or_else(|| cp1252(family))
+            .unwrap_or_else(|| family.bytes().filter(|c| c.is_ascii()).collect());
         name.truncate(73);
         b.bytes(&name).pad_to(92);
     }
@@ -3589,8 +3637,9 @@ pub(crate) fn bmp_record_with(
     size_mm: (f64, f64),
     inks: Option<&[u8]>,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
-    let (w, h) = (pm.width(), pm.height());
+    // The CDR record stores color and alpha separately. A render pixmap
+    // premultiplies RGB, losing the original colors at low alpha.
+    let (w, h, rgba) = tracedraw_core::bitmap_warp::decode_rgba(png)?;
     if w == 0 || h == 0 {
         return None;
     }
@@ -3598,9 +3647,8 @@ pub(crate) fn bmp_record_with(
     let (model, bpp) = if inks.is_some() { (3, 32) } else { (1, 24) };
     let stride = (w as usize * bpp as usize).div_ceil(32) * 4;
     let mut pixels = vec![0u8; stride * h as usize];
-    let src = pm.pixels();
     let mask_stride = (w as usize).div_ceil(4) * 4;
-    let see_through = src.iter().any(|p| p.alpha() < 255);
+    let see_through = rgba.chunks_exact(4).any(|p| p[3] < 255);
     let mut mask = vec![
         0u8;
         if see_through {
@@ -3609,15 +3657,12 @@ pub(crate) fn bmp_record_with(
             0
         }
     ];
-    for row in 0..h as usize {
+    for (row, source_row) in rgba.chunks_exact(w as usize * 4).enumerate() {
         let at = (h as usize - 1 - row) * stride;
         let mask_at = (h as usize - 1 - row) * mask_stride;
-        for x in 0..w as usize {
-            let Some(p) = src.get(row * w as usize + x).map(|p| p.demultiply()) else {
-                continue;
-            };
+        for (x, p) in source_row.chunks_exact(4).enumerate() {
             if let Some(m) = mask.get_mut(mask_at + x) {
-                *m = p.alpha();
+                *m = p[3];
             }
             match inks {
                 Some(ink) => {
@@ -3631,7 +3676,7 @@ pub(crate) fn bmp_record_with(
                 }
                 None => {
                     if let Some(px) = pixels.get_mut(at + x * 3..at + x * 3 + 3) {
-                        px.copy_from_slice(&[p.blue(), p.green(), p.red()]);
+                        px.copy_from_slice(&[p[2], p[1], p[0]]);
                     }
                 }
             }
@@ -4198,6 +4243,7 @@ fn object_style_json(
     graded: Option<(&tracedraw_core::Fountain, u8)>,
     nonzero: bool,
     merge: i64,
+    clear_curve: bool,
 ) -> String {
     // A nonzero fill rule is `winding` "1" in the fill (#1919); even-odd,
     // the default, is left out as most files do.
@@ -4237,6 +4283,14 @@ fn object_style_json(
     };
     let transparency = if let Some(g) = graded.and_then(|g| graded_transparency_json(g, merge)) {
         g
+    } else if clear_curve {
+        concat!(
+            r#"{"appliesTo":"0","endTransparency":"1","fill":{"overprint":"0","#,
+            r#""primaryColor":"RGB255,USER,0,0,0,100,00000000-0000-0000-0000-000000000000","#,
+            r#""screenSpec":"0,0,45000000,60,0","type":"1"},"mode":"0","#,
+            r#""startTransparency":"1","uniformTransparency":"1"}"#
+        )
+        .to_string()
     } else if opacity < 0.999 || merge != 0 {
         // A uniform transparency: a `fill` of type 1 in the section, as
         // the files of version 24 hold one (#1706), with the amount; the
@@ -4833,6 +4887,10 @@ struct Writer<'a> {
     outlines: Vec<Vec<u8>>,
     outline_ids: HashMap<String, u32>,
     fonts: Vec<(u16, String)>,
+    /// The character set each font's record names in versions 7 to 11,
+    /// taken from the first text set in it that Windows-1252 cannot
+    /// hold (see [`old_text_bytes`]); 0 (Latin) for the rest.
+    font_charsets: HashMap<u16, u8>,
     bitmaps: Vec<Vec<u8>>,
     /// Bitmap pattern fills already written, matched by their picture's
     /// content (the pointer first, then the bytes) and size.
@@ -5066,6 +5124,7 @@ impl<'a> Writer<'a> {
             outlines: Vec::new(),
             outline_ids: HashMap::new(),
             fonts: Vec::new(),
+            font_charsets: HashMap::new(),
             bitmaps: Vec::new(),
             next_usdn: 1,
             static_ids: HashMap::new(),
@@ -5439,7 +5498,14 @@ impl<'a> Writer<'a> {
                 for flags in faces {
                     fonts.push(chunk(
                         b"font",
-                        font_record(v, *id, f, flags, record_of(*id, flags)),
+                        font_record(
+                            v,
+                            *id,
+                            f,
+                            flags,
+                            self.font_charsets.get(id).copied().unwrap_or(0),
+                            record_of(*id, flags),
+                        ),
                     ));
                 }
             }
@@ -6581,6 +6647,7 @@ impl<'a> Writer<'a> {
         // An object with a transparency record has a `ttil` beside its
         // `ftil`, as in the files (#1706).
         let mut ttil = false;
+        let mut clear_curve = false;
         let mut args: Vec<(u32, Vec<u8>)> = vec![
             (ARG_COORDS, coords),
             (ARG_FILL, fill_id.to_le_bytes().to_vec()),
@@ -6597,6 +6664,8 @@ impl<'a> Writer<'a> {
                 .merges
                 .get(&s.id)
                 .map_or(0, |m| crate::parse::merge_mode_code(*m));
+            clear_curve =
+                v.0 == 22 && kind == OBJ_CURVE && s.opacity == 0.0 && graded.is_none() && merge == 0;
             let mut json = object_style_json(
                 &record_fill,
                 s.stroke.as_ref(),
@@ -6604,6 +6673,7 @@ impl<'a> Writer<'a> {
                 graded,
                 nonzero,
                 merge,
+                clear_curve,
             );
             if let Some((_, character, _)) = &text {
                 // Text objects keep their character settings there too.
@@ -6623,7 +6693,12 @@ impl<'a> Writer<'a> {
             // program that reads them hold every one there (#5125): a
             // graded transparency in the style string alone opened
             // opaque in it.
-            if let Some(record) = self.transparency_record(s, transform, fill_id) {
+            let record = if clear_curve {
+                Some(self.clear_curve_record())
+            } else {
+                self.transparency_record(s, transform, fill_id)
+            };
+            if let Some(record) = record {
                 args.push((ARG_OPACITY, record));
                 ttil = true;
             }
@@ -6702,8 +6777,14 @@ impl<'a> Writer<'a> {
         if s.locked {
             flags[0] |= crate::parse::OBJECT_LOCKED;
         }
+        if !s.visible && v.0 >= 21 {
+            flags[1] |= crate::parse::OBJECT_HIDDEN;
+        }
         if container.is_some() {
-            flags[2] = CLIP_CONTAINER_FLAG;
+            flags[2] |= CLIP_CONTAINER_FLAG;
+        }
+        if clear_curve {
+            flags[2] |= CLEAR_CURVE_FLAG;
         }
         if text.is_some() {
             body.push(chunk(b"spnd", self.next_spnd.to_le_bytes().to_vec()));
@@ -6712,7 +6793,20 @@ impl<'a> Writer<'a> {
                 flags[3] = 9;
             }
         }
-        body.extend(self.head(flags, page_box, outline, centre));
+        // Hidden v22 bitmaps carry a tiny box at the page centre. Their
+        // real coordinates and matrix still place them when shown again.
+        let recorded_box = if !s.visible && v.0 == 22 && kind == OBJ_BITMAP {
+            let edge = 2.0 / UNITS_PER_MM;
+            Rect::new(
+                centre.x - edge,
+                centre.y - edge,
+                centre.x + edge,
+                centre.y + edge,
+            )
+        } else {
+            page_box
+        };
+        body.extend(self.head(flags, recorded_box, outline, centre));
         let recenter = Affine::translate(-centre.to_vec2());
         let mut trfl = vec![chunk(b"trfd", trfd(v, recenter * transform))];
         // A text's envelope written as the files' own (#2432): after the
@@ -6747,8 +6841,29 @@ impl<'a> Writer<'a> {
         }
         Placed {
             nodes: vec![list(b"obj ", body)],
-            bounds: Some(page_box),
+            bounds: Some(recorded_box),
         }
+    }
+
+    /// Version 22's fully transparent uniform record. Both endpoints are
+    /// 100%, the mask names its own RGB black fill, and the fields used
+    /// for graded transparency and later uniform records are zero.
+    fn clear_curve_record(&mut self) -> Vec<u8> {
+        let black = self.fill_id(&Fill::Solid(Color::rgb8(0, 0, 0)));
+        let mut record = Buf::default();
+        record
+            .u32(0x514)
+            .u32(117)
+            .u8(5)
+            .u32(self.next_transparency)
+            .zeros(56)
+            .f64(100.0)
+            .f64(100.0)
+            .zeros(28)
+            .u32(black)
+            .zeros(8);
+        self.next_transparency += 1;
+        record.done()
     }
 
     /// Argument 8000 of a version 16+ object with a transparency (#5125):
@@ -6847,11 +6962,37 @@ impl<'a> Writer<'a> {
                     };
                     st.opacity = 1.0;
                 }
+                // Version 16+: a linear run lies in the greys' record, in
+                // the box of the object's own outline (the block of
+                // #5852), and the record holds no points, as the version
+                // 23 file of #6407 the program that reads the files saved
+                // holds it; with the points here and none there that
+                // program opened the object opaque.
+                let frame = if self.v.0 >= 16 {
+                    let mut plain = grey.to_plain(64);
+                    crate::mirror_centred_stops(&mut plain);
+                    plain.handles = Some(h);
+                    // The box of the outline as written, in the space
+                    // `transform` maps to the page.
+                    let local = (inverse * s.page_path()).bounding_box();
+                    linear_frame_of(&plain, page_box, inverse, local)
+                } else {
+                    None
+                };
                 crate::turn_fountain(&mut grey, transform, -1.0, self.v.0 >= 16);
-                let grey_id = self.fill_id(&Fill::Fountain(grey));
-                let at_33 = if self.v.style_strings() { fill_id } else { grey_id };
+                let grey_id = self.fill_id_framed(&Fill::Fountain(grey), frame);
+                // Version 16+: -1 at 33, as that file holds it (and the
+                // version 18 records of #2960). The greys' number (#5399)
+                // and the object's own fill (#5852) there left the object
+                // opaque in that program.
+                let at_33 = if self.v.style_strings() { u32::MAX } else { grey_id };
                 rec.u32(1).u32(at_33).u16(kind).u16(0);
-                for x in [start.x, start.y, end.x, end.y] {
+                let points = if frame.is_some() {
+                    [0.0; 4]
+                } else {
+                    [start.x, start.y, end.x, end.y]
+                };
+                for x in points {
                     rec.i32(units(x));
                 }
                 // 125 at 57 in the version 13 and 15 files of #1257.
@@ -6873,8 +7014,13 @@ impl<'a> Writer<'a> {
                 // own fill was written there, and the program that reads
                 // the files saved showed the object opaque (#6053).
                 // Versions 13 to 15 keep -1 and the object's fill.
+                // Before 27, -1 before the percent, as the version 23
+                // file of #6407 holds it (0 there went out from 0.60.2 on
+                // and the object opened opaque); 27 keeps the 0 of the
+                // version 27 file of #6053.
                 let (at_65, at_105) = if self.v.style_strings() {
-                    (0, self.fill_id(&Fill::Solid(Color::BLACK)))
+                    let at_65 = if self.v.0 >= 27 { 0 } else { u32::MAX };
+                    (at_65, self.fill_id(&Fill::Solid(Color::BLACK)))
                 } else {
                     (u32::MAX, fill_id)
                 };
@@ -8122,11 +8268,19 @@ impl<'a> Writer<'a> {
                 for number in &record_of_letter {
                     t.u8(0).u8(0).u8(number << 1).u8(0);
                 }
-                let bytes = cp1252(&text).unwrap_or_else(|| {
-                    text.chars()
+                let known = self.font_charsets.get(&base.font).copied();
+                let bytes = match old_text_bytes(&text, known) {
+                    Some((bytes, cs)) => {
+                        if let (None, Some(cs)) = (known, cs) {
+                            self.font_charsets.insert(base.font, cs);
+                        }
+                        bytes
+                    }
+                    None => text
+                        .chars()
                         .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
-                        .collect()
-                });
+                        .collect(),
+                };
                 t.bytes(&bytes);
             }
             t.u8(0); // no per-letter path data

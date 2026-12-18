@@ -106,20 +106,24 @@ impl App {
     /// The table being edited with the Table tool, else the selected one,
     /// with its transform.
     pub fn table_target(&self) -> Option<(ShapeId, Affine, Table)> {
-        let id = match &self.table_edit {
-            Some(e) => e.shape,
-            None => match self.selected_table() {
-                Some((id, _)) => id,
-                // Several tables selected (a calendar's months), with the
-                // option on: the first stands for them all (#5558).
-                None => *self.many_tables()?.first()?,
-            },
-        };
-        let s = self.table_shape(id)?;
-        match &s.kind {
-            ShapeKind::Table(t) => Some((id, s.transform, t.clone())),
-            _ => None,
+        let id = self.table_target_id()?;
+        let table = self.table_ref(id)?;
+        let transform = self.doc().parent_transform(id)? * self.doc().find_shape(id)?.transform;
+        Some((id, transform, table.clone()))
+    }
+
+    /// The table the controls read. For a whole-table selection with
+    /// several tables, the first one supplies the displayed values.
+    pub fn table_target_id(&self) -> Option<ShapeId> {
+        if let Some(edit) = &self.table_edit {
+            return self.table_ref(edit.shape).map(|_| edit.shape);
         }
+        if let [id] = self.selection.as_slice() {
+            if self.table_ref(*id).is_some() {
+                return Some(*id);
+            }
+        }
+        self.many_tables()?.first().copied()
     }
 
     /// The selected cells of table `id`, or every cell when none are.
@@ -203,9 +207,12 @@ impl App {
     }
 
     pub(crate) fn table_of(&self, id: ShapeId) -> Option<Table> {
-        let s = self.table_shape(id)?;
-        match &s.kind {
-            ShapeKind::Table(t) => Some(t.clone()),
+        self.table_ref(id).cloned()
+    }
+
+    pub(crate) fn table_ref(&self, id: ShapeId) -> Option<&Table> {
+        match &self.doc().find_shape(id)?.kind {
+            ShapeKind::Table(t) => Some(t),
             _ => None,
         }
     }
@@ -213,7 +220,7 @@ impl App {
     /// Select cells of table `id`; the first one is the active cell.
     fn set_table_cells(&mut self, id: ShapeId, cells: Vec<(u32, u32)>) {
         let len = self
-            .table_of(id)
+            .table_ref(id)
             .and_then(|t| {
                 let (r, c) = cells.first().copied()?;
                 let i = t.cell_index(r, c)?;
@@ -307,6 +314,49 @@ impl App {
             cells.swap(0, pos);
         }
         self.set_table_cells(id, cells);
+    }
+
+    /// Options > Tools > Table: the row or column pointer (or the corner)
+    /// of any table on the page at `p`, selected or not (#6359): the arrow
+    /// that shows just outside a table's left or top edge. None while the
+    /// option is off, as at first: only the selected table has them.
+    pub fn any_table_header_at(&self, p: Point) -> Option<(ShapeId, TableHit)> {
+        if !self.settings.table_arrows_any {
+            return None;
+        }
+        let tol = REACH_PX / self.view.zoom.max(1e-3) as f64;
+        fn walk(
+            s: &tracedraw_core::document::Shape,
+            above: Affine,
+            p: Point,
+            tol: f64,
+        ) -> Option<(ShapeId, TableHit)> {
+            if !s.visible {
+                return None;
+            }
+            let tf = above * s.transform;
+            match &s.kind {
+                ShapeKind::Table(t) => {
+                    let h = t.hit(tf.inverse() * p, tol / scale_of(&tf))?;
+                    matches!(h, TableHit::RowHeader(_) | TableHit::ColHeader(_) | TableHit::Corner)
+                        .then_some((s.id, h))
+                }
+                ShapeKind::Group { children } => {
+                    children.iter().rev().find_map(|c| walk(c, tf, p, tol))
+                }
+                _ => None,
+            }
+        }
+        self.page_layers()
+            .into_iter()
+            .rev()
+            .filter(|l| l.visible && !l.locked)
+            .find_map(|l| {
+                l.shapes
+                    .iter()
+                    .rev()
+                    .find_map(|s| walk(s, Affine::IDENTITY, p, tol))
+            })
     }
 
     /// A click on the corner or on a row or column pointer: every cell, the
@@ -573,6 +623,8 @@ impl App {
             let s = self.table_shape(id)?;
             matches!(s.kind, ShapeKind::Table(_)).then_some((id, s.transform))
         });
+        // Any table's pointers when Options asks (#6359).
+        let hit = hit.or_else(|| self.any_table_header_at(p));
         if response.clicked_by(PointerButton::Primary) {
             if let Some((id, h)) = hit {
                 if !matches!(h, TableHit::ColLine(_) | TableHit::RowLine(_)) {
@@ -702,6 +754,12 @@ impl App {
                 None => {}
             }
         }
+        // Any table's pointers when Options asks (#6359).
+        match self.any_table_header_at(p).map(|(_, h)| h) {
+            Some(TableHit::RowHeader(_)) => return ToolCursor::TableArrow { down: false },
+            Some(_) => return ToolCursor::TableArrow { down: true },
+            None => {}
+        }
         let over = self.table_under(p).is_some();
         if over {
             ToolCursor::IBeam
@@ -807,9 +865,12 @@ impl App {
     /// Width of the columns and height of the rows the selected cells cover
     /// (the bar's fields): the first one's.
     pub fn table_cell_size(&self) -> Option<(f64, f64)> {
-        let (id, _, t) = self.table_target()?;
-        let cells = self.table_selected_cells(id, &t);
-        let (r0, r1, c0, c1) = t.span_of(&cells)?;
+        let id = self.table_target_id()?;
+        let t = self.table_ref(id)?;
+        let (r0, r1, c0, c1) = match &self.table_edit {
+            Some(e) if e.shape == id && !e.cells.is_empty() => t.span_of(&e.cells)?,
+            _ => t.span_of(&t.all_cells())?,
+        };
         let w: f64 = t
             .col_widths
             .iter()
@@ -960,7 +1021,7 @@ impl App {
     /// The fill of the active cell (its own, else the table's).
     pub fn table_active_fill(&self) -> Option<Fill> {
         let e = self.table_edit.as_ref()?;
-        let t = self.table_of(e.shape)?;
+        let t = self.table_ref(e.shape)?;
         let (r, c) = e.cells.first().copied()?;
         let cell = t.cells.get(t.cell_index(r, c)?)?;
         Some(cell.fill.clone().unwrap_or_else(|| t.cell_fill.clone()))
@@ -995,7 +1056,8 @@ impl App {
     /// The border the bar shows: the active cell's first chosen side with a
     /// setting of its own, else the table's.
     pub fn table_shown_border(&self) -> Option<Stroke> {
-        let (id, _, t) = self.table_target()?;
+        let id = self.table_target_id()?;
+        let t = self.table_ref(id)?;
         let own = self
             .table_edit
             .as_ref()
@@ -1169,7 +1231,7 @@ impl App {
     /// Where the text sits in the active cell, top to bottom.
     pub fn active_cell_vertical_align(&self) -> Option<tracedraw_core::VerticalAlign> {
         let e = self.table_edit.as_ref()?;
-        let t = self.table_of(e.shape)?;
+        let t = self.table_ref(e.shape)?;
         let (r, c) = e.cells.first().copied()?;
         let i = t.cell_index(r, c)?;
         t.cells.get(i).map(|cell| cell.valign)
@@ -1245,7 +1307,7 @@ impl App {
             self.cell_select_all();
             return;
         }
-        if let Some(t) = self.table_of(e.shape) {
+        if let Some(t) = self.table_ref(e.shape) {
             let mut cells = t.all_cells();
             if let Some(first) = e.cells.first() {
                 if let Some(pos) = cells.iter().position(|c| c == first) {
@@ -1343,6 +1405,27 @@ mod tests {
         (app, id)
     }
 
+    #[test]
+    fn selecting_a_large_table_keeps_the_active_cell_and_full_extent() {
+        let (mut app, id) = app_with_table();
+        app.table_set_counts(12, 8);
+        app.table_click(id, Point::new(45.0, 15.0), false);
+        let before = app.table_edit.as_ref().unwrap().cells[0];
+        let fill = app.table_active_fill();
+        let caret = app.cell_caret_geometry().unwrap();
+        app.table_select_all();
+        let cells = &app.table_edit.as_ref().unwrap().cells;
+        assert_eq!(cells.len(), 96);
+        assert_eq!(cells[0], before);
+        assert_eq!(app.table_active_fill(), fill);
+        assert_eq!(app.cell_caret_geometry().unwrap(), caret);
+        let t = app.table_ref(id).unwrap();
+        assert_eq!(
+            app.table_cell_size(),
+            Some((t.rect.width(), t.rect.height()))
+        );
+    }
+
     /// The Pick and the Shape tool choose cells of a table: one cell, one
     /// more or less, a block from the active cell; a point off any table
     /// chooses nothing and says so (#2434, #2436).
@@ -1370,6 +1453,63 @@ mod tests {
         assert_eq!(cells(&app), vec![(2, 3)]);
         // Off the table: nothing.
         assert!(!app.pick_table_cell(Point::new(500.0, 500.0), CellPick::One));
+    }
+
+    /// A palette colour on a whole table selected with the Pick tool
+    /// fills its cells and colours its borders, as on any other object;
+    /// it went to the object's own fill and outline, which a table does
+    /// not show, so nothing changed (#6373). A cell with a fill or a
+    /// border of its own keeps it; one undo gives each back.
+    #[test]
+    fn a_palette_colour_on_a_whole_table_fills_its_cells_and_colours_its_borders() {
+        use tracedraw_core::table::EdgeBorder;
+        use tracedraw_core::Color;
+        let (mut app, id) = app_with_table();
+        app.tool = Tool::Pick;
+        app.table_edit = None;
+        app.select(vec![id]);
+        let shown = |app: &App| {
+            let s = app.doc().find_shape(id).expect("table").clone();
+            s.expand(&app.doc().symbols)
+        };
+        let (green, red, blue) = (
+            Color::rgb8(0, 160, 0),
+            Color::rgb8(200, 0, 0),
+            Color::rgb8(0, 0, 200),
+        );
+        let mut t = table(&app);
+        t.cells[5].fill = Some(Fill::Solid(blue));
+        t.cells[5].borders.top = EdgeBorder::Stroke(Box::new(Stroke::hairline(blue)));
+        app.set_table_as(id, t, "test");
+        app.apply_fill(Fill::Solid(green));
+        let fills: Vec<Fill> = shown(&app)
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Rect { .. }))
+            .map(|s| s.fill.clone())
+            .collect();
+        assert_eq!(fills.len(), 12, "{fills:?}");
+        assert_eq!(
+            fills.iter().filter(|f| **f == Fill::Solid(green)).count(),
+            11,
+            "{fills:?}"
+        );
+        assert_eq!(table(&app).cells[5].fill, Some(Fill::Solid(blue)));
+        let width = table(&app).border.as_ref().map(|b| b.width);
+        app.apply_outline_color(Some(red));
+        let t = table(&app);
+        assert_eq!(t.border.as_ref().map(|b| b.color), Some(red));
+        assert_eq!(t.border.as_ref().map(|b| b.width), width, "the width stays");
+        assert!(matches!(&t.cells[5].borders.top, EdgeBorder::Stroke(s) if s.color == blue));
+        let lines: Vec<_> = shown(&app).into_iter().filter_map(|s| s.stroke).collect();
+        assert!(lines.iter().any(|s| s.color == red), "{lines:?}");
+        // No Color on the right takes the table's border away.
+        app.apply_outline_color(None);
+        assert!(table(&app).border.is_none());
+        app.undo();
+        app.undo();
+        assert_eq!(table(&app).border.as_ref().map(|b| b.color), Some(Color::BLACK));
+        app.undo();
+        assert_eq!(table(&app).cell_fill, Fill::None);
     }
 
     /// A palette click goes to the cells chosen with the Pick tool

@@ -244,7 +244,7 @@ pub fn shown_lines(layout: &tracedraw_text::TextLayout) -> usize {
 }
 
 /// A paragraph text frame as shown on screen.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShownFrame {
     pub id: tracedraw_core::ShapeId,
     /// The frame flows into another (its tab shows a link).
@@ -262,6 +262,10 @@ pub struct ShownFrame {
     /// The frame holds no text, none flows into it and it is not being
     /// edited: the screen shows a hint in it (#2524).
     pub empty_hint: bool,
+    /// Options > Text: the frame's edge drawn along the outline of the
+    /// shape its lines stay inside (#6381), page space, one point list
+    /// for each part of the outline; none draws the box.
+    pub outline: Option<Vec<Vec<Point>>>,
 }
 
 /// The factors of an axis-aligned scale by positive amounts (with any
@@ -822,6 +826,47 @@ impl App {
     /// a frame wholly outside it is left out before its overflow is
     /// worked out, so a page of many frames zoomed into a few pans
     /// without laying out the rest (#5466).
+    /// The outline of the shape a paragraph frame's lines stay inside
+    /// (Put Text Inside Shape, `ParagraphStyle::inside`), on the page and
+    /// flattened, moved by `preview` while the frame is dragged (#6381).
+    /// None for a frame with no such shape, or one that is gone.
+    pub(crate) fn inside_shape_outline(
+        &self,
+        s: &Shape,
+        preview: Option<Affine>,
+    ) -> Option<Vec<Vec<Point>>> {
+        let ShapeKind::Text { para, frame: Some(_), .. } = &s.kind else {
+            return None;
+        };
+        let host = self.doc().find_shape(para.inside?)?;
+        let mut path = host.page_path();
+        if let Some(t) = preview {
+            path = t * path;
+        }
+        let mut parts: Vec<Vec<Point>> = Vec::new();
+        tracedraw_core::geometry::flatten(&path, 0.05, &mut |el| {
+            use tracedraw_core::geometry::PathEl;
+            match el {
+                PathEl::MoveTo(p) => parts.push(vec![p]),
+                PathEl::LineTo(p) => {
+                    if let Some(last) = parts.last_mut() {
+                        last.push(p);
+                    }
+                }
+                PathEl::ClosePath => {
+                    if let Some(last) = parts.last_mut() {
+                        if let Some(&first) = last.first() {
+                            last.push(first);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+        parts.retain(|p| p.len() > 1);
+        (!parts.is_empty()).then_some(parts)
+    }
+
     pub fn shown_text_frames_in(&self, preview: Option<Affine>, seen: Option<Rect>) -> Vec<ShownFrame> {
         let editing = self.text_edit.as_ref().map(|te| te.shape);
         if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
@@ -866,6 +911,11 @@ impl App {
             let receives = self.prev_frame(s.id).is_some();
             let empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
                 if spans.iter().all(|sp| sp.text.is_empty()));
+            let outline = if self.settings.frame_follows_shape {
+                self.inside_shape_outline(s, preview.filter(|_| selected))
+            } else {
+                None
+            };
             out.push(ShownFrame {
                 id: s.id,
                 linked: self.next_frame(s.id).is_some(),
@@ -875,6 +925,7 @@ impl App {
                 chosen,
                 editing: editing == Some(s.id),
                 overflow: live.map_or_else(|| self.text_overflows(s), |l| l.overflow),
+                outline,
             });
         });
         out
@@ -1298,6 +1349,10 @@ mod tests {
     fn the_live_reflow_lays_out_once_per_size_and_gives_way_to_a_slow_text() {
         let mut app = App::headless();
         let id = paragraph(&mut app);
+        // A budget no layout here reaches, until the test lowers it: on a
+        // busy machine the first layouts could pass the real one and
+        // count against the text before the slow part begins.
+        app.live_reflow.borrow_mut().budget = 1.0;
         let narrow = |k: f64| {
             Affine::translate((20.0, 0.0))
                 * Affine::scale_non_uniform(k, 1.0)

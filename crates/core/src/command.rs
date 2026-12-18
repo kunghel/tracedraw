@@ -85,6 +85,13 @@ pub enum Command {
     AddDesktopLayer {
         name: String,
     },
+    /// A guides layer (#5810) on `page`, or on the master page (every
+    /// page) when `None`, unless it has one already.
+    AddGuidesLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<PageId>,
+        name: String,
+    },
     /// A master layer constrained to document page positions.
     AddRangeLayer {
         name: String,
@@ -801,6 +808,7 @@ impl Command {
             Command::AddMasterLayer { .. } => "New Master Layer",
             Command::AddRangeLayer { .. } => "New Range Layer",
             Command::AddDesktopLayer { .. } => "New Desktop Layer",
+            Command::AddGuidesLayer { .. } => "New Guides Layer",
             Command::SetLayerPageRange { .. } => "Layer Page Range",
             Command::AddMasterPage { .. } => "New Master Page",
             Command::DeleteMasterPage { .. } => "Delete Master Page",
@@ -1043,6 +1051,16 @@ impl Command {
             Command::AddMasterLayer { name, scope } => {
                 let id = doc.ids_mut().layer();
                 doc.master.push(Layer::master(id, name.clone(), *scope));
+            }
+            Command::AddGuidesLayer { page, name } => {
+                let id = doc.ids_mut().layer();
+                let layers = match page {
+                    Some(p) => &mut doc.page_mut(*p)?.layers,
+                    None => &mut doc.master,
+                };
+                if !layers.iter().any(|l| l.guides) {
+                    layers.push(Layer::guides(id, name.clone()));
+                }
             }
             Command::AddDesktopLayer { name } => {
                 if !doc.master.iter().any(|l| l.desktop) {
@@ -1551,6 +1569,12 @@ impl Command {
                                 sp.fill = None;
                             }
                         }
+                        // A table is drawn from its cells: the fill is
+                        // the background of the cells without one of
+                        // their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.cell_fill = fill.clone();
+                        }
                     });
                 }
             }
@@ -1570,6 +1594,11 @@ impl Command {
                             for sp in spans {
                                 sp.outline = None;
                             }
+                        }
+                        // A table's outline is its border, on the cell
+                        // edges without one of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.border = stroke.clone();
                         }
                     });
                 }
@@ -1598,6 +1627,11 @@ impl Command {
                                 }
                             }
                         }
+                        // A table's border, on the cell edges without one
+                        // of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.border = Some(crate::patch::patch_stroke(t.border.as_ref(), stroke, fields));
+                        }
                     });
                 }
             }
@@ -1611,7 +1645,12 @@ impl Command {
                 }
                 for id in shapes {
                     for_group_deep(any_mut(doc, *id)?, &mut |s| {
-                        s.fill = crate::patch::patch_fill(&s.fill, fill, fields)
+                        s.fill = crate::patch::patch_fill(&s.fill, fill, fields);
+                        // A table's background, for its cells without a
+                        // fill of their own (#6373).
+                        if let ShapeKind::Table(t) = &mut s.kind {
+                            t.cell_fill = crate::patch::patch_fill(&t.cell_fill, fill, fields);
+                        }
                     });
                 }
             }

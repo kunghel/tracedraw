@@ -53,6 +53,7 @@ struct Actions {
     /// The search text (lower case) while objects not matching it are
     /// left out of the rows drawn now (#4258); empty: all are listed.
     object_filter: String,
+    layer_plugin: Option<(LayerId, String, usize)>,
     /// Edit Across Layers turned on or off (#3276).
     across: Option<bool>,
     visible: Option<(LayerId, bool)>,
@@ -85,6 +86,7 @@ struct Actions {
     /// The name typed in place and confirmed (Enter, or a click away).
     inline_done: Option<(RenameTarget, String)>,
     delete_layer: Option<LayerId>,
+    delete_empty_layers: bool,
     reorder: Option<(LayerId, usize)>,
     /// Each object row drawn and where, and each layer row
     /// that takes objects, for a row dragged along the list (live test
@@ -101,6 +103,9 @@ struct Actions {
     /// took most of a second a frame.
     selected: std::collections::HashSet<ShapeId>,
     layer_drop_rows: Vec<(LayerId, Rect)>,
+    /// The Guides rows (a page's, the master page's with `None`): object
+    /// rows let go on one go to its guides layer (#5810).
+    guides_drop_rows: Vec<(Option<PageId>, Rect)>,
     /// Layer reorder targets, including layers that cannot take objects.
     layer_reorder_rows: Vec<(LayerId, Rect)>,
     collapse: Option<LayerId>,
@@ -810,6 +815,11 @@ pub fn objects_docker(app: &mut App, ui: &mut Ui) {
     });
     if ui.rect_contains_pointer(out.inner_rect) {
         app.objects_hover_frame = Some(ui.ctx().cumulative_frame_nr());
+        // A click in the list gives it the arrow keys, when Options asks
+        // (#6239); a click on the drawing takes them back.
+        if ui.input(|i| i.pointer.any_pressed()) {
+            app.objects_panel_focus = true;
+        }
     }
     // Ctrl+wheel over the list makes the thumbnails larger or smaller, a
     // step a notch on the desktop and in the browser alike (#1406).
@@ -1033,7 +1043,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                     .iter()
                     .enumerate()
                     .rev()
-                    .filter(|(_, l)| layer_hit(l, &needle))
+                    .filter(|(_, l)| !l.guides && layer_hit(l, &needle))
                 {
                     let place = Place {
                         index: i,
@@ -1046,7 +1056,8 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 }
                 // The page's own guidelines (#1928).
                 if needle.is_empty() {
-                    guides_row(app, ui, &page.guides, Some(page.id), &mut act);
+                    let objects = page.layers.iter().find(|l| l.guides);
+                    guides_row(app, ui, &page.guides, objects, Some(page.id), &mut act);
                 }
             }
         }
@@ -1072,7 +1083,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, l)| l.page_range.is_none() && layer_hit(l, &needle))
+                .filter(|(_, l)| l.page_range.is_none() && !l.guides && layer_hit(l, &needle))
             {
                 let place = Place {
                     index: i,
@@ -1084,7 +1095,8 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 layer_rows(app, ui, layer, place, active, &mut act);
             }
             if needle.is_empty() {
-                guides_row(app, ui, &doc.master_guides, None, &mut act);
+                let objects = doc.master.iter().find(|l| l.guides);
+                guides_row(app, ui, &doc.master_guides, objects, None, &mut act);
                 grid_row(app, ui, &mut act);
             }
         }
@@ -1420,11 +1432,13 @@ fn layer_rows(
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "menu.tools.plugins",
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
             "docker.layers_only",
             "docker.delete_layer",
+            "docker.delete_empty_layers",
         ])
         .iter()
         .copied()
@@ -1702,6 +1716,11 @@ fn layer_rows(
                         ui.close();
                     }
                 }
+                "menu.tools.plugins" => {
+                    if let Some((name, index)) = crate::plugins::layer_menu_items(app, ui) {
+                        act.layer_plugin = Some((layer.id, name, index));
+                    }
+                }
                 "docker.collapse_layers" | "docker.expand_layers" => {
                     let collapse = key == "docker.collapse_layers";
                     if collapse {
@@ -1739,6 +1758,20 @@ fn layer_rows(
                             .clicked()
                     {
                         act.delete_layer = Some(layer.id);
+                        ui.close();
+                    }
+                }
+                "docker.delete_empty_layers" => {
+                    if app.settings.layer_menu_delete_empty
+                        && show_item(ui, key)
+                        && ui
+                            .add_enabled(
+                                !empty_layers(app.doc()).is_empty(),
+                                crate::ui::btn_icons::Ib::new("docker.delete_empty_layers"),
+                            )
+                            .clicked()
+                    {
+                        act.delete_empty_layers = true;
                         ui.close();
                     }
                 }
@@ -2221,9 +2254,14 @@ fn guides_row(
     app: &App,
     ui: &mut Ui,
     guides: &[tracedraw_core::document::Guide],
+    objects: Option<&Layer>,
     page: Option<PageId>,
     act: &mut Actions,
 ) {
+    // The objects let go on this row (#5810) are listed under it with its
+    // guidelines: one Guides row, never a second layer of that name
+    // (#6446).
+    let objects: &[Shape] = objects.map_or(&[], |l| &l.shapes);
     let master = page.is_none();
     let chosen = app.edit_master_guides == master && page.is_none_or(|p| p == app.page);
     let (rect, resp) = row(ui, Look::Layer { active: chosen, selected: false });
@@ -2237,6 +2275,7 @@ fn guides_row(
     } else {
         tr("docker.guides")
     };
+    act.guides_drop_rows.push((page, rect));
     let resp = resp.rich_tip_with(|| format!("{label}\n{}", tr(desc)));
     if resp.clicked() {
         act.guides_master = Some(master);
@@ -2346,11 +2385,19 @@ fn guides_row(
     if seen.as_ref() != Some(&picked) {
         ui.data_mut(|d| d.insert_temp(seen_id, picked.clone()));
     }
-    if reveal && !open {
+    // An object just dropped on the row, or picked on the page, among
+    // its objects: the row opens to show it.
+    let picked_object = act
+        .scroll_to
+        .is_some_and(|id| {
+            let around = app.doc().ancestors(id);
+            objects.iter().any(|s| s.id == id || around.contains(&s.id))
+        });
+    if (reveal || picked_object) && !open {
         open = true;
         ui.data_mut(|d| d.insert_temp(open_id, true));
     }
-    if !guides.is_empty() {
+    if !guides.is_empty() || !objects.is_empty() {
         let (ar, a) = hot(
             ui,
             rect,
@@ -2398,6 +2445,11 @@ fn guides_row(
     if open && !guides.is_empty() {
         let scroll_to = reveal.then(|| picked[0]);
         guide_rows(app, ui, guides, page, base, shown, scroll_to, act);
+    }
+    if open {
+        for s in objects.iter().rev() {
+            object_rows(app, ui, s, LAYER_OBJECT_DEPTH, act);
+        }
     }
 }
 
@@ -4257,6 +4309,20 @@ fn deletable_layers(app: &App) -> Vec<LayerId> {
     deletable_layers_from(app.doc(), &candidates)
 }
 
+/// The layers Delete Empty Layers takes (#5825): the pages' own layers
+/// with no objects, locked ones left. Every page keeps a layer, the
+/// bottom one when all of them are empty. Master layers stay.
+fn empty_layers(doc: &tracedraw_core::Document) -> Vec<LayerId> {
+    let candidates: Vec<LayerId> = doc
+        .pages
+        .iter()
+        .flat_map(|p| p.layers.iter().rev())
+        .filter(|l| l.shapes.is_empty() && !l.locked)
+        .map(|l| l.id)
+        .collect();
+    deletable_layers_from(doc, &candidates)
+}
+
 /// The active layer when Delete can take it: a master layer, or one of
 /// several layers of the page (a page keeps its last layer).
 fn deletable_layer(app: &App) -> Option<LayerId> {
@@ -4278,6 +4344,14 @@ fn delete_layer(app: &mut App, layer: LayerId) {
         return;
     }
     app.selection.clear();
+    delete_layers(app, aimed);
+}
+
+/// Delete the layers `aimed`, which may all be deleted, in one undo step.
+fn delete_layers(app: &mut App, aimed: Vec<LayerId>) {
+    if aimed.is_empty() {
+        return;
+    }
     // A frame of a linked chain on a layer leaves its text to the
     // frames left, as a deleted frame does (#1986).
     let mut ids: Vec<ShapeId> = Vec::new();
@@ -4895,6 +4969,7 @@ fn drag_rows(
     rows: &[(ShapeId, Rect)],
     layers: &[(LayerId, Rect)],
     reorder_layers: &[(LayerId, Rect)],
+    guides_rows: &[(Option<PageId>, Rect)],
 ) -> Option<(ShapeId, Pos2, Option<PageId>)> {
     #[cfg(test)]
     ui.ctx().data_mut(|d| {
@@ -5012,6 +5087,40 @@ fn drag_rows(
             .find(|(_, r)| r.contains(p))
             .map(|(l, r)| (RowDrop::Layer(*l), r.bottom(), *r))
     });
+    // Over a Guides row: the objects go to its guides layer and become
+    // guidelines (#5810); the row is framed in the guideline blue.
+    let guides_target = if target.is_none() {
+        pos.and_then(|p| guides_rows.iter().find(|(_, r)| r.contains(p)).copied())
+    } else {
+        None
+    };
+    if let Some((page, r)) = guides_target {
+        if down {
+            ui.painter().rect_stroke(
+                r.shrink(1.0),
+                2.0,
+                Stroke::new(1.5, GUIDE_BLUE),
+                egui::StrokeKind::Inside,
+            );
+            return None;
+        }
+        ui.ctx().data_mut(|d| {
+            d.remove::<RowDrag>(id);
+            d.remove::<Pos2>(pos_id);
+            d.remove::<(ShapeId, Pos2, Option<PageId>)>(hold_id);
+        });
+        if released {
+            if hold_menu.is_some() {
+                return hold_menu;
+            }
+            if app.clip_frame_edit.is_none() && !app.doc().ancestors(dragged).is_empty() {
+                select_clip_content(app, dragged);
+            }
+            let ids = dragged_objects(app, dragged);
+            app.move_to_guides_layer(&ids, page);
+        }
+        return None;
+    }
     if down {
         match target {
             // Into a group or a PowerClip: its row is framed.
@@ -5099,6 +5208,7 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
         &act.object_rows,
         &act.layer_drop_rows,
         &act.layer_reorder_rows,
+        &act.guides_drop_rows,
     ) {
         act.goto = act.goto.or(page);
         act.object_menu = Some((id, pos));
@@ -5302,6 +5412,9 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     if let Some(layer) = act.delete_layer {
         delete_layer(app, layer);
     }
+    if act.delete_empty_layers {
+        delete_layers(app, empty_layers(app.doc()));
+    }
     if let Some((layer, index)) = act.reorder {
         app.run(Command::ReorderLayer { layer, index });
     }
@@ -5339,6 +5452,9 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     }
     if let Some(layer) = act.select_layer {
         select_layer_objects(app, layer);
+    }
+    if let Some((layer, name, index)) = act.layer_plugin {
+        app.run_plugin_layer_command(&name, index, layer);
     }
     if let Some((layer, what)) = act.layer_clip {
         match what {
@@ -5583,6 +5699,63 @@ fn select_row(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #5825: Delete Empty Layers takes the layers with no objects from
+    /// every page in one step, keeps locked and master layers, and leaves
+    /// a page its bottom layer when all of them are empty.
+    #[test]
+    fn delete_empty_layers_keeps_the_filled_and_locked_ones() {
+        let mut app = App::headless();
+        let page = app.doc().pages[0].id;
+        app.new_shape(tracedraw_core::ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("shape");
+        for name in ["empty", "kept locked", "another empty"] {
+            app.run(Command::AddLayer {
+                page,
+                name: name.into(),
+            });
+        }
+        let locked = app.doc().pages[0].layers[2].id;
+        app.run(Command::SetLayerLocked {
+            layer: locked,
+            locked: true,
+        });
+        app.run(Command::AddPage {
+            name: None,
+            size: app.doc().pages[0].size,
+            layer: Some("bottom".into()),
+        });
+        let second = app.doc().pages[1].id;
+        app.run(Command::AddLayer {
+            page: second,
+            name: "top".into(),
+        });
+        let names = |app: &App, page: usize| -> Vec<String> {
+            app.doc().pages[page]
+                .layers
+                .iter()
+                .map(|l| l.name.clone())
+                .collect()
+        };
+        let first_layer = app.doc().pages[0].layers[0].name.clone();
+        let before = (names(&app, 0), names(&app, 1), app.doc().master.len());
+        let steps = app.engine.history_labels().0.len();
+
+        let empty = empty_layers(app.doc());
+        delete_layers(&mut app, empty);
+
+        assert_eq!(names(&app, 0), vec![first_layer, "kept locked".to_string()]);
+        assert_eq!(names(&app, 1), vec!["bottom".to_string()]);
+        assert_eq!(app.doc().master.len(), before.2);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1, "one step");
+        assert!(empty_layers(app.doc()).is_empty());
+        app.undo();
+        assert_eq!((names(&app, 0), names(&app, 1)), (before.0, before.1));
+    }
 
     /// #5389: with the option on, Copy on a layer keeps the whole layer
     /// and Paste in another drawing brings it in as a new layer with its
@@ -6077,6 +6250,63 @@ pub(crate) mod tests {
         }
         assert!(app.edit_master_guides);
         assert_eq!(app.selected_guides, vec![1]);
+    }
+
+    /// #6446: objects let go on a Guides row show under that row, with
+    /// its guidelines; their guides layer is never listed as a second
+    /// layer named Guides.
+    #[test]
+    fn objects_on_the_guides_layer_show_under_the_guides_row() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let run = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| objects_docker(app, ui));
+            out.textures_delta.clear();
+        };
+        let id = app.new_shape(rect_kind()).expect("shape");
+        let page = app.page;
+        app.add_guide(tracedraw_core::document::Guide::vertical(30.0));
+        app.move_to_guides_layer(&[id], Some(page));
+        let layer = app
+            .doc()
+            .page(page)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.guides)
+            .expect("a guides layer")
+            .id;
+        app.select(vec![id]);
+        run(&mut app);
+        run(&mut app);
+        assert!(
+            ctx.read_response(egui::Id::new(("objects_layer", layer.raw())).with("eye"))
+                .is_none(),
+            "no layer row of its own"
+        );
+        let base = guides_row_id(Some(page));
+        let guides_row = ctx.read_response(base.with("eye")).expect("the page's Guides row").rect;
+        let object_row = ctx
+            .read_response(egui::Id::new(("objects_object", id.raw())).with("eye"))
+            .expect("the object listed, its row opened")
+            .rect;
+        assert!(object_row.top() >= guides_row.bottom() - 0.5, "under the Guides row");
+        assert!(
+            ctx.read_response(base.with("arrow")).is_some(),
+            "the row opens and closes"
+        );
+        // Let go on an ordinary layer, it is an ordinary object again.
+        let first = app.doc().page(page).unwrap().layers[0].id;
+        drop_rows(&mut app, &[id], RowDrop::Layer(first));
+        assert!(app.doc().page(page).unwrap().layers[0].shapes.iter().any(|s| s.id == id));
+        assert!(app.guide_object_paths().is_empty());
     }
 
     /// A guideline dragged out of a ruler opens its Guides row in the

@@ -808,6 +808,53 @@ impl App {
         self.live_areas_checked = self.engine.revision();
     }
 
+    /// Live area objects that `cmd` (just run) moved, turned or resized
+    /// themselves (#6526): one that no longer fills the area round its
+    /// point there is an ordinary object from now on, where it was put.
+    /// Moved with the lines round it, it still fills its area and stays
+    /// live. Left live, it took the shape of whatever area it was dropped
+    /// on, and pieces of the areas it crossed showed beside it. The
+    /// command to amend the step with.
+    pub(crate) fn unlive_moved_areas(&self, cmd: &Command) -> Option<Command> {
+        let Command::TransformShapes { shapes, .. } = cmd else {
+            return None;
+        };
+        let moved: Vec<Shape> = shapes
+            .iter()
+            .filter_map(|id| self.doc().find_shape(*id))
+            .filter(|s| s.live_area.is_some())
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            return None;
+        }
+        let mut walls: [Option<(Vec<(BezPath, bool)>, Vec<BezPath>)>; 2] = [None, None];
+        let mut out = Vec::new();
+        for s in moved {
+            let Some(live) = s.live_area else { continue };
+            let (parts, bands) =
+                walls[live.edges as usize].get_or_insert_with(|| self.live_area_walls(live.edges));
+            let t = self
+                .doc()
+                .parent_transform(s.id)
+                .unwrap_or(Affine::IDENTITY)
+                * s.transform;
+            let seed = t * live.seed;
+            let here = t * s.local_path();
+            let fills = !bands.iter().any(|b| kurbo::Shape::winding(b, seed) != 0)
+                && matches!(
+                    tracedraw_core::shaping::enclosed_visible_area(parts, seed),
+                    tracedraw_core::shaping::Enclosed::Area(a) if same_area(&a, &here)
+                );
+            if !fills {
+                let mut now = s.clone();
+                now.live_area = None;
+                out.push((s.id, now));
+            }
+        }
+        (!out.is_empty()).then_some(Command::ReplaceShapes { replacements: out })
+    }
+
     /// After a change, each live area object on the page whose outlines
     /// moved takes the shape of the area they now close (#5064): the area
     /// around its point, or, where a line crossed the point, the area
@@ -1621,14 +1668,15 @@ impl App {
     pub fn open_context_menu(&mut self, screen: egui::Pos2, p: Point) {
         self.context_locked = None;
         if self.tool == Tool::Pick || self.tool == Tool::FreeformPick {
-            if let Some(id) = self.locked_at(p) {
-                // A locked object on top: its own menu, to unlock it.
-                self.context_locked = Some(id);
-            } else if self.selection_under(p) {
+            if self.selection_under(p) {
                 // A right click on a selected object keeps the selection,
                 // also when another object covers it there (one picked
                 // with Alt+click or a marquee): the menu is for what is
-                // selected, not for the object in front (#1684).
+                // selected, not for the object in front (#1684), a locked
+                // one included (#6415).
+            } else if let Some(id) = self.locked_at(p) {
+                // A locked object on top: its own menu, to unlock it.
+                self.context_locked = Some(id);
             } else if let Some(id) = self.hit_test(p) {
                 if !self.selection.contains(&id) {
                     self.select(vec![id]);
@@ -1931,6 +1979,17 @@ fn hash_path(path: &BezPath, h: &mut impl std::hash::Hasher) {
             p.y.to_bits().hash(h);
         }
     }
+}
+
+/// Whether `a` and `b` cover the same area, whatever node each starts
+/// at: what lies in one but not the other is next to nothing.
+fn same_area(a: &BezPath, b: &BezPath) -> bool {
+    use tracedraw_core::shaping::{filled_area, overlay, FillRule, Op};
+    if same_path(a, b) {
+        return true;
+    }
+    let whole = filled_area(a, FillRule::NonZero).max(filled_area(b, FillRule::NonZero));
+    whole > 0.0 && filled_area(&overlay(a, b, Op::Exclude), FillRule::NonZero) <= whole * 1e-4
 }
 
 /// Two outlines alike to within a hair.

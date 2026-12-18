@@ -1716,18 +1716,25 @@ pub(crate) mod invoke {
         });
     }
 
-    /// The shortcut a row shows: the user's for `key`, else `default`; in
-    /// the browser version the key that replaces one the browser keeps
-    /// (`shortcuts::BROWSER_KEYS`, #1409).
+    /// The shortcut a row shows: the user's for `key`, else `default`.
     pub fn shown_shortcut(key: &str, default: &str) -> String {
         // The first of its keys (a command may have several, #822).
-        let keys = BINDINGS.with(|b| {
-            crate::shortcuts::keys_for(&b.borrow(), key, Some(default))
+        BINDINGS.with(|b| {
+            let bindings = b.borrow();
+            let shortcut = crate::shortcuts::keys_for(&bindings, key, Some(default))
                 .into_iter()
                 .next()
-                .unwrap_or_default()
-        });
-        crate::shortcuts::shown(keys)
+                .unwrap_or_default();
+            if crate::shortcuts::mac_keys()
+                && !crate::shortcuts::web_keys()
+                && bindings.iter().any(|(id, _)| id == key)
+            {
+                // The user's binding is already the key to press.
+                crate::shortcuts::display(shortcut)
+            } else {
+                crate::shortcuts::shown(shortcut)
+            }
+        })
     }
 }
 
@@ -3030,11 +3037,40 @@ mod tests {
         assert_eq!(invoke::shown_shortcut(&id, ""), "Ctrl+Alt+D");
     }
 
+    #[test]
+    fn mac_menus_and_toolbar_tips_show_the_keys_to_press() {
+        crate::shortcuts::set_mac_keys_for_test(true);
+        assert_eq!(invoke::shown_shortcut("menu.file.save", "Ctrl+S"), "Cmd+S");
+        assert_eq!(
+            crate::shortcuts::shown_in("Salvar (Ctrl+S)".into()),
+            "Salvar (Cmd+S)"
+        );
+        assert!(crate::ui::toolbar::tip("toolbar.save")
+            .lines()
+            .next()
+            .is_some_and(|title| title.ends_with("(Cmd+S)")));
+        assert!(crate::ui::toolbar::tip("toolbar.redo")
+            .lines()
+            .next()
+            .is_some_and(|title| title.ends_with("(Shift+Cmd+Z)")));
+
+        invoke::set_bindings(&[("menu.file.save".into(), "Alt+F4".into())]);
+        assert_eq!(
+            invoke::shown_shortcut("menu.file.save", "Ctrl+S"),
+            "Option+F4"
+        );
+        invoke::set_bindings(&[("menu.file.save".into(), String::new())]);
+        assert_eq!(invoke::shown_shortcut("menu.file.save", "Ctrl+S"), "");
+        invoke::set_bindings(&[]);
+        crate::shortcuts::set_mac_keys_for_test(false);
+    }
+
     /// A shortcut of the user's runs its menu command, takes over a
     /// built-in shortcut and shows in the menu row.
     #[test]
     fn shortcuts_of_the_users_run_menu_commands() {
         use egui::{Key, Modifiers};
+        crate::shortcuts::set_mac_keys_for_test(false);
         let ctx = crate::theme::ui_context();
         let mut app = mixed_app();
         app.show_welcome = false;
@@ -3096,6 +3132,7 @@ mod tests {
     #[test]
     fn browser_kept_shortcuts_have_alternatives_in_the_menus() {
         use egui::{Key, Modifiers};
+        crate::shortcuts::set_mac_keys_for_test(false);
         let ctx = crate::theme::ui_context();
         let mut app = mixed_app();
         app.show_welcome = false;
@@ -5042,6 +5079,14 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
                 app.dialog = d;
             }
         }
+        // Scale the selection, or everything on the page, to fill the
+        // page (#6181).
+        if item(ui, "menu.object.fit_to_page", "", has) {
+            app.fit_to_page(false);
+        }
+        if item(ui, "menu.object.fit_all_to_page", "", true) {
+            app.fit_to_page(true);
+        }
     });
     if item(ui, "menu.object.clear_transformations", "", has) {
         app.clear_transformations();
@@ -6733,6 +6778,10 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
             ),
             ("menu.window.workspace_lite", crate::app::Workspace::Lite),
             (
+                "menu.window.workspace_essential",
+                crate::app::Workspace::Essential,
+            ),
+            (
                 "menu.window.workspace_classic",
                 crate::app::Workspace::Classic,
             ),
@@ -7336,6 +7385,8 @@ mod empty_context_submenu_tests {
             "menu.window.workspace_export",
             "menu.window.workspace_import",
             "bars.customize_options",
+            "bars.item_properties",
+            "bars.tool_options",
         ] {
             preferences.set_visible("toolbar", key, false);
         }

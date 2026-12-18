@@ -4480,7 +4480,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "tracedraw"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -4538,6 +4538,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "webp",
+ "windows",
  "windows-sys 0.52.0",
  "winit",
  "winresource",
@@ -4551,11 +4552,13 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
+ "crc32fast",
  "encoding_rs",
  "flate2",
  "log",
+ "memchr",
  "serde",
  "serde_json",
  "tiny-skia",
@@ -4568,8 +4571,9 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr-format"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
+ "bytes",
  "flate2",
  "log",
  "thiserror 2.0.21",
@@ -4579,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cli"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "env_logger",
  "flate2",
@@ -4596,7 +4600,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-core"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4612,10 +4616,11 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-io"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
+ "bytes",
  "cbc 0.1.2",
  "cfb",
  "encoding_rs",
@@ -4627,7 +4632,9 @@ dependencies = [
  "kurbo",
  "lopdf",
  "md-5 0.10.6",
+ "memmap2",
  "roxmltree 0.21.1",
+ "rustix 1.1.5",
  "sha2 0.10.9",
  "simplecss",
  "subsetter",
@@ -4641,13 +4648,14 @@ dependencies = [
  "unicode-bidi",
  "usvg",
  "web-time",
+ "windows-sys 0.52.0",
  "zip",
  "zune-jpeg",
 ]
 
 [[package]]
 name = "tracedraw-render"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "log",
  "png",
@@ -4657,7 +4665,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-text"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "encoding_rs",
  "fontconfig-parser",
@@ -4674,8 +4682,10 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-thumbnailer"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
+ "serde",
+ "serde_json",
  "tiny-skia",
  "tracedraw-cdr",
  "tracedraw-core",
@@ -4687,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-tracecut"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "serde",
  "tracedraw-core",
@@ -4695,14 +4705,14 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-vba"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "boa_engine",
 ]
 
 [[package]]
 name = "tracedraw-vba-project"
-version = "0.60.2"
+version = "0.61.1"
 dependencies = [
  "cfb",
  "chardetng",

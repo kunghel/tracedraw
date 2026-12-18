@@ -432,6 +432,8 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "menu.window.workspace_export",
             "menu.window.workspace_import",
             "bars.customize_options",
+            "bars.item_properties",
+            "bars.tool_options",
             "bars.lock",
             "bars.reset",
         ],
@@ -508,11 +510,13 @@ pub(crate) const CATALOG: &[MenuDefinition] = &[
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "menu.tools.plugins",
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
             "docker.layers_only",
             "docker.delete_layer",
+            "docker.delete_empty_layers",
         ],
     },
     MenuDefinition {
@@ -798,6 +802,7 @@ mod tests {
             ("cs", include_str!("../../lang/cs.toml")),
             ("lo", include_str!("../../lang/lo.toml")),
             ("ko", include_str!("../../lang/ko.toml")),
+            ("hu", include_str!("../../lang/hu.toml")),
         ] {
             let translations = crate::i18n::parse(source);
             for key in [

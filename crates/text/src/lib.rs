@@ -634,6 +634,20 @@ pub fn split_weight(family: &str) -> Option<(&str, u16)> {
         .map(|w| (head2, w))
 }
 
+/// The family a name stands for when it is a family with its weight
+/// ("Titillium Web SemiBold") or with "Regular" ("Genora Sans Regular",
+/// how a `.cdr` file names a family's regular face): `None` for other
+/// names. "Regular" stays apart from [`split_weight`], which also names
+/// the faces of a family in the font bars.
+fn weight_base(family: &str) -> Option<&str> {
+    if let Some((base, _)) = split_weight(family) {
+        return Some(base);
+    }
+    let (head, last) = family.trim_end().rsplit_once(' ')?;
+    let head = head.trim_end();
+    (last.eq_ignore_ascii_case("regular") && !head.is_empty()).then_some(head)
+}
+
 /// The weight a face's PostScript name gives after its hyphen
 /// ("WeissenhofGrotesk-Bold" 700, "-Regular" 400, "-MediumItalic" 500);
 /// `None` when the name has no hyphen or no weight word there.
@@ -653,6 +667,10 @@ fn postscript_weight(name: &str) -> Option<u16> {
     }
 }
 
+fn named_weight(face: &fontdb::FaceInfo) -> u16 {
+    postscript_weight(&face.post_script_name).unwrap_or(face.weight.0)
+}
+
 /// Among the faces of `family` that `found` ties with (the same style,
 /// stretch and weight), the one whose name says the weight nearest
 /// `target`. Some families mark their bold face with the regular weight
@@ -668,8 +686,7 @@ fn own_weight_face(
     let Some(face) = db.face(found) else {
         return found;
     };
-    let named = |f: &fontdb::FaceInfo| postscript_weight(&f.post_script_name).unwrap_or(f.weight.0);
-    let off = |f: &fontdb::FaceInfo| named(f).abs_diff(target);
+    let off = |f: &fontdb::FaceInfo| named_weight(f).abs_diff(target);
     let mut best = (off(face), found);
     for f in db.faces() {
         let alike = f.id != found
@@ -1761,7 +1778,7 @@ fn script_of(c: char) -> Option<u8> {
 /// A letter of a right-to-left script (Hebrew, Arabic and their forms,
 /// Syriac, Thaana, N'Ko, and the historic and newer ones in the planes
 /// above: Adlam, Hanifi Rohingya and others).
-fn right_to_left(c: char) -> bool {
+pub fn right_to_left(c: char) -> bool {
     matches!(
         c as u32,
         0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
@@ -1886,6 +1903,61 @@ fn display_order(glyphs: &[Glyph]) -> Option<Vec<usize>> {
 /// when the text holds no right-to-left letter.
 pub fn seen_order(text: &str) -> Option<String> {
     seen_units(text, false)
+}
+
+/// A displayed character and the location and direction of its source
+/// character. The index counts characters in the original string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenChar {
+    pub ch: char,
+    pub index: usize,
+    pub rtl: bool,
+}
+
+/// Like [`seen_order`], keeping each character's original index so an editor
+/// can use the display order for its caret and the original order for edits.
+pub fn seen_chars(text: &str) -> Option<Vec<SeenChar>> {
+    if !text.chars().any(right_to_left) {
+        return None;
+    }
+    use unicode_bidi::{BidiInfo, Level};
+    let info = BidiInfo::new(text, None);
+    let chars: Vec<_> = text.char_indices().collect();
+    let mut levels: Vec<_> = chars
+        .iter()
+        .map(|(byte, _)| info.levels.get(*byte).copied().unwrap_or_else(Level::ltr))
+        .collect();
+    let base = if begins_right_to_left(text) {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    // Trailing spaces belong to the line's base direction, as in seen_order.
+    for ((_, ch), level) in chars.iter().zip(levels.iter_mut()).rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        *level = base;
+    }
+    Some(
+        BidiInfo::reorder_visual(&levels)
+            .into_iter()
+            .filter_map(|index| {
+                let ch = chars.get(index)?.1;
+                let rtl = levels.get(index)?.is_rtl();
+                Some(SeenChar {
+                    ch: if rtl { mirror_bracket(ch) } else { ch },
+                    index,
+                    rtl,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Whether the first strong letter sets a right-to-left base direction.
+pub fn begins_right_to_left(text: &str) -> bool {
+    text.chars().find_map(strong_direction) == Some(true)
 }
 
 /// One line of `text` as it is seen, for a toolkit that shapes each run
@@ -3233,7 +3305,7 @@ impl FontSystem {
         if self.has_exact_family(family) || self.request_offered(family) {
             return;
         }
-        let base = split_weight(family).map(|(b, _)| b);
+        let base = weight_base(family);
         for name in base.into_iter().chain(substitutes(base.unwrap_or(family))) {
             if self.has_exact_family(name) || self.request_offered(name) {
                 return;
@@ -3436,29 +3508,25 @@ impl FontSystem {
         let source = fontdb::Source::Binary(font.data.clone());
         let mut probe = fontdb::Database::new();
         probe.load_font_source(source.clone());
-        // A face is new when no loaded face has its family, weight and
-        // style: a drawing brings the bold face of a family it also brings
-        // (or that is installed) in regular, and both serve its text.
-        let faces: Vec<(Vec<String>, fontdb::Weight, fontdb::Style)> = probe
-            .faces()
-            .map(|f| {
-                let names = f.families.iter().map(|(n, _)| n.clone()).collect();
-                (names, f.weight, f.style)
-            })
-            .collect();
         // Checked and loaded under one lock, so two documents bringing the
-        // same font load it once.
+        // same font load it once. Check the named weight too, since an
+        // embedded bold face can declare the same weight as regular (#6225).
         let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<String> = faces
-            .iter()
-            .filter(|(names, weight, style)| {
-                !db.faces().any(|g| {
-                    g.weight == *weight
-                        && g.style == *style
-                        && g.families.iter().any(|(m, _)| names.contains(m))
+        let mut new: Vec<String> = probe
+            .faces()
+            .filter(|face| {
+                let named = named_weight(face);
+                !db.faces().any(|loaded| {
+                    loaded.weight == face.weight
+                        && loaded.style == face.style
+                        && loaded
+                            .families
+                            .iter()
+                            .any(|(name, _)| face.families.iter().any(|(other, _)| name == other))
+                        && named_weight(loaded) == named
                 })
             })
-            .flat_map(|(names, _, _)| names.iter().cloned())
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
             .collect();
         new.sort();
         new.dedup();
@@ -4170,7 +4238,7 @@ impl FontSystem {
         families.iter().any(|f| f == family)
             // A face named by its family and weight ("Titillium Web
             // SemiBold") is drawn by the family.
-            || split_weight(family).is_some_and(|(base, _)| families.iter().any(|f| f == base))
+            || weight_base(family).is_some_and(|base| families.iter().any(|f| f == base))
     }
 
     /// Pick a face for a span: the family itself, else a stand-in (see
@@ -4264,6 +4332,18 @@ impl FontSystem {
     /// in (see [`target_weight`]), for the family without it or a
     /// stand-in.
     fn face_and_weight(&self, family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, u16)> {
+        self.face_and_weight_from(family, bold, italic, true)
+    }
+
+    /// [`Self::face_and_weight`], the stand-in chosen for the session
+    /// (#936) taken first or (`chosen` false) left out.
+    fn face_and_weight_from(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        chosen: bool,
+    ) -> Option<(fontdb::ID, u16)> {
         self.ask_for(family);
         let db = self.db();
         if let Some(found) = self.own_face(&db, family, bold, italic) {
@@ -4276,9 +4356,9 @@ impl FontSystem {
         };
         let target = target_weight(family, bold);
         let weight = fontdb::Weight(target);
-        let base = split_weight(family).map(|(b, _)| b);
+        let base = weight_base(family);
         // The stand-in the user chose comes first (#936).
-        let chosen = self.chosen_substitute(family);
+        let chosen = chosen.then(|| self.chosen_substitute(family)).flatten();
         let mut fams: Vec<fontdb::Family> = chosen
             .as_deref()
             .map(fontdb::Family::Name)
@@ -4386,7 +4466,7 @@ impl FontSystem {
         // A family named with its weight ("Titillium Web SemiBold") whose
         // faces are not listed under that name: the face of the family
         // nearest that weight (bold text at least bold).
-        let (base, _) = split_weight(family)?;
+        let base = weight_base(family)?;
         let q = fontdb::Query {
             families: &[fontdb::Family::Name(base)],
             weight,
@@ -4442,6 +4522,18 @@ impl FontSystem {
             return None;
         }
         let id = self.face_for(family, false, false)?;
+        let db = self.db();
+        let face = db.face(id)?;
+        face.families.first().map(|(name, _)| name.clone())
+    }
+
+    /// The family [`Self::substitute`] gives without the stand-in chosen
+    /// for the session: what draws `family` when none is chosen (#6441).
+    pub fn automatic_substitute(&self, family: &str) -> Option<String> {
+        if self.has_family(family) {
+            return None;
+        }
+        let (id, _) = self.face_and_weight_from(family, false, false, false)?;
         let db = self.db();
         let face = db.face(id)?;
         face.families.first().map(|(name, _)| name.clone())
@@ -4744,9 +4836,8 @@ impl FontSystem {
             return Metrics::default();
         };
         let scale = span.size_pt * PT_MM / face.units_per_em() as f64;
-        let asc = face.ascender() as f64 * scale;
-        let desc = -(face.descender() as f64) * scale;
-        let gap = face.line_gap() as f64 * scale;
+        let (asc, desc, gap) = face_line_metrics(&face);
+        let (asc, desc, gap) = (asc * scale, desc * scale, gap * scale);
         let win = face
             .tables()
             .os2
@@ -8605,6 +8696,38 @@ fn decoration_rects(
     } else {
         vec![Rect::new(a, anchor - thick / 2.0, b, anchor + thick / 2.0)]
     }
+}
+
+/// A face's line ascent, descent (below the baseline, positive) and
+/// line gap in font units. Most faces say these in their line metrics;
+/// some faces for Indian scripts give a descender above the baseline
+/// (a positive number) or no room at all there, which put the caret and
+/// a frame's lines above the letters (#6615). Such a face goes by its
+/// typographic metrics instead, or else by its Windows metrics.
+pub(crate) fn face_line_metrics(face: &ttf_parser::Face) -> (f64, f64, f64) {
+    let em = f64::from(face.units_per_em());
+    let sane = |asc: f64, desc: f64| asc > 0.0 && desc >= 0.0 && asc + desc >= 0.5 * em;
+    let (asc, desc) = (f64::from(face.ascender()), -f64::from(face.descender()));
+    if sane(asc, desc) {
+        return (asc, desc, f64::from(face.line_gap()));
+    }
+    if let Some(os2) = face.tables().os2 {
+        let (ta, td) = (
+            f64::from(os2.typographic_ascender()),
+            -f64::from(os2.typographic_descender()),
+        );
+        if sane(ta, td) {
+            return (ta, td, f64::from(os2.typographic_line_gap()).max(0.0));
+        }
+        let (wa, wd) = (
+            f64::from(os2.windows_ascender()),
+            f64::from(os2.windows_descender()).abs(),
+        );
+        if sane(wa, wd) {
+            return (wa, wd, 0.0);
+        }
+    }
+    (asc, desc.abs(), f64::from(face.line_gap()))
 }
 
 #[cfg(test)]
@@ -12599,6 +12722,40 @@ mod tests {
         marks_layout(f, spans).rest
     }
 
+    /// #6615: a face whose line metrics put its descender above the
+    /// baseline (some faces for Indian scripts do) goes by its other
+    /// metrics, so the caret and a frame's lines take the letters' room
+    /// as for a well made face.
+    #[test]
+    fn a_descender_given_above_the_baseline_still_gives_room_below_it() {
+        let good = system_with(&[SELAWIK]).metrics(&TextSpan::new("II", "Selawik", 70.0));
+        let face = ttf_parser::Face::parse(SELAWIK, 0).expect("font");
+        let mut hhea = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"hhea"))
+            .expect("hhea")
+            .to_vec();
+        let flipped = -face.descender();
+        hhea[6..8].copy_from_slice(&flipped.to_be_bytes());
+        let mut os2 = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+            .expect("OS/2")
+            .to_vec();
+        // typographic descender flipped too: the Windows metrics are left.
+        let typo = i16::from_be_bytes([os2[70], os2[71]]);
+        os2[70..72].copy_from_slice(&(-typo).to_be_bytes());
+        let bad = with_table(&with_table(SELAWIK, b"hhea", &hhea), b"OS/2", &os2);
+        let m = system_with(&[&bad]).metrics(&TextSpan::new("II", "Selawik", 70.0));
+        let size = 70.0 * PT_MM;
+        assert!(m.descent > 0.1 * size, "{m:?} {good:?}");
+        assert!(m.ascent > 0.7 * size, "{m:?}");
+        assert!(
+            m.line_height >= good.ascent + good.descent - 1e-6 || m.line_height > size,
+            "{m:?} {good:?}"
+        );
+    }
+
     /// #4674: an underline moved down by a share of the size and made
     /// thicker by hand; the strike line is not touched.
     #[test]
@@ -13377,6 +13534,59 @@ mod tests {
             f.face_for("Selawik", false, false)
         );
         assert!(!f.has_family("Missing SemiBold"));
+    }
+
+    #[test]
+    fn embedded_regular_face_loads_after_bold_with_the_same_declared_weight() {
+        let font = |legacy, postscript| {
+            named_face(
+                SELAWIK,
+                &[
+                    (1, legacy),
+                    (2, "Regular"),
+                    (6, postscript),
+                    (16, "Example Sans"),
+                ],
+                400,
+            )
+        };
+        let bold = font("Example Sans Bold", "ExampleSans-Bold");
+        let regular = font("Example Sans", "ExampleSans-Regular");
+        let embedded = [
+            DocumentFont::new("Example Sans Bold", bold.clone()),
+            DocumentFont::new("Example Sans", regular.clone()),
+        ];
+        for installed in [&[][..], &[bold.as_slice()][..], &[regular.as_slice()][..]] {
+            let fonts = system_with(installed);
+            fonts.add_document_fonts(&embedded);
+            assert!(
+                fonts.face_file("Example Sans", false, false).as_deref() == Some(&regular),
+                "regular text must use the regular face"
+            );
+            assert!(
+                fonts.face_file("Example Sans", true, false).as_deref() == Some(&bold),
+                "bold text must use the bold face"
+            );
+            assert!(fonts.add_document_fonts(&embedded).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_family_named_with_regular_is_the_family() {
+        // A `.cdr` file names the regular face "Genora Sans Regular"; the
+        // installed family is "Genora Sans", so it is not missing.
+        let f = system_with(&[SELAWIK]);
+        assert!(f.has_family("Selawik Regular"));
+        assert_eq!(f.substitute("Selawik Regular"), None);
+        assert_eq!(
+            f.face_for("Selawik Regular", false, false),
+            f.face_for("Selawik", false, false)
+        );
+        assert!(f.face_for("Selawik Regular", true, false).is_some());
+        assert!(!f.has_family("Missing Regular"));
+        assert!(!f.has_family("Regular"));
+        // The bars still name a regular face by its family alone.
+        assert_eq!(split_weight("Selawik Regular"), None);
     }
 
     #[test]
@@ -14441,6 +14651,8 @@ mod tests {
         assert!(f.generation() > before, "views redraw");
         assert_eq!(f.chosen_substitute("Gone Grotesk").as_deref(), Some(other));
         assert_eq!(f.substitute("Gone Grotesk").as_deref(), Some(other));
+        // The automatic one is still known (#6441).
+        assert_eq!(f.automatic_substitute("Gone Grotesk").as_deref(), Some(auto.as_str()));
         // Bold text of the family too, and other families are not touched.
         assert!(f.face_for("Gone Grotesk", true, false).is_some());
         assert_eq!(f.substitute("Other Gone").as_deref(), Some(auto.as_str()));

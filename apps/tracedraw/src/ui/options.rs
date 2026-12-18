@@ -1431,6 +1431,13 @@ fn general_page(app: &mut App, ui: &mut Ui) {
             .rich_tip_always(crate::ui::tips::keyed("options.recent_documents"));
         });
         if adv {
+            ui.checkbox(&mut app.settings.recent_as_tiles, tr("options.recent_as_tiles"))
+                .rich_tip(crate::ui::tips::pair(
+                    "options.recent_as_tiles",
+                    "options.recent_as_tiles_tip",
+                ));
+        }
+        if adv {
             ui.checkbox(
                 &mut app.settings.drag_number_boxes,
                 tr("options.drag_number_boxes"),
@@ -1720,6 +1727,14 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.one_transparency_tool",
                 "options.one_transparency_tool_tip",
             ));
+            ui.checkbox(
+                &mut app.settings.transparency_slider,
+                tr("options.transparency_slider"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.transparency_slider",
+                "options.transparency_slider_tip",
+            ));
             ui.checkbox(&mut app.settings.live_draw_size, tr("options.live_draw_size"))
                 .rich_tip(crate::ui::tips::pair(
                     "options.live_draw_size",
@@ -1809,6 +1824,12 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                     "options.wire_layer_colors",
                     "options.wire_layer_colors_tip",
                 ));
+            // Wireframe without the steps of blends and contours (#6180).
+            ui.checkbox(&mut app.settings.simple_wireframe, tr("options.simple_wireframe"))
+                .rich_tip(crate::ui::tips::pair(
+                    "options.simple_wireframe",
+                    "options.simple_wireframe_tip",
+                ));
             ui.checkbox(
                 &mut app.settings.clip_frame_outline,
                 tr("options.clip_frame_outline"),
@@ -1895,6 +1916,17 @@ fn display_page(app: &mut App, ui: &mut Ui) {
             "options.preview_fit_page",
             "options.preview_fit_page_tip",
         ));
+        // The middle button drags the drawing about in F9 (#6273).
+        if adv {
+            ui.checkbox(
+                &mut app.settings.preview_middle_pan,
+                tr("options.preview_middle_pan"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.preview_middle_pan",
+                "options.preview_middle_pan_tip",
+            ));
+        }
         // The colour round the page, softer than white if wished (#3930).
         ui.horizontal(|ui| {
             ui.label(tr("options.preview_background")).rich_tip(crate::ui::tips::pair(
@@ -2116,6 +2148,34 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
                 ));
             ui.end_row();
         }
+        // A rectangle's or ellipse's contour, broken apart, stays
+        // rectangles or ellipses (#6331).
+        if adv {
+            ui.label("");
+            ui.checkbox(
+                &mut app.settings.contour_keep_shapes,
+                tr("options.contour_keep_shapes"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.contour_keep_shapes",
+                "options.contour_keep_shapes_tip",
+            ));
+            ui.end_row();
+        }
+        // Bitmap effect dialogs open with the settings given last time
+        // with OK (#6104).
+        if adv {
+            ui.label("");
+            ui.checkbox(
+                &mut app.settings.fx_remember_last,
+                tr("options.fx_remember_last"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.fx_remember_last",
+                "options.fx_remember_last_tip",
+            ));
+            ui.end_row();
+        }
         // Area Fill with Live: each area an object of its own, the lines
         // left ungrouped (#5064).
         if adv {
@@ -2327,6 +2387,26 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
             "options.table_style_many",
             "options.table_style_many_tip",
         ));
+        // The arrows move among the Objects panel's rows (#6239).
+        if adv {
+            ui.checkbox(
+                &mut app.settings.objects_arrow_keys,
+                tr("options.objects_arrow_keys"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.objects_arrow_keys",
+                "options.objects_arrow_keys_tip",
+            ));
+            // Row and column arrows on any table (#6359).
+            ui.checkbox(
+                &mut app.settings.table_arrows_any,
+                tr("options.table_arrows_any"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.table_arrows_any",
+                "options.table_arrows_any_tip",
+            ));
+        }
         ui.checkbox(
             &mut app.settings.combine_text_loose,
             tr("options.combine_text_loose"),
@@ -2424,6 +2504,22 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
             "options.drag_selected_text",
             "options.drag_selected_text_tip",
         ));
+        ui.checkbox(
+            &mut app.settings.alt_arrows_scroll_typing,
+            tr("options.alt_arrows_scroll_typing"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.alt_arrows_scroll_typing",
+            "options.alt_arrows_scroll_typing_tip",
+        ));
+        ui.checkbox(&mut app.settings.guide_rotate_shift_free, tr("options.guide_rotate_shift_free"))
+            .rich_tip(crate::ui::tips::pair("options.guide_rotate_shift_free", "options.guide_rotate_shift_free_tip"));
+        ui.checkbox(&mut app.settings.layer_menu_delete_empty, tr("options.layer_menu_delete_empty"))
+            .rich_tip(crate::ui::tips::pair("options.layer_menu_delete_empty", "options.layer_menu_delete_empty_tip"));
+        ui.checkbox(&mut app.settings.bitmap_size_in_mb, tr("options.bitmap_size_in_mb"))
+            .rich_tip(crate::ui::tips::pair("options.bitmap_size_in_mb", "options.bitmap_size_in_mb_tip"));
+        ui.checkbox(&mut app.settings.rgb_viewer_through_profile, tr("options.rgb_viewer_through_profile"))
+            .rich_tip(crate::ui::tips::pair("options.rgb_viewer_through_profile", "options.rgb_viewer_through_profile_tip"));
         ui.checkbox(
             &mut app.settings.select_all_same_kind_first,
             tr("options.select_all_same_kind_first"),
@@ -2805,6 +2901,30 @@ fn snapping_page(app: &mut App, ui: &mut Ui) {
             "options.snap_to_guidelines",
             "options.snap_to_guidelines_tip",
         ));
+    // Guidelines pull from farther than objects (on at first).
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.checkbox(
+            &mut app.settings.snap.guides_farther,
+            tr("options.guides_farther"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.guides_farther",
+            "options.guides_farther_tip",
+        ));
+        ui.add_enabled_ui(app.settings.snap.guides_farther, |ui| {
+            ui.add_sized(
+                [70.0, 22.0],
+                crate::ui::field::NumField::new(&mut app.settings.snap.guides_threshold_px)
+                    .range(1.0..=100.0),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.guides_farther",
+                "options.guides_farther_tip",
+            ));
+            ui.label(tr("options.pixels"));
+        });
+    });
     ui.checkbox(&mut app.snap.grid, tr("options.snap_to_grid"))
         .rich_tip(crate::ui::tips::pair(
             "options.snap_to_grid",
@@ -3479,6 +3599,18 @@ fn paragraph_text_tab(app: &mut App, ui: &mut Ui) {
         "menu.text.show_text_frames",
         "menu.text.show_text_frames_tip",
     ));
+    // A frame inside a shape shows the shape's outline as its edge
+    // (#6381).
+    if adv {
+        ui.checkbox(
+            &mut app.settings.frame_follows_shape,
+            tr("options.frame_follows_shape"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.frame_follows_shape",
+            "options.frame_follows_shape_tip",
+        ));
+    }
     ui.checkbox(&mut app.text_hyphenation, tr("menu.text.use_hyphenation"))
         .rich_tip(crate::ui::tips::pair(
             "menu.text.use_hyphenation",
@@ -5683,10 +5815,11 @@ fn command_keys(app: &mut App, ui: &mut Ui, c: &CommandItem) {
             // Each key on its row, deleted on its own (#822).
             for k in &keys {
                 ui.horizontal(|ui| {
+                    let label = crate::shortcuts::display(k.clone());
                     if custom {
-                        ui.label(k);
+                        ui.label(label);
                     } else {
-                        ui.label(format!("{k}  ({})", tr("options.built_in")));
+                        ui.label(format!("{label}  ({})", tr("options.built_in")));
                     }
                     if ui
                         .small_button(tr("options.delete"))
@@ -5760,10 +5893,11 @@ fn command_keys(app: &mut App, ui: &mut Ui, c: &CommandItem) {
     }
     // Keys another command has wait for an answer (#4974).
     if let Some((id, keys, others)) = app.shortcut_editor.pending.clone() {
+        let label = crate::shortcuts::display(keys.clone());
         ui.label(
             egui::RichText::new(trf(
                 "options.shortcut_in_use",
-                &[("keys", &keys), ("others", &others)],
+                &[("keys", &label), ("others", &others)],
             ))
             .color(Tokens::ACCENT),
         );
@@ -7209,6 +7343,19 @@ fn curves_page(app: &mut App, ui: &mut Ui) {
             "options.pen_auto_add_delete_tip",
         ));
         ui.end_row();
+        // Sizes and lengths typed while drawing (#6290).
+        if adv {
+            ui.label("");
+            ui.checkbox(
+                &mut app.settings.type_measures,
+                tr("options.type_measures"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.type_measures",
+                "options.type_measures_tip",
+            ));
+            ui.end_row();
+        }
         // The 3-Point Curve's joins and handles (#5342 #5381).
         if adv {
             row_label(ui, &tr("options.three_point_curve"));
@@ -7223,6 +7370,14 @@ fn curves_page(app: &mut App, ui: &mut Ui) {
                 .rich_tip(crate::ui::tips::pair(
                     "options.three_point_round",
                     "options.three_point_round_tip",
+                ));
+            ui.end_row();
+            // The chord by two clicks (#6287).
+            ui.label("");
+            ui.checkbox(&mut c.three_point_clicks, tr("options.three_point_clicks"))
+                .rich_tip(crate::ui::tips::pair(
+                    "options.three_point_clicks",
+                    "options.three_point_clicks_tip",
                 ));
             ui.end_row();
         }
@@ -8737,11 +8892,11 @@ mod tests {
         crate::ui::menus::invoke::set_bindings(&[]);
         assert_eq!(
             crate::ui::menus::invoke::shown_shortcut("menu.object.convert_to_curves", "Ctrl+Q"),
-            "Alt+Shift+C"
+            "Shift+Option+C"
         );
         assert_eq!(
             crate::ui::menus::invoke::shown_shortcut("menu.file.exit", "Alt+F4"),
-            "Ctrl+Q"
+            "Cmd+Q"
         );
         // An alternative is no key of the other systems' either.
         for (k, alt) in MAC_KEYS {

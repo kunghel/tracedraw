@@ -168,12 +168,15 @@ mod insert_object;
 mod embed_file;
 mod import_place;
 mod imposition;
+mod typed_measure;
 #[cfg(test)]
 mod input_method_tests;
 #[cfg(test)]
 mod small_requests_tests;
 #[cfg(test)]
 mod requests_1211_tests;
+#[cfg(test)]
+mod requests_1214_tests;
 #[cfg(test)]
 mod stress_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,8 +421,12 @@ mod wayland_copy;
 mod web;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_page;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_arch = "wasm32"))))]
+mod portal_save;
 #[cfg(windows)]
 mod win_clipboard;
+#[cfg(windows)]
+mod win_file_open;
 mod window_buttons;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod x11_clipboard;

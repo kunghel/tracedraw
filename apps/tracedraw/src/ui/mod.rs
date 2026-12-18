@@ -124,6 +124,7 @@ pub mod publish_pdf;
 pub mod recolor;
 pub mod replace_color;
 pub mod rulers;
+mod name_field;
 pub mod save_as;
 pub mod screen_margins;
 pub mod select_same_docker;
@@ -542,6 +543,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             Some((app.status.clone(), crate::ui::dialogs::OptionsPage::General));
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
+    crate::ui::color_docker::set_rgb_through_profile(app.settings.rgb_viewer_through_profile);
     crate::ui::dockers::set_arrows_drawn(app.settings.arrowheads_drawn);
     crate::ui::field::set_drag_on_box(app.settings.drag_number_boxes);
     crate::ui::field::set_tall_fields(app.settings.tall_number_boxes);
@@ -1561,14 +1563,28 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // A guideline or the ruler origin dragged out of the rulers
     // follows the pointer until release.
-    if app.shows_other_pages() && two_fingers.is_none() && !app.page_batch.picking {
+    if app.shows_other_pages()
+        && two_fingers.is_none()
+        && !app.page_batch.picking
+        && app.active_plugin_canvas_tool().is_none()
+    {
         let press = ui.input(|i| {
             i.pointer
                 .primary_pressed()
                 .then(|| i.pointer.interact_pos())
                 .flatten()
         });
-        if let Some(s) = press.filter(|s| canvas_rect.contains(*s)) {
+        // Only a press on the drawing itself: one on a menu, a dialog or
+        // a bar lying over another page left that page current, so the
+        // menu's Rename or Delete Page went to it (#6534, #6535).
+        let on_canvas = |s: &egui::Pos2| {
+            canvas_rect.contains(*s)
+                && ui
+                    .ctx()
+                    .layer_id_at(*s)
+                    .is_none_or(|l| l == response.layer_id)
+        };
+        if let Some(s) = press.filter(on_canvas) {
             // Shift+click on the facing page's object adds it to the
             // selection (#3488).
             let adopted = mods.shift
@@ -1597,6 +1613,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     app.perspective_tick();
 
     canvas::draw_canvas(app, &painter, canvas_rect);
+    crate::plugins::draw_canvas_tool(app, &painter, &response);
     canvas::draw_guides(app, &painter, canvas_rect);
     rulers::draw_origin_drag(app, &painter, canvas_rect);
     canvas::draw_effect_nodes(app, &painter);

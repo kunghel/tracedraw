@@ -294,6 +294,20 @@ fn decode_gdi_bytes(bytes: &[u8], charset: u8) -> String {
     enc.decode_without_bom_handling(bytes).0.into_owned()
 }
 
+/// An 8-bit GDI string as one piece per byte, so each lines up with its
+/// advance; a double-byte charset stays whole (its advances count bytes,
+/// not characters).
+fn gdi_byte_chars(bytes: &[u8], charset: u8) -> Vec<String> {
+    if matches!(charset, 128 | 129 | 130 | 134 | 136) {
+        return vec![decode_gdi_bytes(bytes, charset)];
+    }
+    let whole = decode_gdi_bytes(bytes, charset);
+    if whole.chars().count() != bytes.len() {
+        return vec![whole];
+    }
+    whole.chars().map(String::from).collect()
+}
+
 #[derive(Clone, Debug)]
 enum Obj {
     Pen(Pen),
@@ -874,6 +888,66 @@ impl<'a> Player<'a> {
         self.emit(s);
     }
 
+    /// Where a text record starts. With TA_UPDATECP (text align bit 1)
+    /// the record's own x, y are ignored: the text starts at the current
+    /// position, which then moves on by the run's advances. An equation
+    /// editor writes every piece this way after a MOVETO, with x, y left
+    /// at 0: read from x, y, all the pieces fell on one spot.
+    fn text_start(&mut self, x: f64, y: f64, dx: &[f64]) -> (f64, f64) {
+        if self.dc.text_align & 1 == 0 {
+            return (x, y);
+        }
+        let (cx, cy) = self.dc.cur;
+        let run: f64 = dx.iter().sum();
+        let turn = (self.dc.font.escapement / 10.0).to_radians();
+        self.dc.cur = (cx + run * turn.cos(), cy - run * turn.sin());
+        (cx, cy)
+    }
+
+    /// A run of text with its own advance for each character (the `dx`
+    /// array of EXTTEXTOUT, logical units). A program that sets a line
+    /// itself, as an equation editor does, writes all the characters of
+    /// one font in one run and spaces them with these advances, leaving
+    /// gaps where the other fonts' characters go: placed with the font's
+    /// own advances they ran together over the gaps and over one another.
+    /// An advance far from any character's width (more than 1.2 em or
+    /// under 0.1 em) starts a new piece at its own place; ordinary text
+    /// stays one object.
+    fn spaced_text(&mut self, x: f64, y: f64, chars: Vec<String>, dx: &[f64]) {
+        let f = &self.dc.font;
+        let em = if f.height < 0.0 {
+            -f.height
+        } else {
+            f.height * 0.85
+        };
+        // Pieces are laid along the baseline from the left end: only for
+        // left-aligned, unturned text that doesn't move the current
+        // position.
+        if chars.len() < 2
+            || dx.len() + 1 < chars.len()
+            || em <= 0.0
+            || self.dc.text_align & 6 != 0
+            || f.escapement != 0.0
+        {
+            self.text(x, y, chars.concat());
+            return;
+        }
+        let last = chars.len() - 1;
+        let (mut at, mut start) = (0.0, 0.0);
+        let mut piece = String::new();
+        for (i, c) in chars.iter().enumerate() {
+            piece.push_str(c);
+            let d = dx.get(i).copied().unwrap_or(0.0);
+            at += d;
+            let whole = i < last && !chars[i + 1].is_empty();
+            if whole && (d > 1.2 * em || d < 0.1 * em) {
+                self.text(x + start, y, std::mem::take(&mut piece));
+                start = at;
+            }
+        }
+        self.text(x + start, y, piece);
+    }
+
     /// Emit a run of raw glyph indices (`ETO_GLYPH_INDEX`): resolves back
     /// to editable Unicode text when the font's `cmap` covers every glyph,
     /// else emits exact vector outlines so shaped non-Latin runs never
@@ -1323,6 +1397,29 @@ fn utf16_at(r: &[u8], off: usize, chars: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// A UTF-16 string as one piece per code unit, in step with its advances
+/// (the second half of a surrogate pair is an empty piece).
+fn utf16_units_at(r: &[u8], off: usize, chars: usize) -> Vec<String> {
+    let units: Vec<u16> = (0..chars.min(r.len().saturating_sub(off) / 2))
+        .filter(|i| off + i * 2 + 2 <= r.len())
+        .map(|i| u16_at(r, off + i * 2))
+        .take_while(|u| *u != 0)
+        .collect();
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if (0xD800..0xDC00).contains(&units[i]) && i + 1 < units.len() {
+            out.push(String::from_utf16_lossy(&units[i..i + 2]));
+            out.push(String::new());
+            i += 2;
+        } else {
+            out.push(String::from_utf16_lossy(&units[i..i + 1]));
+            i += 1;
+        }
+    }
+    out
+}
+
 impl Player<'_> {
     fn emf_record(&mut self, ty: u32, r: &[u8]) {
         let count = |o: usize| -> usize { (u32_at(r, o) as usize).min(MAX_POINTS) };
@@ -1709,17 +1806,30 @@ impl Player<'_> {
                     } else {
                         Vec::new()
                     };
+                    let (x, y) = self.text_start(x, y, &adv);
                     self.glyph_run(x, y, &gids, &adv);
                 } else {
-                    let text = if ty == 84 {
-                        utf16_at(r, off_s, n)
+                    let chars = if ty == 84 {
+                        utf16_units_at(r, off_s, n)
                     } else {
                         let charset = self.dc.font.charset;
                         r.get(off_s..off_s.saturating_add(n))
-                            .map(|s| decode_gdi_bytes(s, charset))
+                            .map(|s| gdi_byte_chars(s, charset))
                             .unwrap_or_default()
                     };
-                    self.text(x, y, text);
+                    let dx_step = if opts & 0x2000 != 0 { 8usize } else { 4usize };
+                    let dx: Vec<f64> = if off_dx > 0 {
+                        (0..chars.len())
+                            .filter_map(|i| {
+                                let at = off_dx.checked_add(i.checked_mul(dx_step)?)?;
+                                (at + 4 <= r.len()).then(|| i32_at(r, at) as f64)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let (x, y) = self.text_start(x, y, &dx);
+                    self.spaced_text(x, y, chars, &dx);
                 }
             }
             // Records with no effect on the geometry.
@@ -2157,6 +2267,7 @@ impl Player<'_> {
                     .unwrap_or_default();
                 let o = p + 2 + n.div_ceil(2) * 2;
                 let (y, x) = (i16_at(r, o) as f64, i16_at(r, o + 2) as f64);
+                let (x, y) = self.text_start(x, y, &[]);
                 self.text(x, y, text);
             }
             0x0A32 => {
@@ -2182,14 +2293,23 @@ impl Player<'_> {
                             (at + 2 <= r.len()).then(|| i16_at(r, at) as f64)
                         })
                         .collect();
+                    let (x, y) = self.text_start(x, y, &adv);
                     self.glyph_run(x, y, &gids, &adv);
                 } else {
                     let charset = self.dc.font.charset;
-                    let text: String = r
+                    let chars = r
                         .get(o..o + n)
-                        .map(|s| decode_gdi_bytes(s, charset))
+                        .map(|s| gdi_byte_chars(s, charset))
                         .unwrap_or_default();
-                    self.text(x, y, text);
+                    // The advances follow the string, padded to a word.
+                    let dx_at = o + n.div_ceil(2) * 2;
+                    let dx: Vec<f64> = (0..chars.len())
+                        .map(|i| dx_at + i * 2)
+                        .take_while(|at| at + 2 <= r.len())
+                        .map(|at| i16_at(r, at) as f64)
+                        .collect();
+                    let (x, y) = self.text_start(x, y, &dx);
+                    self.spaced_text(x, y, chars, &dx);
                 }
             }
             0x0F43 | 0x0B41 | 0x0940 => {
@@ -2758,6 +2878,130 @@ mod tests {
         }
         f.extend_from_slice(&wmf_rec(0, &[]));
         f
+    }
+
+    /// An equation editor writes each font's characters of a line in one
+    /// run, spaced by its own advances so the other fonts' characters fit
+    /// in the gaps: "a" and "b" of a squared sum in one italic run, "+" in
+    /// another. Placed with the font's own advances "ab" ran together and
+    /// the "+" landed on them. A run of ordinary advances stays whole.
+    #[test]
+    fn a_run_spaced_by_its_own_advances_keeps_each_character_in_its_place() {
+        // LOGFONT: height -240 (a sixth of an inch), weight 400, face.
+        let mut font = wmf_rec(0x02FB, &[-240, 0, 0, 0, 400, 0, 0, 0, 0]);
+        font.extend_from_slice(b"Times New Roman\0");
+        let words = (font.len() / 2) as i32;
+        font[0..4].copy_from_slice(&words.to_le_bytes());
+        let run = |y: i16, x: i16, text: &[u8], dx: &[i16]| {
+            let mut t = wmf_rec(0x0A32, &[y, x, text.len() as i16, 0]);
+            t.extend_from_slice(text);
+            if text.len() % 2 == 1 {
+                t.push(0);
+            }
+            for d in dx {
+                le16(&mut t, *d);
+            }
+            let words = (t.len() / 2) as i32;
+            t[0..4].copy_from_slice(&words.to_le_bytes());
+            t
+        };
+        let f = wmf_file(&[
+            font,
+            wmf_rec(0x012D, &[0]),
+            wmf_rec(0x012E, &[24]),
+            run(500, 100, b"ab", &[600, 120]),
+            run(500, 300, b"+", &[150]),
+            run(300, 100, b"ok", &[120, 120]),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&f, &mut ids).expect("parse");
+        let mm = |v: f64| v * 25.4 / 1440.0;
+        let texts: Vec<(String, f64)> = imp
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    Some((spans[0].text.clone(), s.transform.translation().x))
+                }
+                _ => None,
+            })
+            .collect();
+        let at = |t: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("no {t:?} in {texts:?}"))
+        };
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!((at("a") - mm(100.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("b") - mm(700.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("+") - mm(300.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("ok") - mm(100.0)).abs() < 1e-6, "{texts:?}");
+    }
+
+    /// Text set to start at the current position (TA_UPDATECP): an
+    /// equation editor moves there before each piece and leaves the
+    /// record's own x, y at 0, and a piece with no move before it
+    /// follows the one before. Read from x, y, all of an equation's
+    /// letters fell on one spot (#5941).
+    #[test]
+    fn text_at_the_current_position_follows_the_moves() {
+        let mut font = wmf_rec(0x02FB, &[-240, 0, 0, 0, 400, 0, 0, 0, 0]);
+        font.extend_from_slice(b"Times New Roman\0");
+        let words = (font.len() / 2) as i32;
+        font[0..4].copy_from_slice(&words.to_le_bytes());
+        let run = |text: &[u8], dx: &[i16]| {
+            let mut t = wmf_rec(0x0A32, &[0, 0, text.len() as i16, 0]);
+            t.extend_from_slice(text);
+            if text.len() % 2 == 1 {
+                t.push(0);
+            }
+            for d in dx {
+                le16(&mut t, *d);
+            }
+            let words = (t.len() / 2) as i32;
+            t[0..4].copy_from_slice(&words.to_le_bytes());
+            t
+        };
+        let f = wmf_file(&[
+            font,
+            wmf_rec(0x012D, &[0]),
+            wmf_rec(0x012E, &[25]),
+            wmf_rec(0x0214, &[500, 100]),
+            run(b"ab", &[120, 120]),
+            run(b"c", &[120]),
+            wmf_rec(0x0214, &[300, 900]),
+            run(b"d", &[120]),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&f, &mut ids).expect("parse");
+        let mm = |v: f64| v * 25.4 / 1440.0;
+        let texts: Vec<(String, Point)> = imp
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    let t = s.transform.translation();
+                    Some((spans[0].text.clone(), Point::new(t.x, t.y)))
+                }
+                _ => None,
+            })
+            .collect();
+        let at = |t: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, p)| *p)
+                .unwrap_or_else(|| panic!("no {t:?} in {texts:?}"))
+        };
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!((at("ab").x - mm(100.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("c").x - mm(340.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("d").x - mm(900.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("ab").y - at("c").y).abs() < 1e-6, "{texts:?}");
+        let apart = (at("ab").y - at("d").y).abs();
+        assert!((apart - mm(200.0)).abs() < 1e-6, "{texts:?}");
     }
 
     /// Objects take the lowest free slot of the table, and a file of tens
@@ -4781,6 +5025,107 @@ impl WmfWriter<'_> {
         self.delete(f);
     }
 
+    /// Clip what follows to `clip` (page space, nonzero), as far as WMF
+    /// clipping goes: the clip's box, less what lies outside the clip in
+    /// bands across it (at most a few hundred, a band the height of the
+    /// clip's units when it is small); a band the same as the one above
+    /// it joins it (#6600).
+    fn clip_to(&mut self, clip: &BezPath) {
+        let b = clip.bounding_box();
+        if !(b.width() > 0.0 && b.height() > 0.0) {
+            return;
+        }
+        let (left, top) = self.pt(Point::new(b.x0, b.y1));
+        let (right, bottom) = self.pt(Point::new(b.x1, b.y0));
+        self.rec(0x0416, &[bottom, right, top, left]);
+        let mut edges: Vec<(Point, Point)> = Vec::new();
+        let mut start = Point::ZERO;
+        let mut last = Point::ZERO;
+        kurbo::flatten(clip, 0.02, |el| match el {
+            kurbo::PathEl::MoveTo(p) => {
+                if last != start {
+                    edges.push((last, start));
+                }
+                start = p;
+                last = p;
+            }
+            kurbo::PathEl::LineTo(p) => {
+                edges.push((last, p));
+                last = p;
+            }
+            kurbo::PathEl::ClosePath => {
+                if last != start {
+                    edges.push((last, start));
+                }
+                last = start;
+            }
+            _ => {}
+        });
+        if last != start {
+            edges.push((last, start));
+        }
+        let units = i32::from(bottom) - i32::from(top);
+        let band = (units / 400).max(1);
+        let mm_per_unit = 25.4 / f64::from(self.upi);
+        // A band's spans left out, from its top to its bottom.
+        type Band = (Vec<(i16, i16)>, i32, i32);
+        let mut held: Option<Band> = None;
+        let mut out: Vec<[i16; 4]> = Vec::new();
+        let flush = |held: Option<Band>, out: &mut Vec<[i16; 4]>| {
+            if let Some((spans, t, b)) = held {
+                for (l, r) in spans {
+                    out.push([b as i16, r, t as i16, l]);
+                }
+            }
+        };
+        let mut y = i32::from(top);
+        while y < i32::from(bottom) {
+            let y1 = (y + band).min(i32::from(bottom));
+            let mid = self.page_h - (f64::from(y + y1) / 2.0) * mm_per_unit;
+            // Where the band's middle crosses the clip, with the way each
+            // edge goes, left to right.
+            let mut cross: Vec<(f64, i32)> = edges
+                .iter()
+                .filter_map(|&(a, c)| {
+                    let (lo, hi, dir) = if a.y < c.y { (a, c, 1) } else { (c, a, -1) };
+                    (lo.y <= mid && mid < hi.y)
+                        .then(|| (lo.x + (mid - lo.y) / (hi.y - lo.y) * (hi.x - lo.x), dir))
+                })
+                .collect();
+            cross.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut spans: Vec<(i16, i16)> = Vec::new();
+            let mut from = b.x0;
+            let mut winding = 0;
+            for (x, dir) in cross {
+                let was = winding != 0;
+                winding += dir;
+                if !was && winding != 0 {
+                    if x > from {
+                        spans.push((self.tw(from), self.tw(x)));
+                    }
+                } else if was && winding == 0 {
+                    from = x;
+                }
+            }
+            if winding == 0 && b.x1 > from {
+                spans.push((self.tw(from), self.tw(b.x1)));
+            }
+            spans.retain(|(l, r)| r > l);
+            match &mut held {
+                Some((same, _, b)) if *same == spans => *b = y1,
+                _ => {
+                    flush(held.take(), &mut out);
+                    held = Some((spans, y, y1));
+                }
+            }
+            y = y1;
+        }
+        flush(held, &mut out);
+        for r in out {
+            self.rec(0x0415, &r);
+        }
+    }
+
     fn bitmap(&mut self, transform: Affine, rect: Rect, png: &[u8]) {
         let Ok(pm) = tiny_skia::Pixmap::decode_png(png) else {
             return;
@@ -4897,7 +5242,19 @@ impl WmfWriter<'_> {
                 self.text(shape, transform, spans, *origin, *align)
             }
             ShapeKind::Bitmap { rect, png, .. } => {
+                // A picture in a clip frame is cut to the frame: WMF has
+                // no clip paths, so the frame's box is the clip less the
+                // bands of it the frame leaves out (#6600: the whole
+                // picture went out).
+                let clip = self.clip.clone();
+                if let Some(c) = &clip {
+                    self.rec(0x001E, &[]);
+                    self.clip_to(c);
+                }
                 self.bitmap(transform, *rect, png);
+                if clip.is_some() {
+                    self.rec(0x0127, &[-1]);
+                }
                 if let Some(st) = &shape.stroke {
                     let path = transform * shape.local_path();
                     self.fill_and_stroke(&path, None, Some(st), scale, true);
@@ -5058,6 +5415,103 @@ mod wmf_export_tests {
         let pen = recs.iter().find(|(f, _)| *f == 0x02FA).map(|(_, p)| p[0]);
         // A solid pen (with the line's flat ends and mitred corners).
         assert_eq!(pen, Some(0x2200), "a solid pen");
+    }
+
+    /// A picture inside an elliptical clip frame goes out clipped to the
+    /// frame: the frame's box, less what lies outside the ellipse, with
+    /// the clip given back before the next picture (#6600: the whole
+    /// picture went out).
+    #[test]
+    fn a_picture_in_a_clip_frame_is_clipped_to_the_frame() {
+        let mut doc = Document::new("t", Size::new(120.0, 80.0));
+        let mut ids = doc.ids().clone();
+        let mut frame = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(40.0, 20.0, 80.0, 60.0),
+                arc: None,
+            },
+        );
+        frame.fill = Fill::None;
+        frame.stroke = None;
+        let png = crate::svg::encode_png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let picture = |id, rect| {
+            let mut b = Shape::new(
+                id,
+                ShapeKind::Bitmap {
+                    rect,
+                    width_px: 2,
+                    height_px: 1,
+                    png: png.clone().into(),
+                    fx: None,
+                },
+            );
+            b.fill = Fill::None;
+            b.stroke = None;
+            b
+        };
+        let inside = picture(ids.shape(), Rect::new(0.0, 0.0, 120.0, 80.0));
+        let clip = Shape::new(
+            ids.shape(),
+            ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![inside],
+            },
+        );
+        let after = picture(ids.shape(), Rect::new(90.0, 65.0, 110.0, 75.0));
+        doc.pages[0].layers[0].shapes.extend([clip, after]);
+        doc.set_ids(ids);
+        let wmf = page_to_wmf(&doc, 0);
+        let recs = wmf_records(&wmf);
+        let funcs: Vec<u16> = recs.iter().map(|(f, _)| *f).collect();
+        let save = funcs.iter().position(|&f| f == 0x001E).expect("SaveDC");
+        let dibs: Vec<usize> = (0..funcs.len()).filter(|&i| funcs[i] == 0x0F43).collect();
+        assert_eq!(dibs.len(), 2, "{funcs:x?}");
+        let restore = funcs.iter().position(|&f| f == 0x0127).expect("RestoreDC");
+        assert!(
+            save < dibs[0] && dibs[0] < restore && restore < dibs[1],
+            "{funcs:x?}"
+        );
+        assert_eq!(funcs.iter().filter(|&&f| f == 0x001E).count(), 1);
+        // The frame's box, in twips from the top left of the page.
+        let upi = f64::from(wmf_units_per_inch(120.0, 80.0));
+        let tw = |mm: f64| (mm / 25.4 * upi).round() as i16;
+        let boxed = recs
+            .iter()
+            .find(|(f, _)| *f == 0x0416)
+            .map(|(_, p)| p.clone())
+            .expect("IntersectClipRect");
+        assert_eq!(boxed, vec![tw(60.0), tw(80.0), tw(20.0), tw(40.0)]);
+        // Left out: the corners of the box; kept: the middle and the
+        // ends of the ellipse's axes.
+        let excluded: Vec<[i16; 4]> = recs[save..dibs[0]]
+            .iter()
+            .filter(|(f, _)| *f == 0x0415)
+            .map(|(_, p)| [p[0], p[1], p[2], p[3]])
+            .collect();
+        assert!(
+            !excluded.is_empty() && excluded.len() < 1000,
+            "{}",
+            excluded.len()
+        );
+        let out = |x: f64, y: f64| {
+            let (x, y) = (tw(x), tw(80.0 - y));
+            excluded
+                .iter()
+                .any(|&[b, r, t, l]| l <= x && x < r && t <= y && y < b)
+        };
+        for (x, y) in [(41.0, 21.0), (79.0, 21.0), (41.0, 59.0), (79.0, 59.0)] {
+            assert!(out(x, y), "corner {x} {y} kept");
+        }
+        for (x, y) in [
+            (60.0, 40.0),
+            (41.0, 40.0),
+            (79.0, 40.0),
+            (60.0, 21.0),
+            (60.0, 59.0),
+        ] {
+            assert!(!out(x, y), "{x} {y} left out");
+        }
     }
 
     /// The contents of a clip frame are cut to it: they went out whole,
