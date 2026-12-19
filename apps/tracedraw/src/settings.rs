@@ -911,6 +911,16 @@ pub struct Settings {
     /// scaled in proportion. Off at first: the page as it was.
     #[serde(default)]
     pub size_by_measure: bool,
+    /// Options > Edit (Advanced): Duplicate Page names the copy of a page
+    /// named by a number with the next number (#6542). Off at first:
+    /// copies keep the usual copy name.
+    #[serde(default)]
+    pub page_copy_next_number: bool,
+    /// Options > Clip Frames: Extract Contents gives back the plain shape
+    /// the frame was made from instead of an empty frame (#6564). Off at
+    /// first: the frame stays, empty, as before.
+    #[serde(default)]
+    pub extract_frees_frame: bool,
     /// Options > Display: pictures drawn larger than their pixels are
     /// smoothed on screen (#4989). Off shows each pixel as a hard-edged
     /// square, for tracing low-resolution artwork; exports keep smoothing.
@@ -1042,9 +1052,10 @@ pub struct Settings {
     /// tab stops of a paragraph with no stops of its own, mm (#1852).
     #[serde(default = "default_tab_spacing")]
     pub default_tab_mm: f64,
-    /// Options > Tools > Pick: unfilled objects can be picked inside (off
-    /// by default: a click picks an unfilled object on its outline).
-    #[serde(default)]
+    /// Options > Tools > Pick: unfilled objects are picked inside too (on
+    /// by default: a click inside a closed unfilled object selects it;
+    /// off, it is picked only on its outline).
+    #[serde(default = "default_true")]
     pub treat_all_filled: bool,
     /// Options > Tools > Pick: text is picked only on its letters, not
     /// anywhere in its box, so objects seen through the letters' holes
@@ -1323,12 +1334,22 @@ pub struct Settings {
     /// piece is closed along the cut and keeps its fill.
     #[serde(default)]
     pub knife_open_cut: bool,
+    /// Options > Edit: resizing an object resizes the measures of its
+    /// effects with it, as Scale with Object does for an outline (#6501).
+    /// Off at first: effects keep their measures.
+    #[serde(default)]
+    pub effects_scale_with_object: bool,
     /// Options > Edit: Copy on a layer in the Objects docker keeps the
     /// whole layer (name, settings and every object, hidden and locked
     /// ones too) and Paste brings it in as a new layer, in this drawing or
     /// another one (#5389). Off at first: Copy and Paste work on objects.
     #[serde(default)]
     pub copy_whole_layers: bool,
+    /// Options > Document > Background: exports leave the pages'
+    /// background out, as Print does with Print page background off
+    /// (#6582). Off at first: the background is exported.
+    #[serde(default)]
+    pub background_not_exported: bool,
     /// Options > Edit: the Envelope presets list offers more shapes (arc,
     /// lower arc, shells, wave, fish, rise, inflate; #5535). Off at first.
     #[serde(default)]
@@ -1343,6 +1364,11 @@ pub struct Settings {
     /// the last-selected one (#5512). Off at first.
     #[serde(default)]
     pub butt_shapes: bool,
+    /// Options > Edit: Mirror Horizontally and Mirror Vertically flip the
+    /// selection across the property bar's object origin, not its centre
+    /// (#6580). Off at first: they flip across the centre.
+    #[serde(default)]
+    pub mirror_from_origin: bool,
     /// Options > Text > Fonts: fonts installed or removed while the
     /// program is open show in the font lists when the window gets the
     /// focus back (#5550). Off at first.
@@ -1741,6 +1767,12 @@ pub struct Settings {
     /// its own, so the first start makes no network connection unasked.
     #[serde(default)]
     pub update_check_asked: bool,
+    /// Options > Global > General, Android copies installed from the
+    /// release page's APK (#6577, off unless ticked): once a day ask GitHub
+    /// whether a newer release is out and show the update card, whose
+    /// button opens the release page. Google Play's copies never ask.
+    #[serde(default)]
+    pub apk_update_notice: bool,
     /// When that check last ran, seconds since 1970.
     #[serde(default)]
     pub last_update_check: u64,
@@ -1852,6 +1884,14 @@ pub struct Settings {
     /// (#6064). Off at first: plain screen colours.
     #[serde(default)]
     pub rgb_viewer_through_profile: bool,
+    /// Options > Edit: the Macro Manager opens with the projects collapsed
+    /// that were left collapsed (#6471). Off at first: all open.
+    #[serde(default)]
+    pub macros_remember_collapsed: bool,
+    /// The collapsed projects, by the file of their copy, kept while
+    /// `macros_remember_collapsed` is on.
+    #[serde(default)]
+    pub macros_collapsed: std::collections::BTreeSet<String>,
     /// Options > Edit: Ctrl+A with objects selected first takes every
     /// object of the page of the same kinds; a second Ctrl+A takes all
     /// (#5441). Off at first.
@@ -2071,7 +2111,7 @@ fn default_desktop() -> [u8; 3] {
 }
 
 /// How many one-time upgrades `Settings::upgrade` knows.
-const UPGRADES: u32 = 15;
+const UPGRADES: u32 = 16;
 
 fn default_outline_units() -> String {
     "pt".into()
@@ -3783,6 +3823,8 @@ impl Default for Settings {
             progress_every_file: false,
             close_quit_keys: false,
             size_by_measure: false,
+            page_copy_next_number: false,
+            extract_frees_frame: false,
             smooth_bitmaps: true,
             fine_resampling: false,
             export_supersample: 1,
@@ -3814,7 +3856,7 @@ impl Default for Settings {
             backup: BackupPrefs::default(),
             text_increment_pt: default_text_increment(),
             default_tab_mm: default_tab_spacing(),
-            treat_all_filled: false,
+            treat_all_filled: true,
             text_on_letters: false,
             text_click_inside_shape: false,
             text_frames_grow: false,
@@ -3872,10 +3914,13 @@ impl Default for Settings {
             grid_along_constrained: false,
             copy_area_selection: false,
             knife_open_cut: false,
+            effects_scale_with_object: false,
             copy_whole_layers: false,
+            background_not_exported: false,
             more_envelope_presets: false,
             more_arrowheads: false,
             butt_shapes: false,
+            mirror_from_origin: false,
             watch_fonts: false,
             table_style_many: false,
             table_arrows_any: false,
@@ -4033,6 +4078,7 @@ impl Default for Settings {
             mcp_window: false,
             check_updates: true,
             update_check_asked: false,
+            apk_update_notice: false,
             last_update_check: 0,
             skipped_update: String::new(),
             pending_update: String::new(),
@@ -4058,6 +4104,8 @@ impl Default for Settings {
             layer_menu_delete_empty: false,
             bitmap_size_in_mb: false,
             rgb_viewer_through_profile: false,
+            macros_remember_collapsed: false,
+            macros_collapsed: Default::default(),
             select_all_same_kind_first: false,
             rows_columns_live: false,
             status_area: false,
@@ -4343,6 +4391,14 @@ impl Settings {
         // program before the box was there, so nothing they knew is gone.
         if self.upgrades < 15 {
             self.options_advanced = true;
+        }
+        // Upgrade 14 turned Treat all objects as filled off with the
+        // rest, so a closed unfilled object (a plain rectangle) could be
+        // selected only on its outline, not with a click inside it, as
+        // users of a vector drawing program expect. On again once;
+        // turned off afterwards it stays off.
+        if self.upgrades < 16 {
+            self.treat_all_filled = true;
         }
         self.upgrades = self.upgrades.max(UPGRADES);
         self.migrate_ai();
@@ -4939,16 +4995,15 @@ mod tests {
             serde_json::from_str(r#"{"treat_all_filled": false}"#).expect("old preferences");
         assert_eq!(old.upgrades, 0);
         let s = old.upgrade();
-        // Upgrade 1 turned it on, upgrade 14 turns it off again: a click
-        // picks an unfilled object on its outline, as usual.
-        assert!(!s.treat_all_filled);
+        // On: a click inside an unfilled object selects it.
+        assert!(s.treat_all_filled);
         assert_eq!(s.upgrades, UPGRADES);
-        // Switched on after the upgrade, it stays on.
+        // Switched off after the upgrade, it stays off.
         let mut s = s;
-        s.treat_all_filled = true;
+        s.treat_all_filled = false;
         let saved = serde_json::to_string(&s).expect("saved");
         let again: Settings = serde_json::from_str(&saved).expect("read back");
-        assert!(again.upgrade().treat_all_filled);
+        assert!(!again.upgrade().treat_all_filled);
         // New preferences start up to date.
         assert_eq!(Settings::default().upgrades, UPGRADES);
     }
@@ -4960,7 +5015,7 @@ mod tests {
         assert!(!fresh.nodes.corner_widgets);
         assert!(!fresh.nodes.corners_follow_edits);
         assert!(!fresh.nodes.show_direction);
-        assert!(!fresh.treat_all_filled);
+        assert!(fresh.treat_all_filled, "a click inside picks, as usual");
         assert!(!fresh.focus_double_click);
         assert!(!fresh.smooth_zoom);
         assert!(!fresh.formats.import_link_pictures);
@@ -4988,7 +5043,9 @@ mod tests {
         let s = read.upgrade();
         assert_eq!(s.upgrades, UPGRADES);
         assert!(!s.nodes.corner_widgets && !s.nodes.corners_follow_edits);
-        assert!(!s.nodes.show_direction && !s.treat_all_filled);
+        assert!(!s.nodes.show_direction);
+        // Off with upgrade 14, on again with upgrade 16.
+        assert!(s.treat_all_filled);
         assert!(!s.focus_double_click && !s.smooth_zoom);
         assert!(!s.formats.import_link_pictures);
         assert!(!s.panels.color_live && !s.undo_selects_changed);

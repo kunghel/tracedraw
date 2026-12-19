@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Holiday break:** from **December 21, 2026** until **early January 2027** (around January 4), new releases and replies to issues and pull requests may be slower than usual. Thanks for your patience, and happy holidays!
+
 <p align="center">
   <img src="assets/icon/tracedraw-256.png" alt="TraceDraw" width="120">
 </p>

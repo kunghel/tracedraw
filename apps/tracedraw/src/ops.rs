@@ -1545,6 +1545,12 @@ impl App {
             return;
         }
         let ids = self.selection.clone();
+        // Objects picked inside a group break apart there (#6675: Break
+        // Apart did nothing on them).
+        if !ids.is_empty() && ids.iter().all(|id| self.shared_group(&[*id]).is_some()) {
+            self.break_apart_in_groups(&ids);
+            return;
+        }
         let before: std::collections::HashSet<tracedraw_core::ShapeId> = self
             .doc()
             .pages
@@ -1562,6 +1568,17 @@ impl App {
         let mut order = ids.clone();
         order.sort_by_key(|id| std::cmp::Reverse(self.doc().locate(*id).map_or(0, |(_, i)| i)));
         for id in &order {
+            // A QR code object comes apart into its plain curves, the
+            // background and the dark squares, for shaping (#6733: Break
+            // Apart did nothing on it).
+            if self
+                .doc()
+                .find_shape(*id)
+                .is_some_and(|s| s.qr.is_some() && matches!(s.kind, ShapeKind::Group { .. }))
+            {
+                cmds.push(Command::Ungroup { group: *id });
+                continue;
+            }
             // A dimension frees its lines, arrowheads and label (#644).
             if let Some(mut c) = self.dimension_break_commands(*id) {
                 cmds.append(&mut c);
@@ -1592,6 +1609,64 @@ impl App {
             .collect();
         pieces.sort_by_key(|id| id.0);
         self.select(pieces);
+    }
+
+    /// [`Self::break_apart`] on objects selected inside groups (#6675):
+    /// each one's pieces take its place in its group, in the group's
+    /// space, the pieces selected; one undo step.
+    fn break_apart_in_groups(&mut self, ids: &[tracedraw_core::ShapeId]) {
+        let mark = self.engine.begin_group();
+        let mut picked = Vec::new();
+        for id in ids {
+            let Some(group) = self.shared_group(&[*id]) else {
+                continue;
+            };
+            let Some(mut shape) = self.doc().shape_on_page(*id) else {
+                continue;
+            };
+            // Broken in a drawing of its own, then put back numbered for
+            // this one.
+            let mut scratch = tracedraw_core::Document::new("break", tracedraw_core::Size::new(100.0, 100.0));
+            let Some(layer) = scratch.pages.first().and_then(|p| p.layers.first()).map(|l| l.id) else {
+                continue;
+            };
+            let sid = scratch.ids_mut().shape();
+            shape.id = sid;
+            let broke = Command::AddShape { layer, shape }
+                .apply(&mut scratch)
+                .and_then(|_| Command::BreakApart { shape: sid }.apply(&mut scratch));
+            if broke.is_err() {
+                continue;
+            }
+            let pieces: Vec<Shape> = scratch
+                .pages
+                .iter()
+                .flat_map(|p| &p.layers)
+                .flat_map(|l| &l.shapes)
+                .cloned()
+                .collect();
+            if pieces.len() < 2 {
+                continue;
+            }
+            let pieces: Vec<Shape> = pieces
+                .into_iter()
+                .map(|p| {
+                    let nid = self.engine.new_shape_id();
+                    crate::app::reid_pub(p, nid, &mut self.engine)
+                })
+                .collect();
+            let made: Vec<_> = pieces.iter().map(|p| p.id).collect();
+            if let Some(cmd) = self.regroup_command(group, &[*id], *id, pieces) {
+                match self.engine.run(&cmd) {
+                    Ok(_) => picked.extend(made),
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+        }
+        self.engine.end_group(mark, "Break Apart");
+        if !picked.is_empty() {
+            self.select(picked);
+        }
     }
 
     /// Object > Break Apart Keeping Holes (#3700): each curve becomes one
@@ -1844,7 +1919,7 @@ impl App {
     /// text of more than one line, word or character.
     pub(crate) fn breaks_apart(shape: &Shape) -> bool {
         // A clip frame whose frame is a curve of several parts (#1607).
-        if shape.has_outline_warp() || shape.breaks_into_parts() {
+        if shape.has_outline_warp() || shape.breaks_into_parts() || shape.qr.is_some() {
             return true;
         }
         match &shape.kind {
