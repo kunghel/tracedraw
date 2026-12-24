@@ -1466,6 +1466,10 @@ pub struct App {
     /// selection still equals it, shaping and joining take the bottom-most
     /// object as their target instead of the one selected last.
     pub marquee_selection: Option<Vec<tracedraw_core::ShapeId>>,
+    /// Create Boundary keeps the holes inside the objects' outer edge
+    /// (White Underbase: no white under a hole in the art); the command
+    /// itself gives the outer edge alone (#6811).
+    pub(crate) boundary_keeps_holes: bool,
     /// The object selected last (#5665): new objects take its fill and
     /// outline with Options > Edit > that option on.
     pub style_source: Option<tracedraw_core::ShapeId>,
@@ -2564,6 +2568,9 @@ pub struct App {
         std::collections::HashSet<ShapeId>,
         Option<tracedraw_core::Shape>,
     )>,
+    /// The symbol being edited while a clip frame among its objects is
+    /// edited (#6916); its editing comes back when that one finishes.
+    pub symbol_edit_outer: Option<crate::ops2::SymbolEdit>,
     /// The Table tool's drag and bar choices.
     pub table_ui: crate::table_tool::TableUi,
     /// Pages chosen together in the Multipage View and the Pages panel
@@ -3967,6 +3974,7 @@ impl App {
             corners_together: true,
             rect_corners_selected: Vec::new(),
             marquee_selection: None,
+            boundary_keeps_holes: false,
             style_source: None,
             clone_sync_revision: 0,
             ellipse_arc: None,
@@ -4449,6 +4457,7 @@ impl App {
             table_edit: None,
             clip_edit_shell: None,
             clip_edit_outer: Vec::new(),
+            symbol_edit_outer: None,
             table_ui: Default::default(),
             page_batch: Default::default(),
             missing_fonts: Vec::new(),
@@ -8252,7 +8261,7 @@ impl App {
         let id = self.engine.new_shape_id();
         let mut shape = Shape::new(id, kind);
         // The fill and outline of its kind (Default Properties).
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         self.take_last_style(&mut shape);
         style(&mut shape);
         self.run(Command::AddShape { layer, shape });
@@ -8776,7 +8785,7 @@ impl App {
         let layer = self.active_layer()?;
         let id = self.engine.new_shape_id();
         let mut shape = Shape::new(id, last.clone());
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         self.take_last_style(&mut shape);
         let mut kinds = prior.into_iter().map(|path| ShapeKind::Path {
             path,
@@ -9026,6 +9035,23 @@ impl App {
         }
     }
 
+    /// Leave the text editing before an Undo. A text emptied by a Cut,
+    /// its last step, keeps its place, as the Undo gives its characters
+    /// back: finishing it took a new text away with every step it had,
+    /// the Cut among them, and the Undo then found nothing to undo or
+    /// undid an older edit (#6943).
+    pub(crate) fn leave_text_for_undo(&mut self) {
+        let cut_emptied = self.text_edit.is_some()
+            && self.engine.undo_label() == Some("Cut")
+            && self.edit_text().is_empty();
+        if cut_emptied {
+            self.ime_preedit.clear();
+            self.text_edit = None;
+        } else {
+            self.finish_text();
+        }
+    }
+
     pub fn finish_text(&mut self) {
         self.ime_preedit.clear();
         // A paragraph text frame stays when it is left empty: it is a
@@ -9219,6 +9245,10 @@ impl App {
             if self.text_selection_active() {
                 self.text_delete_forward();
             }
+        } else if self.tool == Tool::Shape && self.delete_chosen_segment() {
+            // A segment clicked on goes, as the Delete key takes it: the
+            // menu row and a key of the user's own for Delete took its end
+            // node instead (#6829).
         } else if self.nodes_chosen() {
             self.delete_selected_nodes();
         } else if !self.selected_guides.is_empty() && self.selection.is_empty() {
@@ -9594,7 +9624,46 @@ impl App {
             let c = self.doc().find_shape(id)?;
             (o.transform.determinant().abs() > 1e-12).then(|| c.transform * o.transform.inverse())
         };
-        let steps: Vec<Option<Affine>> = shapes.iter().map(|s| step_of(s.id)).collect();
+        // A copy moved and turned about its own centre (or turned, then
+        // moved) repeats both: the next copy turns about its own centre
+        // and moves on as far again. Taken as one turn about a point of
+        // the page, the step brought every other copy back onto the
+        // original: moved left and turned half round, Duplicate went
+        // left and right in turn (#6966). With a centre of rotation of
+        // its own, the step stays a turn about that point (#2375).
+        let own_pivot = {
+            let mut copies: Vec<ShapeId> = self.last_duplicate.iter().map(|(_, c)| *c).collect();
+            copies.sort();
+            self.pivots.several.contains_key(&copies)
+        };
+        let centred = |id: ShapeId, step: Affine| -> Affine {
+            if own_pivot || self.pivots.single.contains_key(&id) {
+                return step;
+            }
+            // Only a turn (with or without a move): a scaled or skewed
+            // copy repeats as before, about the same side (#3349).
+            let [a, b, c, d, _, _] = step.as_coeffs();
+            let turn = (a - d).abs() < 1e-9 && (b + c).abs() < 1e-9 && (a * d - b * c - 1.0).abs() < 1e-9;
+            if !turn || b.abs() < 1e-12 && a > 0.0 {
+                return step;
+            }
+            let Some(c) = self.doc().find_shape(id) else {
+                return step;
+            };
+            let Some((orig, _)) = self.last_duplicate.iter().find(|(_, k)| *k == id) else {
+                return step;
+            };
+            let Some(o) = self.doc().find_shape(*orig) else {
+                return step;
+            };
+            let mid = c.local_bounds().center();
+            let moved = (c.transform * mid) - (o.transform * mid);
+            Affine::translate(moved) * step * Affine::translate(-moved)
+        };
+        let steps: Vec<Option<Affine>> = shapes
+            .iter()
+            .map(|s| step_of(s.id).map(|m| centred(s.id, m)))
+            .collect();
         // Copies made in place and not changed since: the offset (#3520).
         let untouched = |m: &Option<Affine>| {
             m.is_some_and(|m| {
@@ -10802,7 +10871,7 @@ impl App {
             return;
         }
         self.curve_steps.clear();
-        self.finish_text();
+        self.leave_text_for_undo();
         if self.undo_duplicate_deselect() {
             return;
         }
@@ -12018,6 +12087,12 @@ impl App {
         } else {
             0
         };
+        // Texts on a path go out as curves; the status says so (#6812).
+        let fitted = if cdr {
+            tracedraw_cdr::write::fitted_texts_saved_as_curves(self.engine.document())
+        } else {
+            0
+        };
         let bytes = if cdr {
             let doc = self.engine.document();
             let changed;
@@ -12103,6 +12178,13 @@ impl App {
                 "{} {}",
                 self.status,
                 crate::i18n::trf("status.saved_mesh_as_colour", &[("n", &meshes.to_string())])
+            );
+        }
+        if saved && fitted > 0 {
+            self.status = format!(
+                "{} {}",
+                self.status,
+                crate::i18n::trf("status.saved_fitted_text_as_curves", &[("n", &fitted.to_string())])
             );
         }
     }
@@ -14424,6 +14506,26 @@ impl App {
                 }
             }
         }
+        // A copy of a page with the name every page gets by its place
+        // ("Page 1") is named by its own place too, and the pages after
+        // it follow (#6867: it was "Page 1 (copy)").
+        if let Some(i) = new {
+            let copy = &self.doc().pages[i];
+            let automatic = copy
+                .name
+                .strip_suffix(" (copy)")
+                .and_then(crate::page_names::default_name_pattern);
+            if let Some(pattern) = automatic {
+                let cmd = Command::RenamePage {
+                    page: copy.id,
+                    name: pattern.replace("{n}", &(i + 1).to_string()),
+                };
+                if let Err(e) = self.engine.amend_batch("Duplicate Page", &[cmd]) {
+                    self.status = e.to_string();
+                }
+                self.renumber_default_pages();
+            }
+        }
         if let Some(i) = new.filter(|_| contents && self.engine.revision() != revision) {
             let id = self.doc().pages[i].id;
             let cmds = self.relink_page_copies(&originals, &self.page_shapes(id));
@@ -15500,6 +15602,39 @@ mod tests {
         assert_eq!(app.doc().pages.len(), 2);
     }
 
+    /// #6867: a copy of a page with its number name is numbered by its
+    /// place, and the pages after it with number names follow; a page
+    /// named otherwise keeps its name; one undo step.
+    #[test]
+    fn a_duplicated_page_is_numbered_by_its_place() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        let size = app.page_size();
+        for _ in 0..2 {
+            let cmd = app.localized_page(size);
+            app.run(cmd);
+        }
+        let named = |app: &App| -> Vec<String> { app.doc().pages.iter().map(|p| p.name.clone()).collect() };
+        let third = app.doc().pages[2].id;
+        app.run(Command::RenamePage { page: third, name: "Cover".into() });
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Cover"]);
+        app.goto_page(0);
+        let steps = app.engine.history_labels().0.len();
+        app.duplicate_page(false, true);
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Cover"]);
+        assert_eq!(app.page_index(), 1);
+        app.goto_page(0);
+        app.duplicate_page(true, false);
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Page 4", "Cover"]);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 2);
+        app.engine.undo().unwrap();
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Cover"]);
+        // A page of another name: the copy keeps the copy name.
+        app.goto_page(3);
+        app.duplicate_page(false, false);
+        assert_eq!(app.doc().pages[4].name, "Cover (copy)");
+    }
+
     /// #5612: a copy of an object picked inside a clip frame (Duplicate,
     /// or a drag dropped as a copy) stays among the frame's contents,
     /// where the copy shows moved by the offset; a copy of the frame
@@ -15832,7 +15967,9 @@ mod tests {
         app.select(vec![a]);
         app.duplicate_in_place();
         let b = app.selection[0];
+        // Turned about a centre of rotation moved out of the copy.
         let pivot = Point::new(30.0, 5.0);
+        app.set_pivot(pivot);
         let turn = Affine::translate(pivot.to_vec2())
             * Affine::rotate(30f64.to_radians())
             * Affine::translate(-pivot.to_vec2());
@@ -15910,6 +16047,36 @@ mod tests {
         app.duplicate();
         let g = app.selection[0];
         assert!(near(t(&app, g), t(&app, f)));
+    }
+
+    /// The reporter's steps (#6966): a copy made in place (+), moved left
+    /// and turned half round. Each Duplicate after it goes on left, turned
+    /// half round again; taken as one turn about a point between the two,
+    /// every other copy came back onto the original.
+    #[test]
+    fn a_copy_moved_and_turned_half_round_repeats_along_a_line() {
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(100.0, 0.0, 110.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a]);
+        app.duplicate_in_place();
+        app.transform_selection(Affine::translate((-30.0, 0.0)));
+        let c = app.doc().find_shape(app.selection[0]).expect("copy").bounds().center();
+        app.transform_selection(
+            Affine::translate(c.to_vec2()) * Affine::rotate(std::f64::consts::PI) * Affine::translate(-c.to_vec2()),
+        );
+        let mid = |app: &App| app.doc().find_shape(app.selection[0]).expect("copy").bounds().center();
+        for k in 2..5 {
+            app.duplicate();
+            let m = mid(&app);
+            assert!((m.x - (105.0 - 30.0 * f64::from(k))).abs() < 1e-6, "copy {k} at {m:?}");
+            assert!((m.y - 10.0).abs() < 1e-6, "{m:?}");
+        }
     }
 
     /// #6614: a PDF opens under its own file's name in the tab and the

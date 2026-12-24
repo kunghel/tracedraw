@@ -365,8 +365,11 @@ const ARG_CLIP_ZERO: u32 = 40200;
 /// container's flags (0x10), as a version 27 file holds them.
 const CLIP_GROUP_FLAGS: [u8; 4] = [0, 8, 0x80, 0x10];
 const CLIP_CONTAINER_FLAG: u8 = 0x10;
-/// The version 22 curves with a fully transparent uniform lens set this bit.
-const CLEAR_CURVE_FLAG: u8 = 0x08;
+/// Byte 2 of an object's flags for an object with a transparency (version
+/// 16 and later): the version 22 curves with a fully transparent uniform
+/// lens and both see-through objects of the version 23 file of #6407 set
+/// it (#6681).
+const TRANSPARENCY_FLAG: u8 = 0x08;
 /// The flags of a drawing's own layer (byte 3: a layer; byte 0 the kind,
 /// byte 2 set on a master layer).
 const PLAIN_LAYER_FLAGS: [u8; 4] = [0, 0, 0, 0x98];
@@ -1927,6 +1930,40 @@ fn fill_colour(fill: &Fill) -> Option<Color> {
     }
 }
 
+/// How many texts of `doc` (inside groups and clip frames and in symbols
+/// too) are fitted to a path, which these files get as the outlines of
+/// their letters: the records that tie a text to its path are only known
+/// as far as reading them needs, not well enough to write one, so the
+/// text is no longer editable there (#6812). The app tells the user
+/// after saving.
+pub fn fitted_texts_saved_as_curves(doc: &Document) -> usize {
+    fn count(shapes: &[Shape]) -> usize {
+        shapes
+            .iter()
+            .map(|s| match &s.kind {
+                ShapeKind::Text {
+                    on_path: Some(_), ..
+                } => 1,
+                ShapeKind::Group { children } => count(children),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    count(std::slice::from_ref(&**frame)) + count(contents)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+    doc.pages
+        .iter()
+        .flat_map(|p| &p.layers)
+        .map(|l| count(&l.shapes))
+        .sum::<usize>()
+        + doc
+            .symbols
+            .iter()
+            .map(|s| count(std::slice::from_ref(&s.shape)))
+            .sum::<usize>()
+}
+
 /// How many objects of `doc` (inside groups and clip frames and in
 /// symbols too) have a mesh fill, which these files get as one colour,
 /// the mesh's mean colour: the records of mesh fill objects are only
@@ -3244,8 +3281,8 @@ fn font_record(
             b.u16(*u);
         }
         if let Some(f) = face {
-            b.pad_to(86).u16(0);
-            for u in "Western".encode_utf16() {
+            b.pad_to(86).u16(u16::from(charset));
+            for u in fonts::charset_script(charset).encode_utf16() {
                 b.u16(u);
             }
             b.pad_to(156).u32(1).u32(2);
@@ -3989,7 +4026,7 @@ pub(crate) fn mark_node_types(types: &mut [u8]) {
 /// paragraph text that goes out as one artistic text a line, the box of
 /// those lines (the frame's box is not in the file); else its own.
 fn drawn_bounds(s: &Shape) -> Rect {
-    tracedraw_core::document::paragraph_lines(&s.kind)
+    tracedraw_core::document::paragraph_lines_preserving_align(&s.kind)
         .and_then(|kinds| {
             kinds
                 .into_iter()
@@ -4374,14 +4411,61 @@ fn run_style_json(v: Ver, sp: &TextSpan, fill: Option<&Fill>, tech: &fonts::Face
         None => String::new(),
     };
     format!(
-        r#"{{"character":{{{}{}"angle":"0","outline":{},"RTL":{},"latin":{},"h_shift":"0","v_shift":"0","farEast":{}}}}}"#,
+        r#"{{"character":{{{}{}"angle":"{}","outline":{},"RTL":{},"latin":{},"h_shift":"{}","v_shift":"{}","farEast":{}}}}}"#,
         fill,
         caps_features_json(sp),
+        char_angle_code(Some(sp)),
         character_outline_json(v, sp.outline.as_ref()),
         font_json(v, Some(sp), 178, tech),
         font_json(v, Some(sp), 0, tech),
+        char_shift_codes(Some(sp)).0,
+        char_shift_codes(Some(sp)).1,
         font_json(v, Some(sp), 128, tech)
     )
+}
+
+/// A character or word spacing percentage as a style string's
+/// paragraph holds it: millionths of the space's width.
+fn spacing_code(pct: f64, lo: f64, hi: f64) -> i64 {
+    if pct.is_finite() {
+        (pct.clamp(lo, hi) * 10_000.0).round() as i64
+    } else {
+        0
+    }
+}
+
+/// A run's character angle as a style string holds it: millionths of a
+/// degree, counter-clockwise, as the reader takes it (#6942: every
+/// letter's angle went out as 0).
+fn char_angle_code(sp: Option<&TextSpan>) -> i64 {
+    let a = sp.map_or(0.0, |s| s.angle_deg);
+    if !a.is_finite() {
+        return 0;
+    }
+    (a.rem_euclid(360.0) * 1_000_000.0).round() as i64 % 360_000_000
+}
+
+/// A run's horizontal and vertical character shifts as a style string
+/// holds them: hundredths of the font size, the vertical one up, as the
+/// reader takes them (#6940: superscripts and subscripts set by a
+/// baseline shift went out on the baseline).
+fn char_shift_codes(sp: Option<&TextSpan>) -> (i64, i64) {
+    let Some(sp) = sp else {
+        return (0, 0);
+    };
+    let code = |x: f64| {
+        if x.is_finite() {
+            x.round().clamp(-10_000.0, 10_000.0) as i64
+        } else {
+            0
+        }
+    };
+    let up = if sp.size_pt > 0.0 {
+        sp.baseline_shift_pt / sp.size_pt * 100.0
+    } else {
+        0.0
+    };
+    (code(sp.offset_x_pct), code(up))
 }
 
 /// CMYK black, the colour of text and outlines that set none.
@@ -4517,11 +4601,13 @@ fn caps_effect(sp: &TextSpan) -> u8 {
 /// to 27 holds it when no variable font axis is set (#1698; the files
 /// of versions 19 to 21 have none).
 fn font_json(v: Ver, sp: Option<&TextSpan>, charset: u32, tech: &fonts::FaceTech) -> String {
-    let (technology, version) = sp
+    let (technology, version, symbol) = sp
         .and_then(|sp| tech.get(&(sp.font_family.clone(), sp.bold, sp.italic)))
-        .map_or((4, String::new()), |(k, v)| {
-            (*k, v.replace('\\', "\\\\").replace('"', "\\\""))
+        .map_or((4, String::new(), false), |(k, v, symbol)| {
+            (*k, v.replace('\\', "\\\\").replace('"', "\\\""), *symbol)
         });
+    // A symbol font's Latin slot names the symbol character set (#5740).
+    let charset = if charset == 0 && symbol { 2 } else { charset };
     let effect = sp.map_or(0, caps_effect);
     let (family, size, weight, italic, underline, strike, script) = match sp {
         Some(sp) => (
@@ -4651,6 +4737,7 @@ fn full_text_style(
     tabs: &[tracedraw_core::TabStop],
     tech: &fonts::FaceTech,
     frame_text: bool,
+    spacing: (f64, f64),
 ) -> String {
     // Paragraph text holds one `tabs` member, among the members of
     // [`FRAME_TEXT_PARAGRAPH`]: the paragraph's own stops when it has
@@ -4683,11 +4770,20 @@ fn full_text_style(
     format!(
         concat!(
             r#"{{"character":{{{fill},"#,
-            r#""angle":"0","outline":{outline},"#,
-            r#""RTL":{rtl},"latin":{latin},"h_shift":"0","v_shift":"0","farEast":{far}}},"frame":{{}},"#,
-            r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"1","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
+            r#""angle":"{angle}","outline":{outline},"#,
+            r#""RTL":{rtl},"latin":{latin},"h_shift":"{h_shift}","v_shift":"{v_shift}","farEast":{far}}},"frame":{{}},"#,
+            r#""paragraph":{{{frame_members}"interCharSpacing":"{char_spacing}","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"1","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"{word_spacing}","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
         ),
         tabs = tabs,
+        // Character and word spacing in millionths of the space's width
+        // (1000000, the space as the font has it, is the files' default
+        // word spacing): they went out as the defaults and came back so
+        // (#6938).
+        char_spacing = spacing_code(spacing.0, -100.0, 2000.0),
+        word_spacing = spacing_code(spacing.1, 0.0, 2000.0),
+        angle = char_angle_code(sp),
+        h_shift = char_shift_codes(sp).0,
+        v_shift = char_shift_codes(sp).1,
         fill = fill_json(&colour),
         outline = character_outline_json(v, sp.and_then(|s| s.outline.as_ref())),
         rtl = font_json(v, sp, 178, tech),
@@ -5498,6 +5594,18 @@ impl<'a> Writer<'a> {
                 if Some(*id) == first_font {
                     style_face = faces[0];
                 }
+                // A symbol font's records name the symbol character set
+                // from version 16, as its font table entry does (#5740).
+                let symbol = v.redirects()
+                    && self
+                        .faces
+                        .iter()
+                        .any(|face| &face.family == f && fonts::face_charset(face) == 2);
+                let charset = if symbol {
+                    2
+                } else {
+                    self.font_charsets.get(id).copied().unwrap_or(0)
+                };
                 for flags in faces {
                     fonts.push(chunk(
                         b"font",
@@ -5506,7 +5614,7 @@ impl<'a> Writer<'a> {
                             *id,
                             f,
                             flags,
-                            self.font_charsets.get(id).copied().unwrap_or(0),
+                            charset,
                             record_of(*id, flags),
                         ),
                     ));
@@ -6786,8 +6894,14 @@ impl<'a> Writer<'a> {
         if container.is_some() {
             flags[2] |= CLIP_CONTAINER_FLAG;
         }
-        if clear_curve {
-            flags[2] |= CLEAR_CURVE_FLAG;
+        // Every object with a transparency record carries the bit, as
+        // both objects of the version 23 file of #6407 (a uniform and a
+        // graded transparency) have it: without it the program that reads
+        // the files opened a version 20 rectangle with a uniform
+        // transparency solid, record and style string notwithstanding
+        // (#6681). Version 22's fully clear curves have it too.
+        if clear_curve || (ttil && v.style_strings()) {
+            flags[2] |= TRANSPARENCY_FLAG;
         }
         if text.is_some() {
             body.push(chunk(b"spnd", self.next_spnd.to_le_bytes().to_vec()));
@@ -7369,8 +7483,17 @@ impl<'a> Writer<'a> {
             if let Some(m) = merge.filter(|_| self.v.tagged()) {
                 fn ids(s: &Shape, out: &mut Vec<tracedraw_core::ShapeId>) {
                     out.push(s.id);
-                    if let ShapeKind::Group { children, .. } = &s.kind {
-                        children.iter().for_each(|c| ids(c, out));
+                    match &s.kind {
+                        ShapeKind::Group { children, .. } => {
+                            children.iter().for_each(|c| ids(c, out));
+                        }
+                        // A clip frame's transparency goes out on its
+                        // frame, as the files hold it: the frame wrote the
+                        // amount with the Normal mode, so a Subtract
+                        // transparency over a picture came back plain in
+                        // the program that made the file (#5620).
+                        ShapeKind::ClipFrame { frame, .. } => out.push(frame.id),
+                        _ => {}
                     }
                 }
                 let mut all_ids = Vec::new();
@@ -7461,7 +7584,7 @@ impl<'a> Writer<'a> {
         let lines = if self.writes_frame(s) {
             None
         } else {
-            tracedraw_core::document::paragraph_lines(&s.kind)
+            tracedraw_core::document::paragraph_lines_preserving_align(&s.kind)
         };
         if let Some(kinds) = lines {
             let children: Vec<Shape> = kinds
@@ -8413,6 +8536,9 @@ impl<'a> Writer<'a> {
                 tabs,
                 &self.tech,
                 frame.is_some(),
+                format.map_or((para.char_spacing_pct, para.word_spacing_pct), |f| {
+                    (f.char_spacing_pct, f.word_spacing_pct)
+                }),
             );
             t.u32(style_for(align)).zeros(1);
             if frame.is_none() {

@@ -568,6 +568,14 @@ const OBJ_PAINTER: u32 = 39;
 /// The number (`spnd`) of the object a painterly brush stroke's linked
 /// group draws round (the first u32 of this argument).
 const ARG_PAINTER_OBJECT: u32 = 10;
+/// The object a painterly brush stroke is drawn round: the one the link
+/// table (`lnkt`) links its group to, or else the number its argument 10
+/// holds.
+#[derive(Clone, Copy, Debug)]
+enum PainterObject {
+    Linked(u32),
+    Named(u32),
+}
 /// Length of the drop shadow record (argument 3000 of its linked group).
 const DROP_SHADOW_RECORD_LEN: usize = 107;
 /// The margin between a paragraph text placed inside an object and the
@@ -870,6 +878,9 @@ struct Ctx<'a> {
     pending_inks: Option<tracedraw_core::picture_inks::PictureInks>,
     /// The palette of the 1-bit picture of the bitmap object just read.
     pending_mono: Option<[[u8; 3]; 2]>,
+    /// The object just read named a fill record of no fill: a 1-bit
+    /// picture's light pixels are then left clear (#6963).
+    pending_no_fill: bool,
     /// The 1-bit pictures already coloured, by the picture they came from
     /// and the two colours: a picture placed many times is coloured once
     /// (#5164).
@@ -899,6 +910,12 @@ struct Ctx<'a> {
     symbols_reading: std::collections::HashSet<u32>,
     /// Colours of spot colour libraries met: (library, number).
     library_inks: std::collections::BTreeSet<(u16, u16)>,
+    /// Named spot inks the fills name (`named_spot`): name
+    /// and process stand-in, ink `i + 1` for entry `i`.
+    named_spots: Vec<(String, [f32; 4])>,
+    /// Seed for the identities given to paths that fitted texts are tied
+    /// to, from the file's bytes, so a file opens the same each time.
+    uid_seed: u64,
     /// The font names of a version 3 `ftbl`, in file order.
     v3_fonts: Vec<String>,
     v3_effect_warned: bool,
@@ -1025,6 +1042,7 @@ impl<'a> Ctx<'a> {
             pending_cmyk: false,
             pending_inks: None,
             pending_mono: None,
+            pending_no_fill: false,
             mono_coloured: HashMap::new(),
             clip_groups: HashMap::new(),
             pending_clip: None,
@@ -1039,6 +1057,13 @@ impl<'a> Ctx<'a> {
             last_drew_nothing: false,
             outer_transform: Affine::IDENTITY,
             library_inks: Default::default(),
+            named_spots: Vec::new(),
+            uid_seed: main
+                .iter()
+                .take(1 << 16)
+                .fold(0xCBF2_9CE4_8422_2325u64 ^ main.len() as u64, |h, b| {
+                    (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3)
+                }),
             v3_fonts: Vec::new(),
             v3_effect_warned: false,
             envelope_warned: false,
@@ -1641,6 +1666,13 @@ pub(crate) fn parse_document_kept_data(
         crate::kept_data::restore(&mut doc, kept_data, &ids);
         give_object_data(&mut doc, &object_data, &ids);
     }
+    for (i, (name, cmyk)) in ctx.named_spots.iter().enumerate() {
+        doc.inks.push(tracedraw_core::document::Ink {
+            id: i as u32 + 1,
+            name: name.clone(),
+            cmyk: *cmyk,
+        });
+    }
     if !ctx.library_inks.is_empty() {
         let n = ctx.library_inks.len();
         for (palette, number) in &ctx.library_inks {
@@ -2219,23 +2251,69 @@ impl<'a> Ctx<'a> {
         let _since = r.u32()?;
         let _len = r.u32()?;
         let mut color = None;
+        // A colour of model 0x15 is a named spot ink (seen in version 27
+        // files, with the document palette's spot colours): its process
+        // stand-in in BGR and its tint, then, after its Lab colour, a
+        // record (0x03) with the ink's name.
+        let mut spot_tint = None;
         for _ in 0..64 {
-            let ptype = r.u8()?;
+            let Some(ptype) = r.u8() else { break };
             if ptype == 0 {
                 break;
             }
-            let plen = r.u32()? as usize;
+            let Some(plen) = r.u32() else { break };
+            let plen = plen as usize;
             let start = r.pos;
-            if ptype == 0x01 && plen == 12 {
+            if ptype == 0x01 && plen == 12 && color.is_none() {
                 let mut cr = self.reader_at(body, start);
                 color = self.read_color(&mut cr);
+                let model = body.get(start..start + 2).map(|m| u16::from_le_bytes([m[0], m[1]]));
+                if model == Some(0x15) {
+                    spot_tint = body.get(start + 11).map(|&t| f32::from(t.min(100)) / 100.0);
+                }
+            } else if ptype == 0x03 && color.is_some() {
+                if let (Some(tint), Some(name)) = (spot_tint, utf16_name(body.get(start..start + plen))) {
+                    color = color.map(|stand_in| self.named_spot(&name, tint, stand_in));
+                }
+                break;
             }
-            r.pos = start.checked_add(plen)?;
-            if color.is_some() {
+            let Some(next) = start.checked_add(plen) else { break };
+            r.pos = next;
+            if color.is_some() && spot_tint.is_none() {
                 break;
             }
         }
         color.map(Fill::Solid)
+    }
+
+    /// The spot ink `name` at `tint`, `stand_in` showing it at full
+    /// strength: an ink of the drawing's own (`named_spots`), the first
+    /// colour met giving its process stand-in.
+    fn named_spot(&mut self, name: &str, tint: f32, stand_in: Color) -> Color {
+        let i = match self
+            .named_spots
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            Some(i) => i,
+            None => {
+                let cmyk = match stand_in.convert_to("CMYK") {
+                    Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                    _ => [0.0, 0.0, 0.0, 1.0],
+                };
+                self.named_spots.push((name.to_string(), cmyk));
+                self.named_spots.len() - 1
+            }
+        };
+        let [c, m, y, k] = self.named_spots[i].1;
+        Color::Spot {
+            ink: i as u32 + 1,
+            tint,
+            c,
+            m,
+            y,
+            k,
+        }
     }
 
     /// Fountain fill body, see `docs/cdr-format.md` for the layout.
@@ -2252,7 +2330,16 @@ impl<'a> Ctx<'a> {
             11
         });
         let edge = if (6..13).contains(&v) {
-            r.i32()?
+            // A 32-bit field whose upper half some writers leave as stray
+            // bytes (00 00 98 00, 17 00 ae 02, #6819 #6820): only the
+            // lower half holds the pad, so the fills lost half their
+            // radius to a solid centre.
+            let raw = r.i32()?;
+            if (-100..=100).contains(&raw) {
+                raw
+            } else {
+                i32::from(raw as i16)
+            }
         } else {
             r.i16()? as i32
         };
@@ -5406,7 +5493,7 @@ impl<'a> Ctx<'a> {
     fn painter_record(
         &mut self,
         group: &Chunk,
-    ) -> Option<(Color, f64, tracedraw_core::painterly::Painterly, Option<u32>)> {
+    ) -> Option<(Color, f64, tracedraw_core::painterly::Painterly, Option<PainterObject>)> {
         let lgob = group.children.iter().find(|k| k.is(b"lgob"))?;
         let loda = lgob.children.iter().find(|k| k.is(b"loda"))?;
         let d = self.data(loda);
@@ -5417,11 +5504,18 @@ impl<'a> Ctx<'a> {
         let style = *l.args.iter().find(|a| a.ty == ARG_STYLE_STRING)?;
         let style = self.read_object_style_string(d, style)?;
         let (color, size, brush) = text::painter_outline(&style)?;
-        let object = l
-            .args
-            .iter()
-            .find(|a| a.ty == ARG_PAINTER_OBJECT)
-            .and_then(|a| self.reader_at(d.get(..a.end)?, a.off).u32());
+        // The link table names the object when the file has one (#6946:
+        // six strokes listed before their six photos, linked 1 to 2, 3 to
+        // 4 and so on, while argument 10 held 3, 9, 8, 7, 8 and 6).
+        let object = match self.linked_object(group) {
+            Some(n) => Some(PainterObject::Linked(n)),
+            None => l
+                .args
+                .iter()
+                .find(|a| a.ty == ARG_PAINTER_OBJECT)
+                .and_then(|a| self.reader_at(d.get(..a.end)?, a.off).u32())
+                .map(PainterObject::Named),
+        };
         self.painter_links = true;
         Some((color, size, brush, object))
     }
@@ -5566,6 +5660,7 @@ impl<'a> Ctx<'a> {
         self.pending_text_transform = None;
         self.pending_frame_number = None;
         self.pending_length_corners = [false; 4];
+        self.pending_no_fill = false;
         let mut v3_envelope_of: Option<(Affine, Rect, tracedraw_core::envelope::Frame, Affine)> =
             None;
         let chain = trfd
@@ -5691,6 +5786,7 @@ impl<'a> Ctx<'a> {
                     if let Some(fid) = self.reader_at(d, arg.off).u32() {
                         if let Some(f) = self.fills.get(&fid) {
                             fill = f.fill.clone();
+                            self.pending_no_fill = matches!(fill, Fill::None);
                         }
                     }
                 }
@@ -6235,6 +6331,7 @@ impl<'a> Ctx<'a> {
                 });
             }
         }
+        let axis_transform = fill_axes.map_or(shape.transform, |t| recenter * t);
         // The fill runs between the points its object keeps for it
         // (#5587), when they agree with the fill's own angle: the edge
         // pad only says how long the run is, not where it lies.
@@ -6246,18 +6343,18 @@ impl<'a> Ctx<'a> {
             // (#5723: a bar mirrored left to right, angle -90 with the
             // points running up; its copy that is not mirrored holds
             // the same points and the angle as it is).
-            let mirrored = shape.transform.determinant() < 0.0;
+            let mirrored = axis_transform.determinant() < 0.0;
             let own_angle = fill_angle.map(|a| if mirrored { -a } else { a });
             let turn = (d.y.atan2(d.x).to_degrees() - own_angle.unwrap_or(f64::NAN))
                 .rem_euclid(360.0);
             let pb = (shape.transform * shape.local_path()).bounding_box();
-            let (s, e) = (shape.transform * start, shape.transform * end);
+            let (s, e) = (axis_transform * start, axis_transform * end);
             // An object turned, slanted or stretched keeps its fill's angle
             // as the run lies on the page less the object's own turn
             // (#5807: rays slanted and stretched, their points 4.7
             // degrees off the angle in the object's own space and 4.8
             // off it on the page, the object being turned by -4.8).
-            let [a, b, ..] = shape.transform.as_coeffs();
+            let [a, b, ..] = axis_transform.as_coeffs();
             let page_turn = ((e - s).y.atan2((e - s).x).to_degrees()
                 - b.atan2(a).to_degrees()
                 - fill_angle.unwrap_or(f64::NAN))
@@ -6300,7 +6397,7 @@ impl<'a> Ctx<'a> {
         if let (Some((Fill::Fountain(f), _)), Some((start, end))) = (&mut mask, mask_axis) {
             use tracedraw_core::geometry::Shape as _;
             let pb = (shape.transform * shape.local_path()).bounding_box();
-            let (s, e) = (shape.transform * start, shape.transform * end);
+            let (s, e) = (axis_transform * start, axis_transform * end);
             let place = |p: Point| Fountain::page_to_rel(pb, p);
             f.edge_pad = 0.0;
             f.set_handles(
@@ -6738,7 +6835,9 @@ impl<'a> Ctx<'a> {
                             }
                         }
                         if let Some(palette) = self.pending_mono.take() {
-                            colour_mono_bitmap(&mut shape, palette, &mut self.mono_coloured);
+                            let clear = std::mem::take(&mut self.pending_no_fill);
+                            let done = &mut self.mono_coloured;
+                            colour_mono_bitmap(&mut shape, palette, clear, done);
                         }
                         if let Some(crop) = self.pending_crop.take() {
                             shape = crop_to_clip_frame(shape, crop, ids);
@@ -7156,16 +7255,26 @@ impl<'a> Ctx<'a> {
         out: &mut Vec<Shape>,
         first: usize,
         ids: &mut tracedraw_core::id::IdSource,
-        painters: Vec<((Color, f64, tracedraw_core::painterly::Painterly, Option<u32>), usize)>,
+        painters: Vec<((Color, f64, tracedraw_core::painterly::Painterly, Option<PainterObject>), usize)>,
     ) {
         // Inserted curves move the later objects down one place each.
         let mut added = 0;
         for ((color, size, brush, number), at) in painters {
             let at = at + added;
-            let index = number
-                .and_then(|n| self.spnd_shapes.get(&n).copied())
-                .and_then(|id| out[first..].iter().position(|s| s.id == id).map(|i| i + first))
-                .or_else(|| (at < out.len()).then_some(at));
+            let found = |n: u32| {
+                self.spnd_shapes
+                    .get(&n)
+                    .and_then(|id| out[first..].iter().position(|s| s.id == *id))
+                    .map(|i| i + first)
+            };
+            // An object the link table names and that was not read (a
+            // picture whose image is missing) gets no stroke: the next
+            // object is not its object.
+            let index = match number {
+                Some(PainterObject::Linked(n)) => found(n),
+                Some(PainterObject::Named(n)) => found(n).or_else(|| (at < out.len()).then_some(at)),
+                None => (at < out.len()).then_some(at),
+            };
             let Some(i) = index else {
                 self.report
                     .warn("a painterly brush stroke whose object was not found; left out");
@@ -7356,8 +7465,8 @@ impl<'a> Ctx<'a> {
                         anchored_path_for_text(shapes, &curves, &fitted, cap)
                     }),
             };
-            let Some((curve, anchor)) =
-                found.and_then(|(ci, a)| shapes.get(ci).cloned().map(|c| (c, a)))
+            let Some((ci, curve, anchor)) =
+                found.and_then(|(ci, a)| shapes.get(ci).cloned().map(|c| (ci, c, a)))
             else {
                 self.report
                     .warn("text fitted to a path whose path was not found; drawn straight");
@@ -7373,6 +7482,23 @@ impl<'a> Ctx<'a> {
             if !fits {
                 self.report
                     .warn("text fitted to a path that could not be placed on it; drawn straight");
+                continue;
+            }
+            // The text stays tied to its path, as in the file: editing or
+            // moving the path after opening takes the text with it
+            // (#6812). The path gets its identity here for the link.
+            let uid = *shapes[ci].uid.get_or_insert_with(|| {
+                let mut state = self.uid_seed ^ curve.id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                tracedraw_core::document::Uid::next(&mut state)
+            });
+            if let ShapeKind::Text {
+                on_path: Some(tp), ..
+            } = &mut shapes[ti].kind
+            {
+                tp.source = Some(tracedraw_core::text_path::PathSource {
+                    shape: curve.id,
+                    uid,
+                });
             }
         }
     }
@@ -8129,6 +8255,10 @@ impl<'a> Ctx<'a> {
                             // 26 file's scaled photograph) is cropped by a
                             // few hundredths of it, far below a fixed 0.05.
                             let tol = (rect.width().max(rect.height()) * 0.0005).max(1e-6);
+                            // The bounds alone do not tell: with a corner
+                            // moved inwards along a side they are still the
+                            // picture's, so the outline must cover its
+                            // whole area too (#6960).
                             let full = b
                                 .map(|b| {
                                     (b.x0 - rect.x0).abs() < tol
@@ -8136,6 +8266,7 @@ impl<'a> Ctx<'a> {
                                         && (b.x1 - rect.x1).abs() < tol
                                         && (b.y1 - rect.y1).abs() < tol
                                         && n <= 5
+                                        && covers(&path, rect, tol)
                                 })
                                 .unwrap_or(true);
                             if !full && !path.elements().is_empty() {
@@ -8670,13 +8801,21 @@ fn decode_bitmap(
 /// colour for its dark pixels, the fill colour for its light ones, each
 /// kept from the picture when not set. Neither is drawn as an outline
 /// or a fill of its own: a coloured 1-bit picture opened black, framed
-/// by an outline of the colour it had (#3410).
+/// by an outline of the colour it had (#3410). A picture whose object
+/// names a fill of no fill (`clear`) leaves its light pixels clear, so
+/// what lies under it shows: a coloured drawing kept as a black and
+/// white picture in a logo covered the logo in white boxes (#6963).
 ///
 /// Each picture is coloured once for each pair of colours (`done`), and
 /// not at all when its colours stay: a drawing with large 1-bit pictures
 /// placed hundreds of times took minutes to open, each placing
 /// unpacking and packing its picture again (#5164).
-fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoColoured) {
+fn colour_mono_bitmap(
+    shape: &mut Shape,
+    palette: [[u8; 3]; 2],
+    clear: bool,
+    done: &mut MonoColoured,
+) {
     let ShapeKind::Bitmap { png, .. } = &mut shape.kind else {
         return;
     };
@@ -8687,7 +8826,7 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
     };
     shape.stroke = None;
     shape.fill = Fill::None;
-    if ink.is_none() && paper.is_none() {
+    if ink.is_none() && paper.is_none() && !clear {
         return;
     }
     let luma = |c: [u8; 3]| 299 * c[0] as u32 + 587 * c[1] as u32 + 114 * c[2] as u32;
@@ -8700,10 +8839,10 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
     if let Some(c) = paper {
         to[1 - dark] = c;
     }
-    if to == palette {
+    if to == palette && !clear {
         return;
     }
-    let key = (png.as_ptr() as usize, png.len(), to);
+    let key = (png.as_ptr() as usize, png.len(), to, clear);
     if let Some(made) = done.get(&key) {
         *png = made.clone();
         return;
@@ -8719,7 +8858,8 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
             (0..3).map(|i| (rgb[i] as i32 - q[i] as i32).unsigned_abs()).sum()
         };
         let i = usize::from(near(palette[1]) < near(palette[0]));
-        rgba.extend_from_slice(&[to[i][0], to[i][1], to[i][2], c.alpha()]);
+        let alpha = if clear && i != dark { 0 } else { c.alpha() };
+        rgba.extend_from_slice(&[to[i][0], to[i][1], to[i][2], alpha]);
     }
     // A black and white picture stays one in the colours it is given
     // (#6554), marked so.
@@ -8733,7 +8873,7 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
 
 /// 1-bit pictures coloured, by the picture's bytes (where they lie and
 /// how many) and the two colours.
-type MonoColoured = HashMap<(usize, usize, [[u8; 3]; 2]), tracedraw_core::SharedBytes>;
+type MonoColoured = HashMap<(usize, usize, [[u8; 3]; 2], bool), tracedraw_core::SharedBytes>;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn bitmap_cpu_slots(logical: usize) -> usize {
@@ -9030,6 +9170,16 @@ fn renumber(shape: &mut Shape, ids: &mut tracedraw_core::id::IdSource) {
         }
         _ => {}
     }
+}
+
+/// Whether the outline `path`, closed, covers the whole of `rect`, give or
+/// take `tol` along each side. For an outline that lies inside `rect`.
+fn covers(path: &BezPath, rect: Rect, tol: f64) -> bool {
+    let mut closed = path.clone();
+    if !matches!(closed.elements().last(), Some(tracedraw_core::geometry::PathEl::ClosePath)) {
+        closed.close_path();
+    }
+    rect.area() - tracedraw_core::geometry::Shape::area(&closed).abs() <= tol * (rect.width() + rect.height())
 }
 
 fn crop_to_clip_frame(
@@ -9877,6 +10027,22 @@ pub(crate) fn classify_arrowhead(path: &BezPath, pts: &[Point], types: &[u8]) ->
         }
         _ => Arrowhead::None,
     }
+}
+
+/// A name record of a version 27 colour: a u32 count of UTF-16 units
+/// (the closing zero among them), then the units.
+fn utf16_name(data: Option<&[u8]>) -> Option<String> {
+    let data = data?;
+    let n = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let units: Vec<u16> = data
+        .get(4..4 + 2 * n.min(256))?
+        .chunks_exact(2)
+        .map(|u| u16::from_le_bytes([u[0], u[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    let name = String::from_utf16(&units).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Point type byte: bits 7..6 are the operation (`00` move to, `01` line
@@ -11524,7 +11690,7 @@ pub(crate) mod tests {
                 ..Default::default()
             });
             s.fill = fill;
-            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], &mut HashMap::new());
+            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], false, &mut HashMap::new());
             let ShapeKind::Bitmap { png, .. } = &s.kind else {
                 panic!("not a picture")
             };
@@ -11547,6 +11713,44 @@ pub(crate) mod tests {
         let (s, px) = picture(None, Fill::None);
         assert_eq!(px, vec![[0, 0, 0], [255, 255, 255]]);
         assert!(s.stroke.is_none());
+    }
+
+    /// A black and white picture whose object names a fill of no fill
+    /// shows its dark pixels in the outline colour and leaves its light
+    /// ones clear, so the logo under it shows (#6963).
+    #[test]
+    fn a_one_bit_picture_with_no_fill_leaves_its_light_pixels_clear() {
+        let png = encode_png(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]);
+        let mut s = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+                width_px: 2,
+                height_px: 1,
+                png: png.into(),
+                fx: None,
+            },
+        );
+        s.stroke = Some(tracedraw_core::Stroke {
+            color: Color::rgb8(245, 134, 29),
+            ..Default::default()
+        });
+        colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], true, &mut HashMap::new());
+        let ShapeKind::Bitmap { png, .. } = &s.kind else {
+            panic!("not a picture")
+        };
+        let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+        let px: Vec<[u8; 4]> = pm
+            .pixels()
+            .iter()
+            .map(|p| {
+                let c = p.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect();
+        assert_eq!(px[0], [245, 134, 29, 255]);
+        assert_eq!(px[1][3], 0, "the light pixel is clear");
+        assert!(s.stroke.is_none() && matches!(s.fill, Fill::None));
     }
 
     /// #5164: a 1-bit picture placed many times in the same colours is
@@ -11572,7 +11776,7 @@ pub(crate) mod tests {
                 color: c,
                 ..Default::default()
             });
-            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], done);
+            colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], false, done);
             let ShapeKind::Bitmap { png, .. } = s.kind else {
                 panic!("not a picture")
             };
@@ -11984,6 +12188,58 @@ pub(crate) mod tests {
         );
         assert!(ctx.library_inks.contains(&(7, 27)));
         assert!(ctx.report.warnings.is_empty(), "{:?}", ctx.report.warnings);
+    }
+
+    /// A version 27 fill of a named spot ink (model 0x15, then its Lab
+    /// colour and its name) is that ink at its tint, not its stand-in's
+    /// RGB (#6737).
+    #[test]
+    fn a_fill_naming_its_spot_ink_comes_in_as_that_ink() {
+        let tree = crate::riff::parse(&riff(b"CDR9", &[])).unwrap();
+        let main = riff(b"CDR9", &[]);
+        let mut ctx = Ctx::new(&main, &tree, 27);
+        let record = |tag: u8, payload: &[u8]| {
+            let mut v = vec![tag];
+            v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        let colour = |model: u16, value: [u8; 4]| {
+            let mut v = u16s(&[model, 5]);
+            v.extend_from_slice(&[0; 4]);
+            v.extend_from_slice(&value);
+            v
+        };
+        let name = |n: &str| {
+            let units: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            let mut v = (units.len() as u32).to_le_bytes().to_vec();
+            v.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            v
+        };
+        let body = |n: &str, tint: u8| {
+            let mut b = u32s(&[1300, 0]);
+            b.extend(record(0x01, &colour(0x15, [0x15, 0x16, 0xe7, tint])));
+            b.extend(record(0x06, &colour(0x12, [0x7f, 0xc5, 0xb7, 0])));
+            b.extend(record(0x03, &name(n)));
+            b.push(0);
+            b
+        };
+        let (full, half) = (body("PANTONE 485 C", 100), body("PANTONE 485 C", 50));
+        let full = ctx.read_solid_fill(&full);
+        let half = ctx.read_solid_fill(&half);
+        let Some(Fill::Solid(Color::Spot { ink, tint, .. })) = full else {
+            panic!("{full:?}");
+        };
+        assert_eq!((ink, tint), (1, 1.0));
+        assert!(matches!(half, Some(Fill::Solid(Color::Spot { ink: 1, tint, .. })) if tint == 0.5));
+        assert_eq!(ctx.named_spots.len(), 1);
+        assert_eq!(ctx.named_spots[0].0, "PANTONE 485 C");
+        // Without a name it stays the colour it shows.
+        let mut plain = u32s(&[1300, 0]);
+        plain.extend(record(0x01, &colour(0x15, [0x15, 0x16, 0xe7, 100])));
+        plain.push(0);
+        let plain = ctx.read_solid_fill(&plain);
+        assert_eq!(plain, Some(Fill::Solid(Color::rgb8(0xe7, 0x16, 0x15))));
     }
 
     #[test]
@@ -12519,6 +12775,47 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn fountain_edge_pad_ignores_stray_bytes_in_its_upper_half() {
+        // Version 8 files of #6819 and #6820: the edge pad's 32-bit field
+        // holds 0 or 23 in its lower half and stray bytes (98 00, ae 02)
+        // in its upper half. Read whole, every radial balloon and cloud
+        // got the largest pad, a solid centre and a hard ring.
+        let read = |edge: [u8; 4]| {
+            let mut g = vec![0u8; 2];
+            g.push(2); // radial
+            g.extend_from_slice(&[0; 19]);
+            g.extend_from_slice(&edge);
+            g.extend_from_slice(&i32s(&[90_000_000]));
+            g.extend_from_slice(&i32s(&[0, 0]));
+            g.extend_from_slice(&[0; 2]);
+            g.extend_from_slice(&u32s(&[0]));
+            g.push(50);
+            g.push(0);
+            g.extend_from_slice(&u32s(&[2]));
+            for (c, pos) in [((255, 0, 0), 0u32), ((255, 255, 255), 100)] {
+                g.extend_from_slice(&color_bgr(c.0, c.1, c.2));
+                g.extend_from_slice(&u32s(&[pos]));
+            }
+            let mut fild = u32s(&[9]);
+            fild.extend_from_slice(&u16s(&[2]));
+            fild.extend_from_slice(&g);
+            let main = riff(b"CDR8", &chunk(b"fild", &fild));
+            let tree = crate::riff::parse(&main).unwrap();
+            let mut ctx = Ctx::new(&main, &tree, 8);
+            ctx.read_fill(tree.root.find(b"fild").unwrap());
+            match &ctx.fills[&9].fill {
+                Fill::Fountain(f) => f.edge_pad,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(read([0, 0, 0x98, 0]), 0.0);
+        assert!((read([0x17, 0, 0xae, 0x02]) - 0.23).abs() < 1e-9);
+        // A clean value reads as before, negative ones too.
+        assert!((read([0x17, 0, 0, 0]) - 0.23).abs() < 1e-9);
+        assert_eq!(read([0xfb, 0xff, 0xff, 0xff]), 0.0);
     }
 
     #[test]
@@ -14556,6 +14853,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// #6960: a crop with one corner moved along the bottom side has the
+    /// picture's own bounds and as many points as the whole box.
+    #[test]
+    fn a_crop_with_the_bounds_of_the_picture_still_crops() {
+        let mut bmp = u32s(&[42]);
+        bmp.extend_from_slice(&[0; 50]);
+        bmp.extend_from_slice(&u32s(&[5, 0, 2, 2, 0, 24, 0, 16]));
+        bmp.extend_from_slice(&[0; 32]);
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        bmp.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+        let object = |left: i32| {
+            let mut c = i32s(&[0, 0, 254_000, 254_000]);
+            c.extend_from_slice(&[0; 32]);
+            c.extend_from_slice(&u32s(&[42]));
+            c.extend_from_slice(&[0; 20]);
+            c.extend_from_slice(&u32s(&[5]));
+            c.extend_from_slice(&i32s(&[
+                left, 0, 254_000, 0, 254_000, 254_000, 0, 254_000, left, 0,
+            ]));
+            c.extend_from_slice(&[0x0c, 0x44, 0x44, 0x44, 0x48]);
+            list(
+                b"obj ",
+                &chunk(b"loda", &loda(OBJ_BITMAP, &[(ARG_COORDS, c)])),
+            )
+        };
+        let body = [
+            chunk(b"mcfg", &mcfg(13, 2_540_000, 2_540_000)),
+            chunk(b"bmp ", &bmp),
+            list(b"page", &list(b"layr", &[object(100_000), object(0)].concat())),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRD", &body), 13);
+        assert_eq!(rep.shapes, 2, "{:?}", rep.warnings);
+        // File order is front to back: the whole box is drawn first.
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert!(
+            matches!(shapes[0].kind, ShapeKind::Bitmap { .. }),
+            "{:?}",
+            shapes[0].kind
+        );
+        assert!(
+            matches!(shapes[1].kind, ShapeKind::ClipFrame { .. }),
+            "{:?}",
+            shapes[1].kind
+        );
+    }
+
     #[test]
     fn a_crop_of_a_few_hundredths_of_a_small_picture_still_crops() {
         // Same bitmap as the test below, placed in a 25.4 mm square.
@@ -14827,7 +15171,7 @@ pub(crate) mod tests {
             color: Color::rgb8(33, 30, 31),
             ..Default::default()
         });
-        colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], &mut HashMap::new());
+        colour_mono_bitmap(&mut s, [[0, 0, 0], [255, 255, 255]], false, &mut HashMap::new());
         let ShapeKind::Bitmap { png, .. } = &s.kind else {
             panic!("a picture")
         };
@@ -15638,10 +15982,39 @@ pub(crate) mod tests {
                 let b = p.path.bounding_box();
                 assert!((b.width() - 50.8).abs() < 1e-6, "{b:?}");
                 assert!(children[1].data.is_empty());
+                // Tied to its curve, so it follows edits of it (#6812).
+                let src = p.source.expect("the text is tied to its path");
+                assert_eq!(src.shape, children[0].id);
+                assert_eq!(Some(src.uid), children[0].uid);
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(rep.shapes, 2);
+        // Bending the curve once the file is open bends the text too.
+        let curve = children[0].id;
+        let text = children[1].id;
+        let before = match &children[1].kind {
+            ShapeKind::Text { on_path: Some(p), .. } => p.path.clone(),
+            _ => unreachable!(),
+        };
+        let mut engine = tracedraw_core::Engine::new(doc.clone());
+        let mut bent = tracedraw_core::geometry::BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.quad_to((25.4, 20.0), (50.8, 0.0));
+        engine
+            .run(&tracedraw_core::Command::SetShapeKind {
+                shape: curve,
+                kind: ShapeKind::Path {
+                    path: bent,
+                    closed: false,
+                },
+            })
+            .expect("bend the curve");
+        let after = match &engine.document().find_shape(text).expect("text").kind {
+            ShapeKind::Text { on_path: Some(p), .. } => p.path.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(after, before, "the text follows its curve");
     }
 
     /// A version 21 artistic text record fitted to a path: the frame's
@@ -15905,6 +16278,79 @@ pub(crate) mod tests {
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 1);
         painted(&shapes[0]);
+    }
+
+    /// Painterly brush strokes listed together before their objects
+    /// (#6946, the reporter's version 27 page of six photos): the link
+    /// table links each stroke's group to its object, while argument 10
+    /// holds other numbers. Each stroke went round the wrong photo, two
+    /// round the first one, and with a photo left out round the drawing
+    /// after it.
+    #[test]
+    fn painterly_brush_strokes_go_round_the_objects_the_link_table_names() {
+        let v = 27u16;
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let ellipse = |x: i32, number: u32| {
+            let mut c = i32s(&[x, -100_000, x + 200_000, 100_000]);
+            c.extend_from_slice(&u32s(&[0]));
+            list(
+                b"obj ",
+                &[
+                    chunk(b"spnd", &u32s(&[number])),
+                    chunk(b"loda", &loda(OBJ_ELLIPSE, &[(ARG_COORDS, c)])),
+                    chunk(b"trfd", &trfd(v, identity)),
+                ]
+                .concat(),
+            )
+        };
+        let painter = |number: u32, rgb: &str, arg: u32| {
+            let style = format!(
+                r#"{{"outline":{{"color":"RGB255,USER,{rgb},100,8273965b-a0fd-4e34-a5c2-a29720146cc3"}},"painter":{{"category":"Sponges","seed":"1","size":"32242","transparency":"0","variant":"Grainy"}}}}"#
+            );
+            let style = [u32s(&[1]), style_string(v, &style)].concat();
+            list(
+                b"lnkg",
+                &[
+                    chunk(b"spnd", &u32s(&[number])),
+                    list(
+                        b"lgob",
+                        &chunk(
+                            b"loda",
+                            &loda(OBJ_PAINTER, &[(ARG_STYLE_STRING, style), (ARG_PAINTER_OBJECT, u32s(&[arg]))]),
+                        ),
+                    ),
+                ]
+                .concat(),
+            )
+        };
+        // Two entries: group 1 linked to object 2, group 3 to object 4.
+        let mut lnkt = u32s(&[52, 2, 12, 20, 32, 0x100, 1, 2, 0x100, 3, 4]);
+        lnkt.resize(52, 0);
+        let red = tracedraw_core::Color::rgb8(194, 33, 62);
+        let blue = tracedraw_core::Color::rgb8(0, 51, 153);
+        let page = |objects: Vec<u8>| {
+            let body = [
+                chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+                chunk(b"lnkt", &lnkt),
+                list(b"page", &list(b"layr", &objects)),
+            ]
+            .concat();
+            parse(&riff(b"CDRD", &body), v).0
+        };
+        let strokes = [painter(1, "194,33,62", 4), painter(3, "0,51,153", 2)].concat();
+        let doc = page([strokes.clone(), ellipse(0, 2), ellipse(300_000, 4)].concat());
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 2);
+        let color = |s: &Shape| s.stroke.as_ref().filter(|st| st.painterly.is_some()).map(|st| st.color);
+        // The layer lists its objects from the bottom: object 4, then 2.
+        assert_eq!(color(&shapes[1]), Some(red));
+        assert_eq!(color(&shapes[0]), Some(blue));
+        // Object 2 left out (here: not in the file): its stroke is left
+        // out too, and object 4 keeps only its own.
+        let doc = page([strokes, ellipse(300_000, 4)].concat());
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        assert_eq!(color(&shapes[0]), Some(blue));
     }
 
     /// A drop shadow of a group (#5698, the reporter's version 15 file):
@@ -22165,6 +22611,113 @@ pub(crate) mod tests {
                 assert!((got - want).abs() < 0.05, "{b:?}");
             }
         }
+    }
+
+    /// #6524: a version 15 object with an envelope bakes its pre-envelope
+    /// matrices into the bent outline while keeping only the post-envelope
+    /// matrix in `shape.transform`; argument 12010 (`ARG_FILL_AXIS`) holds
+    /// points in the pre-`trfd` space, so they must go through all
+    /// matrices (`fill_axes`) rather than `shape.transform` alone.
+    #[test]
+    fn version_15_envelope_places_linear_fill_axis_through_all_matrices() {
+        let mut coords = u32s(&[5]);
+        coords.extend_from_slice(&i32s(&[
+            0, 0, 0, 100_000, 100_000, 100_000, 100_000, 0, 0, 0,
+        ]));
+        coords.extend_from_slice(&[0x0c, 0x44, 0x44, 0x44, 0x48]);
+        let mut axis = u32s(&[190]);
+        axis.extend_from_slice(&u16s(&[1, 0x1b0a]));
+        axis.extend_from_slice(&i32s(&[50_000, 0, 50_000, 50_000]));
+        let mut g = vec![0u8; 8];
+        g.push(1);
+        g.extend_from_slice(&[0; 17]);
+        g.extend_from_slice(&i16s(&[45]));
+        g.extend_from_slice(&i32s(&[90_000_000]));
+        g.extend_from_slice(&i32s(&[0, 0]));
+        g.extend_from_slice(&[0; 2]);
+        g.extend_from_slice(&u32s(&[0x0001_0000]));
+        g.extend_from_slice(&[50, 0]);
+        g.extend_from_slice(&u32s(&[2]));
+        g.extend_from_slice(&[0; 3]);
+        for (c, pos) in [((254, 183, 0), 0u32), ((255, 255, 255), 100)] {
+            g.extend_from_slice(&color_bgr(c.0, c.1, c.2));
+            g.extend_from_slice(&[0; 26]);
+            g.extend_from_slice(&u32s(&[pos]));
+            g.extend_from_slice(&[0; 3]);
+        }
+        let mut fild = u32s(&[1, 1300, (g.len() + 2) as u32]);
+        fild.extend_from_slice(&u16s(&[2]));
+        fild.extend_from_slice(&g);
+        // Pre-envelope matrix moves the 10 x 10 mm square down by 25 mm
+        // (`chain.before` = translate(0, -25 mm)); the envelope maps
+        // [0..10, -25..-15] onto [0..20, -25..-5], and the matrix after
+        // shifts up by 5 mm so the warped box sits at y = [c - 20 .. c].
+        // Without `fill_axes`, `shape.transform` omits `chain.before` and
+        // places the axis 25 mm too high at y = [c + 5 .. c + 10].
+        let t = trfd_v16(&[
+            trfd_matrix([1.0, 0.0, 0.0, 0.0, 1.0, -250_000.0]),
+            trfd_envelope([0, -150_000, 100_000, -250_000], [0, 1, 4, 5], 7),
+            trfd_matrix([1.0, 0.0, 0.0, 0.0, 1.0, 50_000.0]),
+        ]);
+        let env = envd(
+            &[
+                (0, -250_000),
+                (0, -150_000),
+                (66_667, -116_667),
+                (133_333, -83_333),
+                (200_000, -50_000),
+                (200_000, -250_000),
+                (0, -250_000),
+            ],
+            &[0x0c, 0x44, 0xc0, 0xc0, 0x84, 0x44, 0x48],
+        );
+        let obj = list(
+            b"obj ",
+            &list(
+                b"lgob",
+                &[
+                    chunk(
+                        b"loda",
+                        &loda(
+                            OBJ_CURVE,
+                            &[
+                                (ARG_COORDS, coords),
+                                (ARG_FILL, u32s(&[1])),
+                                (ARG_FILL_AXIS, axis),
+                            ],
+                        ),
+                    ),
+                    list(b"trfl", &[chunk(b"trfd", &t), chunk(b"envd", &env)].concat()),
+                ]
+                .concat(),
+            ),
+        );
+        let body = [
+            chunk(b"mcfg", &mcfg(15, 2_540_000, 2_540_000)),
+            chunk(b"fild", &fild),
+            list(b"page", &list(b"layr", &obj)),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRF", &body), 15);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let s = first_shape(&doc);
+        let Fill::Fountain(f) = &s.fill else {
+            panic!("expected fountain");
+        };
+        let h = f.handles.expect("axis placed");
+        let pb = s.page_path().bounding_box();
+        let p_start = Fountain::rel_to_page(pb, h.start);
+        let p_end = Fountain::rel_to_page(pb, h.end);
+        let c = 127.0;
+        // Pre-`trfd` points (5, 0) and (5, 5) mm shifted by (0, -25 + 5) = -20 mm.
+        assert!(
+            (p_start.x - (c + 5.0)).abs() < 1e-4 && (p_start.y - (c - 20.0)).abs() < 1e-4,
+            "start landed at {p_start:?} (page box {pb:?})"
+        );
+        assert!(
+            (p_end.x - (c + 5.0)).abs() < 1e-4 && (p_end.y - (c - 15.0)).abs() < 1e-4,
+            "end landed at {p_end:?} (page box {pb:?})"
+        );
     }
 
     /// A distortion entry (version 16+, type 0x10) as the version 27

@@ -3327,6 +3327,36 @@ impl<'a> Importer<'a> {
         shape.fill = Fill::None;
         shape.opacity = gs.fill_alpha;
         masked(&mut shape, &gs.soft_mask, gs.blend);
+        // Painted through text drawn as a clip (text render mode 7, as a
+        // compressor rewrites each coloured title: the letters as a clip,
+        // then a page-sized picture of their colours): the picture inside
+        // the letters only. It covered the whole page, a white or
+        // coloured sheet over everything drawn before (#6808).
+        if let Some(texts) = gs.text_clip.clone() {
+            for t in texts.iter() {
+                let mut frame = t.clone();
+                frame.id = ShapeId(self.ids.shape().0);
+                if let Some(w) = self.line_widths.get(&t.id).copied() {
+                    self.line_widths.insert(frame.id, w);
+                }
+                if let Some(xs) = self.char_xs.get(&t.id).cloned() {
+                    self.char_xs.insert(frame.id, xs);
+                }
+                frame.fill = Fill::None;
+                frame.stroke = None;
+                frame.opacity = 1.0;
+                let mut picture = shape.clone();
+                picture.id = ShapeId(self.ids.shape().0);
+                let mut pc = self.new_shape(ShapeKind::ClipFrame {
+                    frame: Box::new(frame),
+                    contents: vec![picture],
+                });
+                pc.fill = Fill::None;
+                pc.stroke = None;
+                self.push(pc, &gs.clip);
+            }
+            return;
+        }
         self.push(shape, &gs.clip);
     }
 
@@ -3419,6 +3449,61 @@ impl<'a> Importer<'a> {
         }
         let white = if black_is_1 { 0 } else { 0xff };
         out.resize(row * h as usize, white);
+        Some(out)
+    }
+
+    /// The samples of a JBIG2-compressed picture (JBIG2Decode, as
+    /// scanners write black and white pages), one bit a pixel, rows padded
+    /// to whole bytes, 0 black and 1 white as the filter gives them; the
+    /// shared symbols of `JBIG2Globals` are read first when the file has
+    /// them. Before, the filter was not read and every page of a scanned
+    /// file came in empty (#6955). Filters before it are undone first.
+    fn jbig2_samples(&self, stream: &Stream, filters: &[Vec<u8>], w: u32, h: u32) -> Option<Vec<u8>> {
+        let d = &stream.dict;
+        let data = if filters.len() > 1 {
+            let mut tmp = stream.clone();
+            tmp.dict.set(
+                "Filter",
+                Object::Array(
+                    filters[..filters.len() - 1]
+                        .iter()
+                        .map(|f| Object::Name(f.clone()))
+                        .collect(),
+                ),
+            );
+            tmp.dict.remove(b"DecodeParms");
+            tmp.decompressed_content().ok()?
+        } else {
+            stream.content.clone()
+        };
+        let parms = match self.get(d, b"DecodeParms") {
+            Some(Object::Dictionary(p)) => Some(p),
+            Some(Object::Array(a)) => a.last().and_then(|o| self.deref(o).as_dict().ok()),
+            _ => None,
+        };
+        let settings = hayro_jbig2::DecodeSettings::default();
+        let globals = parms
+            .and_then(|p| self.get(p, b"JBIG2Globals"))
+            .and_then(|o| o.as_stream().ok())
+            .and_then(|g| g.decompressed_content().ok().or_else(|| Some(g.content.clone())))
+            .and_then(|g| hayro_jbig2::Globals::new(&g, &settings).ok());
+        let page = hayro_jbig2::Page::new_embedded(&data, globals.as_ref(), &settings).ok()?;
+        let bitmap = page.decode().ok()?;
+        let gray = bitmap.data_u8().ok()?;
+        let (bw, bh) = (bitmap.width() as usize, bitmap.height() as usize);
+        let row = (w as usize).div_ceil(8);
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(row.checked_mul(h as usize)?).ok()?;
+        // White where the page is smaller than the picture says.
+        out.resize(row * h as usize, 0xff);
+        for y in 0..bh.min(h as usize) {
+            let line = &mut out[y * row..(y + 1) * row];
+            for x in 0..bw.min(w as usize) {
+                if gray[y * bw + x] < 128 {
+                    line[x / 8] &= !(0x80 >> (x % 8));
+                }
+            }
+        }
         Some(out)
     }
 
@@ -3611,6 +3696,14 @@ impl<'a> Importer<'a> {
                                 Some(d) => d,
                                 None => {
                                     self.warn("fax-compressed (CCITT) image not decoded; skipped");
+                                    return None;
+                                }
+                            }
+                        } else if last == b"JBIG2Decode" {
+                            match self.jbig2_samples(stream, &filters, w, h) {
+                                Some(d) => d,
+                                None => {
+                                    self.warn("JBIG2-compressed image not decoded; skipped");
                                     return None;
                                 }
                             }
@@ -3828,6 +3921,14 @@ impl<'a> Importer<'a> {
             .and_then(|o| self.matrix_of(o))
             .unwrap_or(Affine::IDENTITY);
         if ptype == 2 {
+            if let Some(mesh) = pd
+                .get(b"Shading")
+                .ok()
+                .cloned()
+                .and_then(|o| self.lattice_mesh(&o, gs.pattern_ctm * matrix))
+            {
+                return Some(Fill::Mesh(mesh));
+            }
             let sh = self
                 .get(&pd, b"Shading")
                 .and_then(|o| self.dict_of(o))
@@ -3936,6 +4037,26 @@ impl<'a> Importer<'a> {
                 gs.ctm * Rect::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0).to_path(0.01)
             }
         };
+        // A lattice of vertices with their colours: a mesh fill over the
+        // clip region (#6896).
+        let lattice = self
+            .get(resources, b"Shading")
+            .and_then(|o| self.dict_of(o))
+            .and_then(|d| d.get(name).ok())
+            .cloned()
+            .and_then(|o| self.lattice_mesh(&o, gs.ctm));
+        if let Some(mesh) = lattice.filter(|_| gs.text_clip.is_none()) {
+            let mut shape = self.new_shape(ShapeKind::Path {
+                path: area,
+                closed: true,
+            });
+            shape.fill = Fill::Mesh(mesh);
+            shape.stroke = None;
+            shape.opacity = gs.fill_alpha;
+            masked(&mut shape, &gs.soft_mask, gs.blend);
+            self.push_free(shape);
+            return;
+        }
         self.shading_frame = None;
         let Some(f) = self.shading_fill(&sh, gs.ctm) else {
             return;
@@ -3972,6 +4093,101 @@ impl<'a> Importer<'a> {
         shape.opacity = gs.fill_alpha;
         masked(&mut shape, &gs.soft_mask, gs.blend);
         self.push_free(shape);
+    }
+
+    /// A lattice-form Gouraud shading (type 5) as a mesh fill: its
+    /// vertices, row by row, are the mesh's nodes with their colours,
+    /// placed on the page by `m` (#6896: it came in flat grey). `None`
+    /// for other shadings or data that does not make a grid.
+    fn lattice_mesh(&mut self, sh: &Object, m: Affine) -> Option<tracedraw_core::style::Mesh> {
+        use tracedraw_core::style::{Mesh, MeshNode};
+        let Object::Stream(stream) = self.deref(sh).clone() else {
+            return None;
+        };
+        let d = &stream.dict;
+        let int = |s: &Self, k: &[u8]| s.get(d, k).and_then(Self::num).map(|v| v as i64);
+        if int(self, b"ShadingType")? != 5 {
+            return None;
+        }
+        let bpc = int(self, b"BitsPerCoordinate")?;
+        let bpcomp = int(self, b"BitsPerComponent")?;
+        let per_row = int(self, b"VerticesPerRow")?;
+        if !(1..=32).contains(&bpc) || !(1..=16).contains(&bpcomp) || per_row < 2 {
+            return None;
+        }
+        let cs = d
+            .get(b"ColorSpace")
+            .ok()
+            .cloned()
+            .map(|o| self.color_space_object(&o, 0))
+            .unwrap_or(ColorSpace::Rgb);
+        let func = d.get(b"Function").ok().cloned();
+        let ncomp = if func.is_some() { 1 } else { cs.components() };
+        if ncomp == 0 {
+            return None;
+        }
+        let decode = self.get(d, b"Decode").map(|o| self.nums(o)).unwrap_or_default();
+        if decode.len() < 4 + 2 * ncomp {
+            return None;
+        }
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        // Big-endian bits, one vertex after the other.
+        let mut bit = 0usize;
+        let mut read = |n: i64| -> Option<f64> {
+            let mut v: u64 = 0;
+            for _ in 0..n {
+                let byte = *data.get(bit / 8)?;
+                v = (v << 1) | u64::from((byte >> (7 - bit % 8)) & 1);
+                bit += 1;
+            }
+            Some(v as f64)
+        };
+        let scale = |raw: f64, bits: i64, lo: f64, hi: f64| {
+            lo + raw * (hi - lo) / ((1u64 << bits) - 1) as f64
+        };
+        let mut verts: Vec<(Point, Vec<f64>)> = Vec::new();
+        while let (Some(x), Some(y)) = (read(bpc), read(bpc)) {
+            let mut c = Vec::with_capacity(ncomp);
+            for i in 0..ncomp {
+                let Some(r) = read(bpcomp) else {
+                    break;
+                };
+                c.push(scale(r, bpcomp, decode[4 + 2 * i], decode[5 + 2 * i]));
+            }
+            if c.len() < ncomp {
+                break;
+            }
+            let p = Point::new(
+                scale(x, bpc, decode[0], decode[1]),
+                scale(y, bpc, decode[2], decode[3]),
+            );
+            verts.push((p, c));
+            if verts.len() > 1_000_000 {
+                return None;
+            }
+        }
+        let per_row = per_row as usize;
+        let rows = verts.len() / per_row;
+        if rows < 2 {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(rows * per_row);
+        for (p, c) in verts.into_iter().take(rows * per_row) {
+            let comps = match &func {
+                Some(f) => self.eval_function(f, c[0], 0),
+                None => c,
+            };
+            let color = color_from_components(&comps, &cs).unwrap_or(Color::Gray { v: 0.5 });
+            nodes.push(MeshNode::new(m * p, color));
+        }
+        Some(Mesh {
+            rows: (rows - 1) as u32,
+            cols: (per_row - 1) as u32,
+            nodes,
+            smooth: false,
+        })
     }
 
     /// Axial and radial shadings as fountain fills; other types take the
@@ -8973,6 +9189,37 @@ mod tests {
         assert_ne!(shapes[1].id, shapes[2].id);
     }
 
+    /// A picture painted through text drawn as a clip (render mode 7)
+    /// shows only inside the letters, not as a whole sheet over the page
+    /// (#6808: white boxes over a photo where titles were).
+    #[test]
+    fn a_picture_through_clipping_text_shows_only_in_the_letters() {
+        let res = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> \
+                   /XObject << /Im1 5 0 R >> >>";
+        let bytes = one_page(
+            "q BT 7 Tr 1 0 0 1 10 40 Tm /F1 20 Tf (TITLE) Tj ET q 100 0 0 100 0 0 cm /Im1 Do Q Q \
+             q 50 0 0 50 0 0 cm /Im1 Do Q",
+            res,
+            &["<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nABC\nendstream".to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 2, "{shapes:#?}");
+        let ShapeKind::ClipFrame { frame, contents } = &shapes[0].kind else {
+            panic!("{:?}", shapes[0].kind);
+        };
+        let ShapeKind::Text { spans, .. } = &frame.kind else {
+            panic!("{:?}", frame.kind);
+        };
+        assert_eq!(spans[0].text, "TITLE");
+        assert_eq!(contents.len(), 1);
+        assert!(matches!(contents[0].kind, ShapeKind::Bitmap { .. }), "{:?}", contents[0].kind);
+        assert_ne!(frame.id, contents[0].id);
+        // The clip ends with the state: the next picture is plain.
+        assert!(matches!(shapes[1].kind, ShapeKind::Bitmap { .. }), "{:?}", shapes[1].kind);
+    }
+
     #[test]
     fn axial_shading_pattern_becomes_a_fountain() {
         let bytes = one_page(
@@ -9044,6 +9291,58 @@ mod tests {
             cmyk[0].abs() < 1e-6 && (cmyk[1] - 0.2).abs() < 1e-6 && (cmyk[2] - 1.0).abs() < 1e-6,
             "{cmyk:?}"
         );
+    }
+
+    /// A lattice-form shading (type 5), painted with `sh` and as a
+    /// pattern, comes in as a mesh fill with its vertices' colours where
+    /// they lie (#6896: it came in flat grey).
+    #[test]
+    fn a_lattice_shading_comes_in_as_a_mesh_fill() {
+        // Two rows of two vertices, 8 bits each: x, y, r, g, b; 127 is
+        // full (the decode range reaches 255/127).
+        let v = |x: u8, y: u8, r: u8, g: u8, b: u8| [x, y, r, g, b];
+        let data: Vec<u8> = [
+            v(0, 0, 127, 0, 0),
+            v(100, 0, 0, 0, 127),
+            v(0, 100, 0, 127, 0),
+            v(100, 100, 127, 127, 127),
+        ]
+        .concat();
+        let data = String::from_utf8(data).expect("ascii");
+        let hi = 255.0 / 127.0;
+        let lattice = stream(
+            &format!(
+                "/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 \
+                 /VerticesPerRow 2 /Decode [0 255 0 255 0 {hi} 0 {hi} 0 {hi}]"
+            ),
+            &data,
+        );
+        let bytes = one_page(
+            "q 0 0 100 100 re W n /Sh0 sh Q /Pattern cs /P1 scn 0 0 100 100 re f",
+            "<< /Shading << /Sh0 5 0 R >> /Pattern << /P1 << /PatternType 2 /Shading 5 0 R >> >> >>",
+            &[lattice],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 2, "{shapes:?}");
+        for s in shapes {
+            let Fill::Mesh(m) = &s.fill else {
+                panic!("{:?}", s.fill);
+            };
+            assert_eq!((m.rows, m.cols), (1, 1));
+            let red = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+            let near = |a: Color, b: Color| {
+                let (a, b) = (a.to_rgb_f32(), b.to_rgb_f32());
+                (0..3).map(|i| (a[i] - b[i]).abs()).sum::<f32>() < 0.02
+            };
+            assert!(near(m.nodes[0].color, red), "{:?}", m.nodes[0].color);
+            assert!(near(m.nodes[1].color, Color::Rgb { r: 0.0, g: 0.0, b: 1.0 }));
+            // The far corner lies 100 pt from the first, on the page.
+            let d = m.nodes[3].pos - m.nodes[0].pos;
+            let side = 100.0 * PT_MM;
+            assert!((d.x.abs() - side).abs() < 1e-6 && (d.y.abs() - side).abs() < 1e-6, "{d:?}");
+        }
     }
 
     /// A function-based shading whose calculator takes two inputs, as a
@@ -9387,6 +9686,58 @@ mod tests {
         let px = read("/BlackIs1 true");
         assert_eq!(&px[..8], &[0, 0, 0, 0, 255, 255, 255, 255]);
         assert!(px[8..].iter().all(|v| *v == 255), "{px:?}");
+    }
+
+    /// A JBIG2-compressed black and white picture, as a scanner stores a
+    /// page (#6955: 92 pages of handwriting that all came in empty). The
+    /// picture: 8 x 2, the first row white then black, the second black,
+    /// as one page of a page information segment and a generic region
+    /// coded like a Group 4 fax.
+    #[test]
+    fn jbig2_compressed_pictures_are_read() {
+        let g4: &[u8] = &[0x36, 0xc9, 0xa8, 0xa0, 0x02, 0x00, 0x20];
+        let be = |v: u32| v.to_be_bytes();
+        let mut data = Vec::new();
+        // Page information: segment 0, type 48, page 1, 19 bytes.
+        data.extend_from_slice(&be(0));
+        data.extend_from_slice(&[48, 0, 1]);
+        data.extend_from_slice(&be(19));
+        for v in [8, 2, 0, 0] {
+            data.extend_from_slice(&be(v));
+        }
+        data.extend_from_slice(&[0, 0, 0]);
+        // Immediate lossless generic region, coded MMR: segment 1, type 38.
+        data.extend_from_slice(&be(1));
+        data.extend_from_slice(&[38, 0, 1]);
+        data.extend_from_slice(&be(18 + g4.len() as u32));
+        for v in [8, 2, 0, 0] {
+            data.extend_from_slice(&be(v));
+        }
+        data.extend_from_slice(&[0, 1]);
+        data.extend_from_slice(g4);
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /Length {} >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        image.extend_from_slice(&data);
+        image.extend_from_slice(b"\nendstream");
+        let bytes = pdf_bin(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+            stream("", "q 80 0 0 20 10 10 cm /Im1 Do Q").into_bytes(),
+            image,
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let ShapeKind::Bitmap { png, .. } = &imp.pages[0].shapes[0].kind else {
+            panic!("{:?} {:?}", imp.pages[0].shapes.first().map(|s| &s.kind), imp.warnings);
+        };
+        let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+        let px: Vec<u8> = pm.pixels().iter().map(|p| p.red()).collect();
+        assert_eq!(&px[..8], &[255, 255, 255, 255, 0, 0, 0, 0]);
+        assert!(px[8..].iter().all(|v| *v == 0), "{px:?}");
     }
 
     /// A one-page PDF drawing the CMYK JPEG `jpeg` (8 x 8 pixels) with

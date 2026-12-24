@@ -5976,15 +5976,14 @@ impl Renderer<'_> {
                             | tracedraw_core::FountainKind::Diamond
                     ) {
                         let f2 = f.clone();
-                        // The blends once; per pixel only the parameter,
-                        // its band and a bisection in the stops.
-                        let base = f.blended_stops();
+                        // The colours along the fill once; per pixel only
+                        // the parameter and a look-up (#6877).
+                        let ramp = fountain_ramp(f);
                         let key = format!("{f:?}");
                         self.fill_procedural(page_path, sk, rule, &key, move |u, v| {
                             let p = Point::new(b.x0 + u * b.width(), b.y0 + v * b.height());
                             let t = f2.param_at(b, p).unwrap_or(0.0);
-                            let s = f2.sample_blended(&base, t);
-                            (s.color, s.opacity)
+                            ramp_at(&ramp, t)
                         });
                     }
                     return;
@@ -6045,7 +6044,7 @@ impl Renderer<'_> {
                     | tracedraw_core::FountainKind::Square
                     | tracedraw_core::FountainKind::Diamond => {
                         let f2 = f.clone();
-                        let base = f.blended_stops();
+                        let ramp = fountain_ramp(f);
                         let key = format!("{f:?}");
                         self.fill_procedural(page_path, sk, rule, &key, move |u, v| {
                             let dx = u - 0.5 - f2.offset.x / 2.0;
@@ -6066,8 +6065,7 @@ impl Renderer<'_> {
                                 }
                                 _ => (dx.abs().max(dy.abs()) * 2.0).min(1.0),
                             };
-                            let s = f2.sample_blended(&base, t);
-                            (s.color, s.opacity)
+                            ramp_at(&ramp, t)
                         });
                     }
                 }
@@ -8420,6 +8418,34 @@ fn procedural_step(w: u32, h: u32) -> u32 {
 const PROCEDURAL_SIDE: f64 = 8192.0;
 const PROCEDURAL_PIECE: u32 = 4096;
 
+/// The colours of fountain fill `f` along its parameter, 0 to 1, as
+/// screen colours: worked out once for a fill drawn pixel by pixel, which
+/// then only looks them up (#6877: conical, square and diamond fills
+/// blended and converted the colours of their stops again for every
+/// pixel, and a drawing with them redrew slowly). Fine enough that the
+/// steps between entries stay below what a byte of colour shows, also
+/// with many repeats.
+fn fountain_ramp(f: &tracedraw_core::Fountain) -> Vec<(Color, f32)> {
+    let base = f.blended_stops();
+    let n = (f.cycles() as usize * 512).clamp(4096, 65536);
+    (0..=n)
+        .map(|i| {
+            let s = f.sample_blended(&base, i as f64 / n as f64);
+            let [r, g, b] = s.color.to_rgb8();
+            (Color::rgb8(r, g, b), s.opacity)
+        })
+        .collect()
+}
+
+/// The colour of `ramp` ([`fountain_ramp`]) at `t`, the nearest entry.
+fn ramp_at(ramp: &[(Color, f32)], t: f64) -> (Color, f32) {
+    let last = ramp.len().saturating_sub(1);
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    ramp.get((t * last as f64).round() as usize)
+        .copied()
+        .unwrap_or((Color::BLACK, 1.0))
+}
+
 /// A procedural fill's picture for the `w` × `h` screen pixels from
 /// (`x0`, `y0`), one sample every `step` pixels, `f` sampled at the
 /// object's (u, v) across its screen bounds `sb` (`b` on the page); kept
@@ -10448,11 +10474,16 @@ pub fn whole_page_area(doc: &Document, page: PageId) -> Option<Rect> {
     }
     let sheet = Rect::new(0.0, 0.0, w, h);
     let reach = sheet.inflate(w * WHOLE_PAGE_REACH, h * WHOLE_PAGE_REACH);
-    let content = doc
-        .content_bounds(page)
-        .ok()
-        .flatten()
+    // What the objects draw, their live effects' copies with them (#6764:
+    // a symmetry's mirrored copies were left out, and the thumbnail showed
+    // only the part drawn by hand).
+    let content = p
+        .layers
+        .iter()
+        .flat_map(|l| &l.shapes)
+        .map(|s| s.visual_bounds_with(&doc.symbols))
         .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
+        .reduce(|a, b| a.union(b))
         .map(|b| b.intersect(reach))
         .filter(|b| b.width() > 0.0 || b.height() > 0.0);
     Some(content.unwrap_or(sheet))
@@ -13883,6 +13914,23 @@ mod tests {
         assert_eq!(px(&pm2, 53, 52), (255, 255, 255));
     }
 
+    /// A drawing's thumbnail takes in a symmetry's mirrored copies
+    /// (#6764): its box was the object drawn by hand alone, so the picture
+    /// of the file showed only that part of the drawing.
+    #[test]
+    fn the_whole_page_area_takes_in_mirrored_copies() {
+        let mut s = rect(1, Rect::new(10.0, 10.0, 30.0, 20.0), Color::rgb8(0, 0, 0));
+        s.effects.push(tracedraw_core::live::Effect::Symmetry {
+            center: tracedraw_core::geometry::Point::new(50.0, 0.0),
+            angle: 90.0,
+            lines: 1,
+            rotate: false,
+        });
+        let (doc, page) = doc_with(vec![s]);
+        let area = whole_page_area(&doc, page).expect("area");
+        assert!(area.x0 <= 10.0 + 1e-6 && area.x1 >= 90.0 - 1e-6, "{area:?}");
+    }
+
     /// A symmetry's mirrored copy is as see-through as the object (#2121):
     /// the copies were drawn opaque, with fill and outline only.
     #[test]
@@ -16369,6 +16417,57 @@ mod tests {
         let img = strip(Fill::Fountain(sq));
         assert!(red_at(&img, 50) > 200, "{}", red_at(&img, 50));
         assert!(red_at(&img, 1) < 30, "{}", red_at(&img, 1));
+    }
+
+    /// #6877: the fills drawn pixel by pixel take their colours from a
+    /// table worked out once, the same to a level of a byte as the
+    /// colours worked out at each point, with CMYK stops, steps, repeats
+    /// and a hue path.
+    #[test]
+    fn a_fountain_ramp_gives_the_fill_its_own_colours() {
+        let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+        let mut fills = vec![Fountain::two(
+            FountainKind::Conical,
+            cmyk(0.0, 1.0, 1.0, 0.0),
+            cmyk(1.0, 0.0, 0.2, 0.1),
+            0.0,
+        )];
+        let mut stepped = fills[0].clone();
+        stepped.kind = FountainKind::Square;
+        stepped.steps = 7;
+        fills.push(stepped);
+        let mut repeated = fills[0].clone();
+        repeated.kind = FountainKind::Diamond;
+        repeated.repeat = tracedraw_core::FountainRepeat::Mirror;
+        repeated.repeats = 6;
+        repeated.blend_direction = tracedraw_core::ColorBlend::Clockwise;
+        fills.push(repeated);
+        for (n, f) in fills.into_iter().enumerate() {
+            let banded = n == 1;
+            let ramp = fountain_ramp(&f);
+            let base = f.blended_stops();
+            let mut worst = 0i32;
+            for i in 0..=1000 {
+                let t = i as f64 / 1000.0;
+                let want = f.sample_blended(&base, t).color.to_rgb8();
+                let got = ramp_at(&ramp, t).0.to_rgb8();
+                for k in 0..3 {
+                    worst = worst.max((want[k] as i32 - got[k] as i32).abs());
+                }
+            }
+            // A stepped fill's band edges may fall a hair either side.
+            let allowed = if banded { 255 } else { 2 };
+            assert!(worst <= allowed, "{:?}: {worst}", f.kind);
+            if banded {
+                let mut levels: Vec<[u8; 3]> = ramp.iter().map(|(c, _)| c.to_rgb8()).collect();
+                levels.dedup();
+                assert_eq!(levels.len(), f.steps as usize);
+            }
+        }
+        assert_eq!(ramp_at(&[], 0.5).1, 1.0);
+        let ramp = fountain_ramp(&Fountain::two(FountainKind::Square, Color::BLACK, Color::WHITE, 0.0));
+        assert_eq!(ramp_at(&ramp, f64::NAN).0.to_rgb8(), [0, 0, 0]);
+        assert_eq!(ramp_at(&ramp, 7.0).0.to_rgb8(), [255, 255, 255]);
     }
 
     /// A stepped fill is drawn as exactly `steps` colours, by the gradient
