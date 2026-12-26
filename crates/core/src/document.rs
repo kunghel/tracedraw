@@ -2471,8 +2471,10 @@ pub struct ParagraphStyle {
     pub space_after: f64,
     /// The space before and after each paragraph in percent of the
     /// character height (the font's line height), as the reference
-    /// program gives them with "% of Char. height": before 100 % is no
-    /// room beyond the line spacing, after 0 % none. Set, they take the
+    /// program gives them with "% of Char. height": before is the whole
+    /// way down to the paragraph's first line from the line before, in
+    /// place of the line spacing (100 % one character height, #7029),
+    /// after 0 % none. Set, they take the
     /// place of `space_before` and `space_after` and follow the text's
     /// size (#2613). Not in older files.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5832,7 +5834,21 @@ impl Shape {
                     for (path, closed) in parts {
                         let mut b = Shape::new(placeholder, ShapeKind::Path { path, closed });
                         b.fill = Fill::None;
-                        b.stroke = Some(border.clone());
+                        let mut st = border.clone();
+                        // Lines ending flat left a notch at each square
+                        // outer corner, where the top and the side line
+                        // met only at their middles: they run on by half
+                        // their width there, so the corners are whole
+                        // (#7009). Rounded corners join arcs, and dashes
+                        // keep their lengths.
+                        if !closed
+                            && st.cap == crate::style::LineCap::Butt
+                            && st.dash.is_empty()
+                            && t.corner_radii().iter().all(|r| *r <= 0.0)
+                        {
+                            st.cap = crate::style::LineCap::Square;
+                        }
+                        b.stroke = Some(st);
                         out.push(b);
                     }
                 }
@@ -7154,6 +7170,11 @@ pub struct ColorStyle {
     pub color: crate::Color,
     #[serde(default)]
     pub harmony: Option<String>,
+    /// The objects that follow the style when it changes, as when it was
+    /// made from them (Color Styles > New from Selection) or given to
+    /// them; `None`: every object of that colour (#7039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<ShapeId>>,
 }
 
 /// The data key of a clip frame whose transparency fades the frame's own
